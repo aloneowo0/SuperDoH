@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { cases } from './fixtures.mjs';
 import { acquireRequestLedger } from '../request-ledger.mjs';
+import { safeTransportCauseCode } from './transport-diagnostics.mjs';
 
 const base = process.env.NATIVE_CLOUD_ACCEPTANCE_URL;
 const token = process.env.NATIVE_CLOUD_ACCEPTANCE_TOKEN;
@@ -26,7 +27,8 @@ async function request(testCase) {
     await ledger.recordResult(ordinal, { outcome: 'response', status });
     return { status, body };
   } catch (error) {
-    await ledger.recordResult(ordinal, { outcome: 'transport-error', status, error: error instanceof Error ? error.name : 'Error' });
+    const causeCode = safeTransportCauseCode(error?.cause?.code);
+    await ledger.recordResult(ordinal, { outcome: 'transport-error', status, error: error instanceof Error ? error.name : 'Error', ...(causeCode ? { causeCode } : {}) });
     throw error;
   }
 }
