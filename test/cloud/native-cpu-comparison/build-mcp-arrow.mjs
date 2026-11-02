@@ -6,7 +6,48 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const outputPath = path.join(root, '.acceptance/native-cpu-comparison/mcp-async-arrow.js');
 
-export async function buildMcpArrowSource() {
+export async function buildMcpArrowSource({ bootstrapSource } = {}) {
+  if (bootstrapSource !== undefined && (typeof bootstrapSource !== 'string' || bootstrapSource.length === 0)) throw new TypeError('bootstrapSource must be a non-empty trusted source fragment.');
+  const defaultBootstrapSource = `await api("PUT", "/accounts/" + accountId + "/workers/scripts/" + targets.baselineName + "/secrets", {
+        body: { name: "CPU_BENCH_TOKEN", type: "secret_text", text: tokens.baseline },
+      });
+      await api("PUT", "/accounts/" + accountId + "/workers/scripts/" + targets.candidateName + "/secrets", {
+        body: { name: "CPU_BENCH_TOKEN", type: "secret_text", text: tokens.candidate },
+      });`;
+  const selectedBootstrapSource = bootstrapSource ?? defaultBootstrapSource;
+  const bootstrapFailure = bootstrapSource === undefined ? 'secret-put-failed' : 'worker-bootstrap-failed';
+  const bootstrapPreflightSource = bootstrapSource === undefined ? '' : `  if (safe.failure) {
+    safe.cleanup = scriptNames.map((_, index) => ({ worker: index === 0 ? "baseline" : "candidate", deleted: false, stillListed: null, inventoryConfirmed: false }));
+    safe.cleanupFailure = true;
+    safe.cleanupFailureCode = "inventory-unconfirmed";
+    safe.passed = false;
+    return safe;
+  }
+  const failBootstrapPreflight = (failure, listedNames, inventoryConfirmed) => {
+    safe.failure = failure;
+    safe.cleanup = scriptNames.map((name, index) => ({
+      worker: index === 0 ? "baseline" : "candidate",
+      deleted: false,
+      stillListed: inventoryConfirmed ? listedNames.includes(name) : null,
+      inventoryConfirmed,
+    }));
+    safe.cleanupFailure = true;
+    safe.cleanupFailureCode = inventoryConfirmed ? "target-still-listed" : "inventory-unconfirmed";
+    safe.passed = false;
+    return safe;
+  };
+  let initialInventory;
+  try {
+    const response = await api("GET", "/accounts/" + accountId + "/workers/scripts");
+    initialInventory = validateInventory(response.result);
+  } catch (error) {
+    const diagnostic = numericDiagnostics(error);
+    safe.diagnostics = Object.keys(diagnostic).length ? [diagnostic] : [];
+    return failBootstrapPreflight("inventory-unconfirmed", [], false);
+  }
+  if (initialInventory === null) return failBootstrapPreflight("inventory-unconfirmed", [], false);
+  if (initialInventory.length) return failBootstrapPreflight("target-already-exists", initialInventory, true);
+`;
   const bundle = await build({
     entryPoints: [path.join(root, 'test/cloud/native-cpu-comparison/mcp-template.mjs')],
     bundle: true,
@@ -51,7 +92,8 @@ async () => {
     if (url.protocol !== "https:" || url.port || url.username || url.password || url.pathname !== "/" || url.search || url.hash ||
         !urlPattern.test(url.hostname) || url.hostname.split(".")[0] !== name || url.hostname.split(".")[1] !== targets.accountSubdomain) throw new TypeError("Invalid isolated CPU Worker origin.");
   }
-  if (!precharge || precharge.confirmed !== true || precharge.firstOrdinal !== 108 || precharge.lastOrdinal !== 147 || precharge.reserved !== 40) {
+  if (!precharge || precharge.confirmed !== true || !Number.isSafeInteger(precharge.firstOrdinal) || precharge.firstOrdinal < 1 ||
+      !Number.isSafeInteger(precharge.lastOrdinal) || precharge.lastOrdinal !== precharge.firstOrdinal + 39 || precharge.reserved !== 40) {
     safe.failure = "precharge-not-confirmed";
   }
   const tokens = { baseline: null, candidate: null };
@@ -98,17 +140,13 @@ async () => {
     }
     return found;
   };
+  __BOOTSTRAP_PREFLIGHT__
 
   try {
     if (!safe.failure) {
       tokens.baseline = createToken();
       tokens.candidate = createToken();
-      await api("PUT", "/accounts/" + accountId + "/workers/scripts/" + targets.baselineName + "/secrets", {
-        body: { name: "CPU_BENCH_TOKEN", type: "secret_text", text: tokens.baseline },
-      });
-      await api("PUT", "/accounts/" + accountId + "/workers/scripts/" + targets.candidateName + "/secrets", {
-        body: { name: "CPU_BENCH_TOKEN", type: "secret_text", text: tokens.candidate },
-      });
+      __BOOTSTRAP_SOURCE__
       const workers = {
         baseline: { variant: "baseline", name: targets.baselineName, serviceName: targets.baselineName, url: origins.baseline, token: tokens.baseline, expiresAt: targets.expiresAt },
         candidate: { variant: "candidate", name: targets.candidateName, serviceName: targets.candidateName, url: origins.candidate, token: tokens.candidate, expiresAt: targets.expiresAt },
@@ -138,7 +176,7 @@ async () => {
     }
   } catch (error) {
     if (renderStarted) unknownUsage("browser-render-failed");
-    else if (!safe.failure) safe.failure = "secret-put-failed";
+    else if (!safe.failure) safe.failure = "__BOOTSTRAP_FAILURE__";
     const diagnostic = numericDiagnostics(error);
     safe.diagnostics = Object.keys(diagnostic).length ? [diagnostic] : [];
   } finally {
@@ -174,7 +212,8 @@ async () => {
   }
   return safe;
 }`;
-  return arrow.replace('async () => {', `async () => {\n${helpers}`) + '\n';
+  const withHelpers = arrow.replace('async () => {', `async () => {\n${helpers}`);
+  return withHelpers.replace('__BOOTSTRAP_PREFLIGHT__', bootstrapPreflightSource).replace('__BOOTSTRAP_SOURCE__', selectedBootstrapSource).replaceAll('__BOOTSTRAP_FAILURE__', bootstrapFailure) + '\n';
 }
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

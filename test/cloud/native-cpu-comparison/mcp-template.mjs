@@ -230,7 +230,8 @@ export async function executeCpuComparison({ workers, precharge, setSecret, rend
 
   try {
     const reservation = await precharge(maxRequests);
-    if (!reservation || reservation.confirmed !== true || reservation.firstOrdinal !== 108 || reservation.lastOrdinal !== 147 || reservation.reserved !== maxRequests) {
+    if (!reservation || reservation.confirmed !== true || !Number.isSafeInteger(reservation.firstOrdinal) || reservation.firstOrdinal < 1 ||
+        !Number.isSafeInteger(reservation.lastOrdinal) || reservation.lastOrdinal !== reservation.firstOrdinal + maxRequests - 1 || reservation.reserved !== maxRequests) {
       safe.failure = 'precharge-failed';
       return safe;
     }

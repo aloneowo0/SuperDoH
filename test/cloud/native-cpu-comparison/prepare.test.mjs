@@ -44,6 +44,21 @@ test('deploy preparation writes paired matching temporary configs without tokens
   }
 });
 
+test('deploy preparation can select the account-default CPU limit without changing DNS limits', async () => {
+  const outputDirectory = await mkdtemp(path.join(os.tmpdir(), 'cpu-bench-account-default-'));
+  try {
+    const { prepared, evidence } = await prepareDeployConfigs({ suffix: 'acct1', now: 1_000_000, outputDirectory, cpuLimitMode: 'account-default' });
+    const configs = await Promise.all(prepared.map(item => readFile(path.join(outputDirectory, item.variant, 'wrangler.jsonc'), 'utf8').then(JSON.parse)));
+    for (const config of configs) {
+      assert.equal(Object.hasOwn(config, 'limits'), false);
+      assert.deepEqual(JSON.parse(config.vars.DNS_LIMITS), { maxExecutionTimeMs: 3000, maxWork: 65536, maxQueryBytes: 4096, maxResponseBytes: 16384 });
+    }
+    assert.equal(evidence.cpuLimitMode, 'account-default');
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true });
+  }
+});
+
 test('deploy preparation CLI emits safe deploy instructions without deploying or storing tokens', async () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
   const outputDirectory = await mkdtemp(path.join(os.tmpdir(), 'cpu-bench-cli-'));

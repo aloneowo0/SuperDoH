@@ -17,7 +17,7 @@ const workers = {
   baseline: { variant: 'baseline', name: 'superdoh-cpu-baseline-unit1', serviceName: 'superdoh-cpu-baseline-unit1', url: 'https://superdoh-cpu-baseline-unit1.account.workers.dev/', token: 'b'.repeat(40), expiresAt },
   candidate: { variant: 'candidate', name: 'superdoh-cpu-candidate-unit1', serviceName: 'superdoh-cpu-candidate-unit1', url: 'https://superdoh-cpu-candidate-unit1.account.workers.dev/', token: 'c'.repeat(40), expiresAt },
 };
-const receipt = { confirmed: true, firstOrdinal: 108, lastOrdinal: 147, reserved: 40 };
+const receipt = { confirmed: true, firstOrdinal: 149, lastOrdinal: 188, reserved: 40 };
 
 async function runInlinePage(html, fetchImpl, { failGlobal = false, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
@@ -355,8 +355,9 @@ test('generated standalone MCP async-arrow has ledger, secret, cache, timeout, c
   assert.match(source, /__CANDIDATE_ORIGIN__/);
   assert.match(source, /__EXPIRY_EPOCH_MS__/);
   assert.match(source, /__PRECHARGE_RECEIPT_JSON__/);
-  assert.match(source, /firstOrdinal\s*!==\s*108/);
-  assert.match(source, /lastOrdinal\s*!==\s*147/);
+  assert.match(source, /Number\.isSafeInteger\(precharge\.firstOrdinal\)/);
+  assert.match(source, /precharge\.lastOrdinal !== precharge\.firstOrdinal \+ 39/);
+  assert.doesNotMatch(source, /firstOrdinal !== 108|lastOrdinal !== 147/);
   assert.match(source, /crypto\.getRandomValues/);
   assert.match(source, /workers\/scripts\/.*\/secrets/);
   assert.match(source, /cacheTTL:\s*0/);

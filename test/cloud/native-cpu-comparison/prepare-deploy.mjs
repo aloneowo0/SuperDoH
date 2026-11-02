@@ -11,9 +11,10 @@ const compatibilityDate = '2026-10-19';
 const compatibilityFlags = ['enable_request_signal', 'global_fetch_strictly_public', 'no_nodejs_compat', 'no_nodejs_compat_v2'];
 const dnsLimits = JSON.stringify({ maxExecutionTimeMs: 3000, maxWork: 65536, maxQueryBytes: 4096, maxResponseBytes: 16384 });
 
-export async function prepareDeployConfigs({ suffix, now = Date.now(), outputDirectory = outputRoot }) {
+export async function prepareDeployConfigs({ suffix, now = Date.now(), outputDirectory = outputRoot, cpuLimitMode = 'custom-50ms' }) {
   if (typeof suffix !== 'string' || !/^[a-z0-9]{4,12}$/.test(suffix)) throw new TypeError('Use a lowercase alphanumeric temporary suffix (4-12 characters).');
   if (!Number.isSafeInteger(now)) throw new TypeError('Invalid preparation time.');
+  if (!['custom-50ms', 'account-default'].includes(cpuLimitMode)) throw new TypeError('Use cpuLimitMode "custom-50ms" or "account-default".');
   const expiry = String(now + 30 * 60 * 1000);
   const prepared = [];
   for (const variant of variants) {
@@ -28,7 +29,7 @@ export async function prepareDeployConfigs({ suffix, now = Date.now(), outputDir
       preview_urls: false,
       compatibility_date: compatibilityDate,
       compatibility_flags: compatibilityFlags,
-      limits: { cpu_ms: 50 },
+      ...(cpuLimitMode === 'custom-50ms' ? { limits: { cpu_ms: 50 } } : {}),
       vars: { CPU_BENCH_EXPIRES_AT: expiry, DNS_LIMITS: dnsLimits },
       observability: {
         enabled: true,
@@ -45,6 +46,7 @@ export async function prepareDeployConfigs({ suffix, now = Date.now(), outputDir
   const evidence = {
     suffix,
     expiresAt: expiry,
+    cpuLimitMode,
     legacySnapshot: buildEvidence.legacySnapshot,
     bundles: buildEvidence.bundles,
     configs: prepared.map(({ variant, name, configPath, configSha256 }) => ({ variant, name, configPath, configSha256 })),
@@ -57,11 +59,14 @@ const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath
 if (isCli) {
   const suffixIndex = process.argv.indexOf('--suffix');
   const suffix = suffixIndex >= 0 ? process.argv[suffixIndex + 1] : undefined;
-  if (!suffix) throw new Error('Usage: node test/cloud/native-cpu-comparison/prepare-deploy.mjs --suffix <4-12 lowercase letters/digits>');
+  if (!suffix) throw new Error('Usage: node test/cloud/native-cpu-comparison/prepare-deploy.mjs --suffix <4-12 lowercase letters/digits> [--cpu-limit-mode custom-50ms|account-default]');
   const outputDirectoryIndex = process.argv.indexOf('--output-directory');
   if (outputDirectoryIndex >= 0 && !process.argv[outputDirectoryIndex + 1]) throw new Error('--output-directory requires a path.');
   const outputDirectory = outputDirectoryIndex >= 0 ? path.resolve(process.argv[outputDirectoryIndex + 1]) : outputRoot;
-  const { expiry, prepared, evidence } = await prepareDeployConfigs({ suffix, outputDirectory });
+  const cpuLimitModeIndex = process.argv.indexOf('--cpu-limit-mode');
+  if (cpuLimitModeIndex >= 0 && !process.argv[cpuLimitModeIndex + 1]) throw new Error('--cpu-limit-mode requires a value.');
+  const cpuLimitMode = cpuLimitModeIndex >= 0 ? process.argv[cpuLimitModeIndex + 1] : 'custom-50ms';
+  const { expiry, prepared, evidence } = await prepareDeployConfigs({ suffix, outputDirectory, cpuLimitMode });
   console.log(JSON.stringify({
     status: 'prepared-only; no deploy or secret was created',
     expiresAt: expiry,
