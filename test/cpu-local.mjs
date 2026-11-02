@@ -1,4 +1,5 @@
 import fs from'node:fs';import path from'node:path';import net from'node:net';import{fileURLToPath}from'node:url';import{build}from'esbuild';import{Miniflare,Log,LogLevel}from'miniflare';import{query,decode,responseWire}from'./helpers/dns-wire.mjs';
+import { embeddedIpListsTestPlugin } from './helpers/embedded-ip-lists-plugin.mjs';
 import assert from'node:assert/strict';import{execFileSync}from'node:child_process';import{performance}from'node:perf_hooks';
 const ps=code=>execFileSync('pwsh',['-NoLogo','-NoProfile','-NonInteractive','-Command',code],{encoding:'utf8',timeout:30000}).trim();
 const cpu=pid=>{const text=ps('(Get-Process -Id '+pid+').TotalProcessorTime.TotalMilliseconds'),value=Number(text);assert.ok(text.length>0&&Number.isFinite(value)&&value>=0,'invalid process CPU counter');return value;};
@@ -8,7 +9,7 @@ if(process.platform!=='win32')throw Error('This diagnostic requires Windows proc
 if(process.argv.length!==2)throw Error('This diagnostic accepts no endpoint or mode arguments');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 console.log(JSON.stringify({evidenceKind:'Windows workerd whole-process CPU, not platform quota CPU or function CPU',processCpuIncludesAllThreads:true,counterPrecision:'coarse OS counter',zeroDoesNotMeanNoCpu:true,onlineRequests:0}));
-const bundled=await build({entryPoints:[path.join(root,'src/worker.js')],bundle:true,write:false,external:['cloudflare:sockets'],format:'esm',platform:'browser',plugins:[{name:'external-wasm',setup(api){api.onResolve({filter:/[.]wasm$/},args=>({path:'../'+path.relative(root,path.resolve(args.resolveDir,args.path)).split(path.sep).join('/'),external:true}));}}]});
+const bundled=await build({entryPoints:[path.join(root,'src/worker.js')],bundle:true,write:false,external:['cloudflare:sockets'],format:'esm',platform:'browser',plugins: [embeddedIpListsTestPlugin(), {name:'external-wasm',setup(api){api.onResolve({filter:/[.]wasm$/},args=>({path:'../'+path.relative(root,path.resolve(args.resolveDir,args.path)).split(path.sep).join('/'),external:true}));}}]});
 const sockets=new Set();let connections=0;
 const server=net.createServer(socket=>{connections++;sockets.add(socket);socket.on('error',()=>{});socket.on('close',()=>sockets.delete(socket));socket.once('data',()=>socket.end(Buffer.from([21,3,3,0,2,2,40])));});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));

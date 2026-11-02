@@ -1,0 +1,13 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  // Deployment must rename this template to a unique isolated test Worker.
+  "name": "native-cel-gate-template",
+  "main": "../../../.acceptance/native-cel/bundle.js",
+  "keep_vars": true,
+  "compatibility_date": "2026-10-19",
+  "compatibility_flags": ["enable_request_signal", "global_fetch_strictly_public", "no_nodejs_compat", "no_nodejs_compat_v2"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": { "EXPIRES_AT": "0", "REQUEST_LIMIT": "200" },
+  "observability": { "enabled": true, "logs": { "invocation_logs": false }, "traces": { "enabled": false } }
+}

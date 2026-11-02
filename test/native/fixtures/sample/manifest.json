@@ -1,0 +1,9 @@
+{
+  "id": "sample",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "dependencies": { "dns": "1.0.0" },
+  "operations": ["emptyAnswer", "checkContext", "checkUpstream", "badValue", "injectScopedEcs", "noResponse", "renameQuery", "rewriteAndKeepResponse", "fetchWithUnlinkedSignal", "extendedRcode", "boundedValue", "preparedEdit", "cacheWithUnlinkedSignal", "tcpWithUnlinkedBudget", "connectAndIgnoreCancellation", "mutateViewThenThrow"],
+  "services": [],
+  "resources": []
+}

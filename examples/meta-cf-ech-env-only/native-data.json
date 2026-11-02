@@ -1,0 +1,51 @@
+{
+  "limits": {
+    "maxConfigBytes": 131072,
+    "maxConditionNodes": 2048,
+    "maxConditionSteps": 65536,
+    "maxNetworkRequests": 6,
+    "maxExecutionTimeMs": 10000,
+    "upstreamTimeoutMs": 2000
+  },
+  "dns": {
+    "upstreams": {
+      "resolver": { "transport": "https", "url": "https://dns.google/dns-query" },
+      "echPrimary": { "transport": "https", "url": "https://cloudflare-dns.com/dns-query" },
+      "echSecondary": { "transport": "https", "url": "https://dns.google/dns-query" }
+    },
+    "cache": { "read": true, "write": true, "maxTtl": 300 }
+  },
+  "native": {
+    "domainLists": {
+      "meta": {
+        "kind": "inline",
+        "entries": [
+          "facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com", "messenger.com",
+          "whatsapp.com", "whatsapp.net", "threads.net", "meta.com", "oculus.com", "fbsbx.com",
+          "thefacebook.com", "connect.facebook.net", "fb.com", "www.facebook.com", "m.facebook.com",
+          "b-graph.facebook.com", "www.instagram.com", "i.instagram.com", "lookaside.facebook.com",
+          "graph.facebook.com", "edge-mqtt.facebook.com", "www.messenger.com", "www.threads.net",
+          "web.whatsapp.com", "xx.fbcdn.net"
+        ]
+      },
+      "cfRemap": {
+        "kind": "inline",
+        "entries": ["twimg.com", "twitter.com", "x.com", "t.co", "pixiv.net", "native-cf.example"]
+      }
+    },
+    "ipLists": {
+      "cloudflare": {
+        "kind": "remote",
+        "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cloudflare.txt",
+        "format": "text",
+        "cacheTtl": 3600
+      },
+      "meta": {
+        "kind": "remote",
+        "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/facebook.txt",
+        "format": "text",
+        "cacheTtl": 3600
+      }
+    }
+  }
+}

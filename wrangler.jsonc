@@ -2,7 +2,8 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "superdoh",
   "main": "src/worker.js",
-  "build": { "command": "node scripts/build-ip-lists.mjs" },
+  "build": { "command": "npm run build" },
+  // Build validates the generated Native library registry and a deployment IP-list snapshot; failures block upload.
   // Runtime JSON variables are managed in the Dashboard; do not erase them on code deploy.
   "keep_vars": true,
   // Keep the public entry aligned with the pinned workerd behavior tests.
@@ -15,6 +16,7 @@
     "logs": { "invocation_logs": false },
     "traces": { "enabled": false }
   }
-  // DNS_RULE_*, DNS_LIMITS and DNS_UPSTREAMS are deployment environment bindings.
+  // DNS_CONFIG, DNS_LIMITS, DNS_PATHS and DNS_JSON are Dashboard-managed runtime variables.
   // DNS_PATH_KEY is an optional Secret; never put its value in this file.
+  // DNS_IP_LIST_SOURCES is build-only input supplied to the deployment build environment, not a runtime binding.
 }

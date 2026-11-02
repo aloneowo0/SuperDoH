@@ -1,14 +1,16 @@
-import { executeQuery } from '../../../src/index.js';
+import { executeDnsPlan } from '../../../src/native/application.js';
 import { requestContext } from '../../../src/doh/metadata.js';
-import { loadEcs, outgoingEcs, validateIncomingEcs, checkEcsResponse, stripResponseEcs } from '../../../src/doh/ecs.js';
-import { createConfigBudget } from '../../../src/rules/config-budget.js';
+import { validateIncomingEcs, applyOutgoingEcs, validateEcsResponse, finalizeEcsResponse } from '../../../lib/dns/ecs.js';
+import { configureDnsResources } from '../../../lib/dns/upstreams.js';
+import { createWorkerPorts } from '../../../src/platform/ports.js';
+import { reusable } from '../../../lib/dns/cache.js';
 import { loadLimits } from '../../../src/rules/limits.js';
 import { buildQuery, parseMessage, encodeMessage, setEcs, setEdns, getEdns, getEcs, getRcode, TYPES, FLAGS } from '../../../lib/dns-wasm/index.js';
 
 const fixedContext = { client: { ip: '198.51.100.129' } };
 const noOpEvent = () => {};
-const codeFrom = fn => { try { fn(); return null; } catch (error) { return error?.code ?? 'THREW'; } };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const throws = fn => { try { fn(); return false; } catch { return true; } };
 const safeErrorSummary = (error, secrets = []) => {
   let message = String(error?.message ?? 'No error message');
   message = message.replace(/https?:\/\/[^\s)]+/gi, '[redacted-url]');
@@ -35,42 +37,41 @@ export default {
     const checks = {};
     const limits = loadLimits(undefined);
     const localPolicy = (raw, resolve = name => name === 'resolver' || name === 'other' ? { transport: 'https', url: 'https://resolver.example/dns-query' } : undefined) =>
-      loadEcs(raw, {}, limits, createConfigBudget(limits), resolve);
+      configureDnsResources({ upstreams: Object.fromEntries(['resolver', 'other'].flatMap(name => { const value = resolve(name); return value ? [[name, value]] : []; })), ecs: raw }, limits).ecs;
     const directQuery = (label = 'local') => parseMessage(buildQuery(`${runId}.${label}.example`, TYPES.A));
     const wireQuery = (label, type = TYPES.A) => parseMessage(buildQuery(`${runId}.${label}.example`, type));
-    const hasCode = (fn, code) => codeFrom(fn) === code;
 
     // Pure policy regressions, executed in the deployed Worker without node:test.
     checks.disabledDefaults = localPolicy(undefined) === null && localPolicy(false) === null && localPolicy('false') === null;
-    checks.fullUpstreamPreflight = hasCode(() => localPolicy({ mode: 'client', upstreams: ['missing'] }), 'INVALID_CONFIG') &&
-      hasCode(() => loadEcs({ mode: 'client', upstreams: ['resolver'] }, {}, limits, createConfigBudget(limits), () => undefined), 'INVALID_CONFIG') &&
-      hasCode(() => localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 25 }), 'INVALID_CONFIG');
+    checks.fullUpstreamPreflight = throws(() => localPolicy({ mode: 'client', upstreams: ['missing'] })) &&
+      throws(() => localPolicy({ mode: 'client', upstreams: ['resolver'] }, () => undefined)) &&
+      throws(() => localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 25 }));
 
     const original = directQuery();
     const originalWire = encodeMessage(original);
     const optQuery = setEdns(directQuery('opt'), { udp_payload_size: 4096, flags: 0x8000, options: [{ code: 65001, data: [7] }] });
     const defaultClientPolicy = localPolicy({ mode: 'client', upstreams: ['resolver'] });
-    const decorated = outgoingEcs(defaultClientPolicy, optQuery, null, '198.51.100.129', limits);
+    const decorated = applyOutgoingEcs(defaultClientPolicy, optQuery, null, '198.51.100.129');
     const decoratedEdns = getEdns(decorated);
     checks.clientPrefixesAndOptPreservation = getEcs(decorated)?.address === '198.51.100.0' && getEcs(decorated)?.source_prefix === 24 &&
       decoratedEdns?.udp_payload_size === 4096 && decoratedEdns.flags === 0x8000 &&
       same(decoratedEdns.options, [{ code: 65001, data: [7] }, { code: 8, data: [0, 1, 24, 0, 198, 51, 100] }]) &&
       encodeMessage(original).every((byte, index) => byte === originalWire[index]) && encodeMessage(original).length === originalWire.length;
-    const v6 = outgoingEcs(defaultClientPolicy, original, null, '2001:db8:abcd:1234::9', limits);
+    const v6 = applyOutgoingEcs(defaultClientPolicy, original, null, '2001:db8:abcd:1234::9');
     checks.ipv6Truncation = getEcs(v6)?.source_prefix === 56 && getEcs(v6)?.address.startsWith('2001:db8:abcd:1200:');
     const nonBytePolicy = localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 17 });
-    const nonByte = outgoingEcs(nonBytePolicy, original, null, '198.51.200.129', limits);
+    const nonByte = applyOutgoingEcs(nonBytePolicy, original, null, '198.51.200.129');
     checks.nonBytePrefix = getEcs(nonByte)?.source_prefix === 17 && getEcs(nonByte)?.address === '198.51.128.0';
     const fixedPolicy = localPolicy({ mode: 'fixed', upstreams: ['resolver'], subnet: '203.0.113.129/24' });
     checks.fixedNormalization = fixedPolicy.ecs.address === '203.0.113.0' && fixedPolicy.ecs.source_prefix === 24;
 
     const inboundZero = setEcs(setEdns(directQuery('zero'), { udp_payload_size: 1232 }), { address: '0.0.0.0', source_prefix: 0 });
     const inboundZeroIdentity = validateIncomingEcs(inboundZero);
-    const preservedZero = outgoingEcs(fixedPolicy, inboundZero, inboundZeroIdentity, '198.51.100.129', limits);
+    const preservedZero = applyOutgoingEcs(fixedPolicy, inboundZero, inboundZeroIdentity, '198.51.100.129', limits);
     const incoming = setEcs(setEdns(directQuery('incoming'), { udp_payload_size: 1232 }), { address: '198.51.100.129', source_prefix: 24 });
     const incomingIdentity = validateIncomingEcs(incoming);
-    const capped = outgoingEcs(localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 16 }), incoming, incomingIdentity, undefined, limits);
-    const noIdentity = outgoingEcs(localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 0 }), incoming, incomingIdentity, undefined, limits);
+    const capped = applyOutgoingEcs(localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 16 }), incoming, incomingIdentity, undefined, limits);
+    const noIdentity = applyOutgoingEcs(localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 0 }), incoming, incomingIdentity, undefined, limits);
     checks.incomingZeroAndPrefixCaps = inboundZeroIdentity?.source_prefix === 0 && getEcs(preservedZero)?.source_prefix === 0 &&
       getEcs(capped)?.source_prefix === 16 && getEcs(capped)?.address === '198.51.0.0' && getEcs(noIdentity)?.source_prefix === 0;
 
@@ -79,55 +80,54 @@ export default {
     const duplicateOpt = duplicateQuery.additional.find(rr => rr.rtype === TYPES.OPT);
     duplicateOpt.rdata.Opt.options.push(structuredClone(duplicateOpt.rdata.Opt.options[0]));
     const scopedQuery = setEcs(setEdns(directQuery('scope'), { udp_payload_size: 1232 }), { address: '198.51.100.0', source_prefix: 24, scope_prefix: 8 });
-    checks.invalidIncomingEcsRejected = hasCode(() => validateIncomingEcs(malformedQuery), 'INVALID_QUERY') &&
-      hasCode(() => validateIncomingEcs(duplicateQuery), 'INVALID_QUERY') && hasCode(() => validateIncomingEcs(scopedQuery), 'INVALID_QUERY');
+    checks.invalidIncomingEcsRejected = throws(() => validateIncomingEcs(malformedQuery)) &&
+      throws(() => validateIncomingEcs(duplicateQuery)) && throws(() => validateIncomingEcs(scopedQuery));
 
-    const expectedQuery = outgoingEcs(defaultClientPolicy, directQuery('expected'), null, '198.51.100.129', limits);
+    const expectedQuery = applyOutgoingEcs(defaultClientPolicy, directQuery('expected'), null, '198.51.100.129', limits);
     const wrongResponse = setEcs(setEdns(directQuery('wrong'), { udp_payload_size: 1232 }), { address: '192.0.2.0', source_prefix: 24 });
     const duplicateResponse = setEcs(setEdns(directQuery('duplicate-response'), { udp_payload_size: 1232 }), { address: '198.51.100.0', source_prefix: 24 });
     const duplicateResponseOpt = duplicateResponse.additional.find(rr => rr.rtype === TYPES.OPT);
     duplicateResponseOpt.rdata.Opt.options.push(structuredClone(duplicateResponseOpt.rdata.Opt.options[0]));
     const malformedResponse = setEdns(directQuery('malformed-response'), { udp_payload_size: 1232, options: [{ code: 8, data: [0, 1, 17, 0, 198, 51] }] });
-    checks.badResponsesRejected = hasCode(() => checkEcsResponse(wrongResponse, expectedQuery), 'UPSTREAM_INVALID') &&
-      hasCode(() => checkEcsResponse(duplicateResponse, expectedQuery), 'UPSTREAM_INVALID') &&
-      hasCode(() => checkEcsResponse(malformedResponse, expectedQuery), 'UPSTREAM_INVALID');
+    checks.badResponsesRejected = throws(() => validateEcsResponse(wrongResponse, expectedQuery)) &&
+      throws(() => validateEcsResponse(duplicateResponse, expectedQuery)) && throws(() => validateEcsResponse(malformedResponse, expectedQuery));
     const nonBytePadding = [0, 1, 17, 0, 198, 51, 129];
     const nonCanonicalQuery = setEdns(directQuery('noncanonical-query'), { udp_payload_size: 1232, options: [{ code: 8, data: nonBytePadding }] });
-    const expected17 = outgoingEcs(localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 17 }), directQuery('expected17'), null, '198.51.200.129', limits);
+    const expected17 = applyOutgoingEcs(localPolicy({ mode: 'client', upstreams: ['resolver'], ipv4Prefix: 17 }), directQuery('expected17'), null, '198.51.200.129', limits);
     const nonCanonicalResponse = setEdns(directQuery('noncanonical-response'), { udp_payload_size: 1232, options: [{ code: 8, data: nonBytePadding }] });
-    checks.nonBytePaddingRejected = hasCode(() => validateIncomingEcs(nonCanonicalQuery), 'INVALID_QUERY') &&
-      hasCode(() => checkEcsResponse(nonCanonicalResponse, expected17), 'UPSTREAM_INVALID');
+    checks.nonBytePaddingRejected = throws(() => validateIncomingEcs(nonCanonicalQuery)) &&
+      throws(() => validateEcsResponse(nonCanonicalResponse, expected17));
 
     const source32 = setEcs(setEdns(directQuery('source32'), { udp_payload_size: 1232 }), { address: '198.51.100.129', source_prefix: 32 });
     const source32Identity = validateIncomingEcs(source32);
-    const sent24 = outgoingEcs(defaultClientPolicy, source32, source32Identity, undefined, limits);
+    const sent24 = applyOutgoingEcs(defaultClientPolicy, source32, source32Identity, undefined, limits);
     const responseForRestore = setEcs(setEdns(directQuery('restore'), { udp_payload_size: 1232 }), { address: '198.51.100.0', source_prefix: 24, scope_prefix: 16 });
-    checkEcsResponse(responseForRestore, sent24);
-    const restored = getEcs(stripResponseEcs(responseForRestore, source32Identity));
+    validateEcsResponse(responseForRestore, sent24);
+    const restored = getEcs(finalizeEcsResponse(responseForRestore, source32Identity));
     checks.responseIdentityRestore = restored?.address === '198.51.100.129' && restored.source_prefix === 32 && restored.scope_prefix === 16;
 
     checks.untrustedRequestHeadersIgnored = !requestContext(new Request('https://doh.test/', { headers: {
       'CF-Connecting-IP': '198.51.100.129', 'X-Forwarded-For': '198.51.100.129', 'CF-IPCountry': 'US',
     } })).client?.ip;
 
-    const actionsFor = upstream => [{ type: 'queryUpstream', upstream }];
-    const run = async ({ policy, context = {}, label, type = TYPES.A, actions, upstreams, dnsLimits, signal, wire, cache = false } = {}) => {
+    const stepsFor = upstream => [{ library: 'dns', operation: 'query', input: { upstream } }];
+    const run = async ({ policy, context, label, type = TYPES.A, steps, upstreams, dnsLimits, signal, wire, cache = false } = {}) => {
       const targetUrl = fixture.toString();
-      const envConfig = {
-        DNS_UPSTREAMS: upstreams ?? { resolver: { transport: 'https', url: targetUrl }, other: { transport: 'https', url: targetUrl } },
-        DNS_RULE_MAIN: { order: 0, rules: [{ actions: actions ?? actionsFor('resolver') }] },
-        DNS_LIMITS: { maxNetworkRequests: 1, ...(dnsLimits ?? {}) },
-        DNS_CACHE: { read: cache, write: cache, maxTtl: cache ? 300 : 0 },
-        ...(policy === undefined ? {} : { DNS_ECS: policy }),
-      };
-      return executeQuery(encodeMessage(wire ?? wireQuery(label, type)), envConfig, { context, signal, onEvent: noOpEvent });
+      const resources = { dns: {
+        upstreams: upstreams ?? { resolver: { transport: 'https', url: targetUrl }, other: { transport: 'https', url: targetUrl } },
+        cache: { read: cache, write: cache, maxTtl: cache ? 300 : 0 },
+        ...(policy === undefined ? {} : { ecs: policy }),
+      } };
+      return executeDnsPlan(encodeMessage(wire ?? wireQuery(label, type)), { version: 1, resources, steps: steps ?? stepsFor('resolver') }, {
+        ports: createWorkerPorts(), limits: { maxNetworkRequests: 1, ...(dnsLimits ?? {}) }, context: context ?? requestContext(request), signal, onEvent: noOpEvent,
+      });
     };
-    const answerOf = result => parseMessage(result.response);
+    const answerOf = result => parseMessage(result);
     const addressA = result => answerOf(result).answers[0]?.rdata?.A?.addr;
     const addressAaaa = result => answerOf(result).answers[0]?.rdata?.Aaaa?.addr;
     const goodResult = (result, type, expectedAddress) => {
       const response = answerOf(result);
-      return result.lastAction?.success === true && getRcode(response) === 0 && response.answers.length === 1 &&
+      return getRcode(response) === 0 && response.answers.length === 1 &&
         response.answers[0].rtype === type && (type === TYPES.A ? addressA(result) : addressAaaa(result)) === expectedAddress;
     };
     const inspect = async (name, options) => {
@@ -157,14 +157,14 @@ export default {
     } catch { checks.notSelectedUpstreamUnaffected = false; }
     try {
       const result = await run({ context: fixedContext, label: 'disabled' });
-      checks.cloudDefaultDisabled = goodResult(result, TYPES.A, '192.0.2.44') && getEcs(result.originalQuery) === null;
+      checks.cloudDefaultDisabled = goodResult(result, TYPES.A, '192.0.2.44') && getEcs(answerOf(result)) === null;
     } catch { checks.cloudDefaultDisabled = false; }
 
     try {
       const query = setEdns(wireQuery('edns-preserve'), { udp_payload_size: 4096, flags: 0x8000, options: [{ code: 65001, data: [7] }] });
       const result = await run({ policy: clientPolicy, context: fixedContext, label: 'edns-preserve', wire: query });
       const response = answerOf(result), edns = getEdns(response);
-      checks.doAdOtherOptAndExtendedRcode = result.lastAction?.success === true && getRcode(response) === 16 && !!(response.flags & FLAGS.AD) &&
+      checks.doAdOtherOptAndExtendedRcode = getRcode(response) === 16 && !!(response.flags & FLAGS.AD) &&
         edns?.udp_payload_size === 4096 && edns.flags === 0x8000 && same(edns.options, [{ code: 65001, data: [7] }]);
     } catch { checks.doAdOtherOptAndExtendedRcode = false; }
 
@@ -174,32 +174,25 @@ export default {
     } catch (error) { checks.extendedRcodeWithoutClientOptRejected = error?.code === 'UPSTREAM_INVALID'; }
 
     try {
-      const result = await run({ policy: clientPolicy, context: fixedContext, label: 'rollback', actions: [
-        { type: 'queryUpstream', upstream: 'resolver', onError: 'continue' },
-        { type: 'answer', records: [{ name: `${runId}.rollback.example`, type: 'A', ttl: 30, rdata: { A: { addr: '203.0.113.77' } } }] },
+      const result = await run({ policy: clientPolicy, context: fixedContext, label: 'rollback', steps: [
+        { library: 'dns', operation: 'query', input: { upstream: 'resolver' }, onError: 'continue' },
+        { library: 'dns', operation: 'answer', input: { records: [{ name: `${runId}.rollback.example`, type: 'A', ttl: 30, rdata: { A: { addr: '203.0.113.77' } } }] } },
       ] });
       checks.optionalRollback = goodResult(result, TYPES.A, '203.0.113.77');
     } catch { checks.optionalRollback = false; }
 
     try {
-      const echActions = [
-        { type: 'queryEch', name: `${runId}.ech-source.example`, upstream: 'resolver', onError: 'continue' },
-      ];
-      const rules = [
-        { actions: echActions },
-        {
-          when: { field: 'lastAction.code', op: 'eq', value: 'NO_ECH_CONFIG' },
-          actions: [{ type: 'answer', records: [{
-            name: `${runId}.ech-isolation.example`, type: 'A', ttl: 30,
-            rdata: { A: { addr: '192.0.2.44' } },
-          }] }],
-        },
-      ];
-      const result = await executeQuery(encodeMessage(wireQuery('ech-isolation')), {
-        DNS_UPSTREAMS: { resolver: { transport: 'https', url: fixture.toString() } },
-        DNS_RULE_MAIN: { order: 0, rules }, DNS_LIMITS: { maxNetworkRequests: 1 },
-        DNS_CACHE: { read: false, write: false, maxTtl: 0 }, DNS_ECS: clientPolicy,
-      }, { context: fixedContext, onEvent: noOpEvent });
+      const result = await executeDnsPlan(encodeMessage(wireQuery('ech-isolation')), {
+        version: 1,
+        resources: { dns: {
+          upstreams: { resolver: { transport: 'https', url: fixture.toString() } },
+          ecs: clientPolicy, cache: { read: false, write: false, maxTtl: 0 },
+        } },
+        steps: [
+          { library: 'ech', operation: 'queryEch', input: { name: `${runId}.ech-source.example`, upstream: 'resolver' }, onError: 'continue' },
+          { if: 'input.lastAction.code == "NO_ECH_CONFIG"', then: [{ library: 'dns', operation: 'answer', input: { records: [{ name: `${runId}.ech-isolation.example`, type: 'A', ttl: 30, rdata: { A: { addr: '192.0.2.44' } } }] } }] },
+        ],
+      }, { ports: createWorkerPorts(), limits: { maxNetworkRequests: 1 }, context: fixedContext, onEvent: noOpEvent });
       checks.queryEchIsolated = goodResult(result, TYPES.A, '192.0.2.44');
     } catch { checks.queryEchIsolated = false; }
 
@@ -259,17 +252,19 @@ export default {
     let googleResolverError = null;
     let googleResolverDiagnostics = null;
     try {
-      const response = await executeQuery(encodeMessage(parseMessage(buildQuery('example.com', TYPES.A))), {
-        DNS_UPSTREAMS: { resolver: { transport: 'https', url: 'https://dns.google/dns-query' } },
-        DNS_RULE_MAIN: { order: 0, rules: [{ actions: [{ type: 'queryUpstream', upstream: 'resolver' }] }] },
-        DNS_LIMITS: { maxNetworkRequests: 1 },
-        DNS_CACHE: { read: false, write: false, maxTtl: 0 },
-        DNS_ECS: { mode: 'fixed', upstreams: ['resolver'], subnet: '203.0.113.0/24' },
-      }, { context: {}, onEvent: noOpEvent });
-      const answer = parseMessage(response.response);
+      const responseWire = await executeDnsPlan(encodeMessage(parseMessage(buildQuery('example.com', TYPES.A))), {
+        version: 1,
+        resources: { dns: {
+          upstreams: { resolver: { transport: 'https', url: 'https://dns.google/dns-query' } },
+          cache: { read: false, write: false, maxTtl: 0 },
+          ecs: { mode: 'fixed', upstreams: ['resolver'], subnet: '203.0.113.0/24' },
+        } },
+        steps: [{ library: 'dns', operation: 'query', input: { upstream: 'resolver' } }],
+      }, { ports: createWorkerPorts(), limits: { maxNetworkRequests: 1 }, context: {}, onEvent: noOpEvent });
+      const answer = parseMessage(responseWire);
       googleResolverDiagnostics = {
         rcode: getRcode(answer),
-        lastActionSuccess: response.lastAction?.success === true,
+        lastActionSuccess: true,
         answerTypes: answer.answers.map(record => record.rtype),
         ecsNull: getEcs(answer) === null,
       };

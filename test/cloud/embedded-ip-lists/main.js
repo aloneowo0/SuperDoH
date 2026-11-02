@@ -6,11 +6,28 @@ import { buildSnapshots, sourceDefinitions } from '../../../scripts/lib/build-ip
 import { buildQuery, parseMessage, matchResponse, getRcode } from '../../../lib/dns-wasm/index.js';
 import { readBody } from '../../../src/doh/body.js';
 import { compileList } from '../../../lib/ip-list/index.js';
-import { loadIpLists } from '../../../src/rules/ip-lists.js';
-import { loadLimits } from '../../../src/rules/limits.js';
-import { createConfigBudget } from '../../../src/rules/config-budget.js';
-import { createBudget } from '../../../src/doh/budget.js';
+import { executeDnsPlan } from '../../../src/native/application.js';
+import { createIsolatedPorts } from '../../../src/platform/ports.js';
 import embeddedData from '../../../src/generated/ip-lists.js';
+
+function embeddedHarness() {
+  const calls = { fetch: 0, get: 0, put: 0 };
+  const isolated = createIsolatedPorts();
+  const ports = Object.freeze({
+    ...isolated,
+    network: Object.freeze({ ...isolated.network, async fetch() { calls.fetch++; throw Error('unexpected Native embedded-list fetch'); } }),
+    cache: Object.freeze({ ...isolated.cache, async get() { calls.get++; throw Error('unexpected Native embedded-list cache read'); }, async put() { calls.put++; throw Error('unexpected Native embedded-list cache write'); } }),
+  });
+  const run = (ipLists, steps, limits = {}) => executeDnsPlan(buildQuery('embedded.example', 1), {
+    version: 1,
+    resources: { native: { ipLists } },
+    steps,
+  }, { ports, embedded: { ipLists: embeddedData }, limits });
+  return { calls, run };
+}
+
+const embeddedAnswer = { library: 'dns', operation: 'answer', input: { records: [{ name: 'embedded.example', type: 'A', ttl: 45, rdata: { A: { addr: '192.0.2.45' } } }] } };
+const responseHasEmbeddedAnswer = wire => parseMessage(wire).answers.some(record => record.rtype === 1 && record.ttl === 45 && record.rdata.A.addr === '192.0.2.45');
 
 export default { async fetch(request, env) {
   if (request.method !== 'POST' || !await authorized(request, env)) return new Response('', { status: 404 });
@@ -59,47 +76,69 @@ export default { async fetch(request, env) {
     for (const [name, value] of [['missing', undefined], ['empty', '{}'], ['http', '{"list":{"url":"http://example.com","format":"text"}}'], ['format', '{"list":{"url":"https://example.com","format":"csv"}}'], ['unknown', '{"list":{"url":"https://example.com","format":"text","extra":true}}']]) await test('reject-config-' + name, () => reject(() => sourceDefinitions(value)));
     await test('partial-build-not-returned', () => reject(() => buildSnapshots(JSON.stringify({ one: { url: 'https://fixture.invalid/one', format: 'text' }, two: { url: 'https://fixture.invalid/two', format: 'text' } }), async url => new Response(url.endsWith('/one') ? '192.0.2.0/24' : 'BAD'))));
   } else if (path === 'embedded') {
-    const limits = loadLimits(undefined), budget = createBudget(10000);
-    const originalFetch = globalThis.fetch, originalOpen = caches.open;
-    let networkCalls = 0, cacheCalls = 0;
-    globalThis.fetch = async () => { networkCalls++; throw Error('unexpected fetch'); };
-    caches.open = async () => { cacheCalls++; throw Error('unexpected cache access'); };
-    const prepare = async (definition, changes = {}) => {
-      const cap = { ...limits, ...changes };
-      return loadIpLists({ DNS_IP_LISTS: definition }, cap, createConfigBudget(cap)).prepare(new Set(Object.keys(definition)), budget, () => { networkCalls++; throw Error('unexpected network allowance'); });
+    const harness = embeddedHarness();
+    const checkEmbedded = async (ipLists, listName, address, expected, limits = {}) => {
+      const wire = await harness.run(ipLists, [
+        { data: 'loadList', input: { type: 'ip', name: listName }, as: 'loaded' },
+        { data: 'matchIp', input: { name: listName, address }, as: 'matched' },
+        { if: `input.results.loaded.entries > 0 && input.results.matched == ${expected}`, then: [embeddedAnswer] },
+      ], limits);
+      check(responseHasEmbeddedAnswer(wire), `Native embedded membership mismatch for ${listName}:${address}`);
     };
-    try {
-      await test('production-indexes-no-io', async () => {
-        const values = await prepare({ cloudflare: { embedded: 'cloudflare' }, meta: { embedded: 'meta' } });
-        check(values.get('cloudflare').index.contains('104.26.10.221'), 'CF identity');
-        check(values.get('meta').index.contains('57.144.44.1'), 'Meta identity');
-      });
-      await test('repeat-reuses-same-index', async () => { const one = await prepare({ list: { embedded: 'cloudflare' } }), two = await prepare({ list: { embedded: 'cloudflare' } }); check(one.get('list').index === two.get('list').index, 'recompiled index'); });
-      await test('unknown-embedded-fails', () => reject(() => prepare({ list: { embedded: 'missing' } })));
-      await test('mixed-source-fails', () => reject(() => prepare({ list: { embedded: 'meta', url: 'https://example.com', format: 'text' } })));
-      await test('entry-limit-fails', () => reject(() => prepare({ list: { embedded: 'meta' } }, { maxIpListEntries: 1 })));
-      await test('byte-limit-fails', () => reject(() => prepare({ list: { embedded: 'meta' } }, { maxIpListBytes: 1 })));
-      await test('state-limit-fails', () => reject(() => prepare({ list: { embedded: 'meta' } }, { maxIpListStateBytes: 1 })));
-      await test('zero-network-and-cache-operations', () => check(networkCalls === 0 && cacheCalls === 0, 'embedded path performed I/O'));
-    } finally { globalThis.fetch = originalFetch; caches.open = originalOpen; budget.dispose(); }
+    await test('generated-snapshots-match-through-native-entry-without-io', async () => {
+      const ipLists = { cloudflare: { kind: 'embedded', id: 'cloudflare' }, meta: { kind: 'embedded', id: 'meta' } };
+      const wire = await harness.run(ipLists, [
+        { data: 'loadList', input: { type: 'ip', name: 'cloudflare' }, as: 'cf' },
+        { data: 'loadList', input: { type: 'ip', name: 'meta' }, as: 'meta' },
+        { data: 'matchIp', input: { name: 'cloudflare', address: '104.26.10.221' }, as: 'cfMatch' },
+        { data: 'matchIp', input: { name: 'meta', address: '57.144.44.1' }, as: 'metaMatch' },
+        { data: 'matchIp', input: { name: 'cloudflare', address: '192.0.2.1' }, as: 'cfMiss' },
+        { data: 'matchIp', input: { name: 'meta', address: '192.0.2.1' }, as: 'metaMiss' },
+        { if: 'input.results.cf.entries > 0 && input.results.meta.entries > 0 && input.results.cfMatch == true && input.results.metaMatch == true && input.results.cfMiss == false && input.results.metaMiss == false', then: [embeddedAnswer] },
+      ]);
+      check(responseHasEmbeddedAnswer(wire), 'generated Native embedded snapshot membership');
+    });
+    await test('repeated-native-use-retains-embedded-membership', async () => {
+      const ipLists = { list: { kind: 'embedded', id: 'cloudflare' } };
+      await checkEmbedded(ipLists, 'list', '104.26.10.221', true);
+      await checkEmbedded(ipLists, 'list', '104.26.10.221', true);
+    });
+    await test('unknown-embedded-fails', () => reject(() => harness.run({ list: { kind: 'embedded', id: 'missing' } }, [embeddedAnswer])));
+    await test('mixed-source-fails', () => reject(() => harness.run({ list: { kind: 'embedded', id: 'meta', url: 'https://example.com/list', format: 'text' } }, [embeddedAnswer])));
+    await test('entry-limit-fails', () => reject(() => harness.run({ list: { kind: 'embedded', id: 'meta' } }, [embeddedAnswer], { maxIpListEntries: 1 })));
+    await test('byte-limit-fails', () => reject(() => harness.run({ list: { kind: 'embedded', id: 'meta' } }, [embeddedAnswer], { maxIpListBytes: 1 })));
+    await test('state-limit-fails', () => reject(() => harness.run({ list: { kind: 'embedded', id: 'meta' } }, [embeddedAnswer], { maxIpListStateBytes: 1 })));
+    await test('zero-native-network-and-cache-operations', () => check(harness.calls.fetch === 0 && harness.calls.get === 0 && harness.calls.put === 0, 'Native embedded path performed network/cache I/O'));
   } else if (path === 'equivalence/cloudflare' || path === 'equivalence/meta') {
     const name = path.split('/')[1];
     await test('all-source-boundaries-' + name, async () => {
       const parts = Number(env[name === 'cloudflare' ? 'CF_PARTS' : 'META_PARTS']);
       const encoded = Array.from({ length: parts }, (_, i) => env[(name === 'cloudflare' ? 'CF_' : 'META_') + i]).join('');
       const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
-      const reference = compileList(bytes, 'text', 4096, 262144), snapshot = embeddedData[name].snapshot;
-      const limits = loadLimits(undefined), budget = createBudget(10000);
-      try {
-        const index = (await loadIpLists({ DNS_IP_LISTS: { list: { embedded: name } } }, limits, createConfigBudget(limits)).prepare(new Set(['list']), budget, () => { throw Error('network'); })).get('list').index;
-        check(reference.entries === index.entries, 'entry count');
-        let checked = 0;
-        for (const [i, ranges] of snapshot.ranges.entries()) for (const [start, end] of ranges) for (const bits of [BigInt('0x' + start) - 1n, BigInt('0x' + start), BigInt('0x' + end), BigInt('0x' + end) + 1n]) {
-          const family = i ? 128 : 32; if (bits < 0n || bits >= 1n << BigInt(family)) continue;
-          const key = family + ':' + bits.toString(16); check(reference.containsKey(key) === index.containsKey(key), 'membership mismatch'); checked++;
+      const reference = compileList(bytes, 'text', 4096, 262144), ranges = embeddedData[name].snapshot.ranges;
+      const harness = embeddedHarness(), ipLists = { list: { kind: 'embedded', id: name } };
+      const samples = [];
+      for (const [familyIndex, familyRanges] of ranges.entries()) for (const [start, end] of familyRanges) {
+        const family = familyIndex ? 128 : 32;
+        for (const bits of [BigInt('0x' + start) - 1n, BigInt('0x' + start), BigInt('0x' + end), BigInt('0x' + end) + 1n]) {
+          if (bits < 0n || bits >= 1n << BigInt(family)) continue;
+          const address = family === 32
+            ? [24n, 16n, 8n, 0n].map(shift => Number((bits >> shift) & 255n)).join('.')
+            : Array.from({ length: 8 }, (_, index) => Number((bits >> BigInt((7 - index) * 16)) & 65535n).toString(16)).join(':');
+          samples.push({ address, expected: reference.containsKey(`${family}:${bits.toString(16)}`) });
         }
-        check(checked > 0, 'no boundaries checked');
-      } finally { budget.dispose(); }
+      }
+      check(samples.length > 0, 'no source boundaries checked');
+      for (let start = 0; start < samples.length; start += 64) {
+        const batch = samples.slice(start, start + 64);
+        const steps = [{ data: 'loadList', input: { type: 'ip', name: 'list' }, as: 'loaded' }];
+        for (let index = 0; index < batch.length; index++) steps.push({ data: 'matchIp', input: { name: 'list', address: batch[index].address }, as: `probe${index}` });
+        const checks = batch.map((sample, index) => `input.results.probe${index} == ${sample.expected}`).join(' && ');
+        steps.push({ if: `input.results.loaded.entries == ${reference.entries} && ${checks}`, then: [embeddedAnswer] });
+        const wire = await harness.run(ipLists, steps);
+        check(responseHasEmbeddedAnswer(wire), `Native snapshot boundary mismatch for batch ${start / 64}`);
+      }
+      check(harness.calls.fetch === 0 && harness.calls.get === 0 && harness.calls.put === 0, 'Native embedded equivalence performed network/cache I/O');
     });
   } else return new Response('', { status: 404 });
   return Response.json({ passed: results.length > 0 && results.every(r => r.passed), results });

@@ -5,6 +5,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { embeddedIpListsTestPlugin } from './helpers/embedded-ip-lists-plugin.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const manifest = overrides => ({ version: 1, metadata: { commit: '8fb13e8', worker: 'local', accountPlan: 'local', approvalRef: 'local' }, intervalMs: 0, timeoutMs: 2000,
   scenarios: [{ name: 'fixed', phase: 'warm', count: 5, query: { name: 'example.com', type: 1 }, expected: { rcode: 0, answerCount: 1 } }], ...overrides });
@@ -39,14 +40,17 @@ test('measurement runner observes the production DoH HTTP entry and never export
   const { build } = await import('esbuild');
   const { createServer } = await import('node:http');
   const bundled = await build({ entryPoints: [path.join(root, 'src/worker.js')], bundle: true, write: false,
-    external: ['cloudflare:sockets'], format: 'esm', platform: 'browser', plugins: [{ name: 'wasm', setup(api) {
+    external: ['cloudflare:sockets'], format: 'esm', platform: 'browser', plugins: [embeddedIpListsTestPlugin(), { name: 'wasm', setup(api) {
       api.onResolve({ filter: /[.]wasm$/ }, args => ({ path: '../' + path.relative(root, path.resolve(args.resolveDir, args.path)).split(path.sep).join('/'), external: true }));
     } }] });
+  const dnsConfig = JSON.stringify({ version: 1, steps: [
+    { library: 'dns', operation: 'answer', input: { records: [
+      { name: 'example.com', type: 'A', class: 1, ttl: 60, rdata: { A: { addr: '192.0.2.8' } } },
+    ] } }, { end: 'return' },
+  ] });
   const mf = new Miniflare({ modules: true, modulesRoot: root, scriptPath: path.join(root, 'test/measure-worker.js'), script: bundled.outputFiles[0].text,
     compatibilityDate: '2026-10-19', compatibilityFlags: ['enable_request_signal', 'global_fetch_strictly_public', 'no_nodejs_compat', 'no_nodejs_compat_v2'], log: new Log(LogLevel.NONE),
-    bindings: { DNS_PATH_KEY: 'private-test-key', DNS_RULE_MAIN: { order: 0, rules: [{ actions: [{ type: 'answer', records: [
-      { name: 'example.com', type: 'A', ttl: 60, rdata: { A: { addr: '192.0.2.8' } } },
-    ] }] }] } }, modulesRules: [{ type: 'ESModule', include: ['**/*.js'], fallthrough: true }, { type: 'CompiledWasm', include: ['**/*.wasm'], fallthrough: true }] });
+    bindings: { DNS_PATH_KEY: 'private-test-key', DNS_CONFIG: dnsConfig }, modulesRules: [{ type: 'ESModule', include: ['**/*.js'], fallthrough: true }, { type: 'CompiledWasm', include: ['**/*.wasm'], fallthrough: true }] });
   let calls = 0;
   const ids = new Set();
   const server = createServer(async (request, response) => {

@@ -1,27 +1,32 @@
 {
-  "DNS_RULE_ECH_DIRECT": {
-    "order": 0,
-    "rules": [
-      {
-        "actions": [
+  "version": 1,
+  "steps": [
+    {
+      "library": "dns",
+      "operation": "answer",
+      "input": {
+        "records": [
           {
-            "type": "answer",
-            "records": [
-              {
-                "name": "example.com",
-                "type": "HTTPS",
-                "ttl": 60,
-                "rdata": { "Https": { "priority": 1, "target": ".", "params": [] } }
-              }
-            ]
-          },
-          {
-            "type": "loadEch",
-            "config": "AD7+DQA6AQAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAQALZXhhbXBsZS5jb20AAA=="
-          },
-          { "type": "applyEch" }
+            "name": "example.com",
+            "type": "HTTPS",
+            "class": 1,
+            "ttl": 60,
+            "rdata": { "Https": { "priority": 1, "target": ".", "params": [] } }
+          }
         ]
       }
-    ]
-  }
+    },
+    {
+      "library": "ech",
+      "operation": "loadEch",
+      "input": { "config": "AD7+DQA6AQAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAQALZXhhbXBsZS5jb20AAA==" },
+      "as": "ech"
+    },
+    {
+      "library": "ech",
+      "operation": "applyEch",
+      "input": { "config": { "ref": "results.ech" } }
+    },
+    { "end": "return" }
+  ]
 }

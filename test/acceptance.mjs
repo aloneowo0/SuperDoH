@@ -8,12 +8,13 @@ import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { query, decode, responseWire, nameWire } from './helpers/dns-wire.mjs';
+import { embeddedIpListsTestPlugin } from './helpers/embedded-ip-lists-plugin.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const bundleWorker = entry => build({
   entryPoints: [path.join(root, entry)], bundle: true, write: false,
   external: ['cloudflare:sockets'], format: 'esm', platform: 'browser', outfile: path.join(root, 'test/doh-bundle.js'),
-  plugins: [{ name: 'wasm-external', setup(build) {
+  plugins: [embeddedIpListsTestPlugin(), { name: 'wasm-external', setup(build) {
     build.onResolve({ filter: /.wasm$/ }, args => ({
       path: '../' + path.relative(root, path.resolve(args.resolveDir, args.path)).split(path.sep).join('/'), external: true,
     }));
@@ -69,7 +70,7 @@ async function dns(response) {
 
 const example = async name => JSON.parse(await fs.readFile(new URL('../examples/' + name + '.json', import.meta.url),'utf8'));
 const direct = await example('ech-direct');
-const sampleConfig = direct.DNS_RULE_ECH_DIRECT.rules[0].actions.find(action => action.type === 'loadEch').config;
+const sampleConfig = direct.steps.find(step => step.library === 'ech' && step.operation === 'loadEch').input.config;
 const u16=value=>[value>>>8&255,value&255];
 const httpsData=()=>[0,1,0,0,3,0,2,1,187,0,5,...u16(Buffer.from(sampleConfig,'base64').length),...Buffer.from(sampleConfig,'base64')];
 const handler=async request=>{
@@ -81,9 +82,35 @@ const handler=async request=>{
   return new Response(responseWire(input,{records,rcode:url.hostname==='primary.example'?2:0}),{headers:{'Content-Type':'application/dns-message'}});
 };
 
-test('checked-in fallback example handles action failures and legal failure RCODEs explicitly',async()=>{
+const nativePlan = (upstream, steps) => JSON.stringify({
+  version: 1,
+  resources: { dns: { upstreams: { default: upstream } } },
+  steps: [...steps, { end: 'return' }],
+});
+
+test('Native HTTP acceptance preserves rewritten upstream query and original response identity', async () => {
+  let sent;
+  await setup({ DNS_CONFIG: nativePlan({ transport: 'https', url: 'https://acceptance-resolver.example/query' }, [
+    { library: 'dns', operation: 'rewriteQuery', input: { name: 'alias.example', queryType: 'AAAA' } },
+    { library: 'dns', operation: 'query', input: { upstream: 'default' } },
+  ]) }, async request => {
+    const wire = new Uint8Array(await request.arrayBuffer());
+    sent = decode(wire);
+    return new Response(responseWire(wire, {
+      records: [{ name: 'alias.example', type: 28, ttl: 60, data: [32, 1, 13, 184, ...Array(11).fill(0), 1] }],
+    }), { headers: { 'Content-Type': 'application/dns-message' } });
+  });
+  const result = await dns(await post());
+  assert.deepEqual(sent.questions, [{ name: 'alias.example', type: 28, class: 1 }]);
+  assert.deepEqual(result.questions, [{ name: 'example.com', type: 1, class: 1 }]);
+  assert.deepEqual(result.records.map(rr => [rr.name, rr.type]), [['alias.example', 28]]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://acceptance-resolver.example/query');
+});
+
+test('checked-in Native fallback plan handles action failures and legal failure RCODEs explicitly', async()=>{
   for(const fault of [false,true]) {
-    await setup(await example('fallback'),async request=>{
+    await setup({ DNS_CONFIG: JSON.stringify(await example('fallback')) },async request=>{
       if(fault && new URL(request.url).hostname==='primary.example') throw Error('private-primary-fault');
       return handler(request);
     });
@@ -94,9 +121,11 @@ test('checked-in fallback example handles action failures and legal failure RCOD
   }
 });
 
-test('checked-in client, attribution and maintained-list examples run through the production HTTP entry',async()=>{
+test('checked-in Native client, attribution and maintained-list examples run through the production HTTP entry', async()=>{
   for(const [name,ttl] of [['client-selection',60],['attribution',30],['domain-list',30]]) {
-    await setup(await example(name),handler);
+    const bindings = { DNS_CONFIG: JSON.stringify(await example(name)) };
+    if (name === 'domain-list') bindings.LIST_URL = 'https://lists.example/managed-domains.txt';
+    await setup(bindings,handler);
     const response=await mf.dispatchFetch('https://doh.test/dns-query',{method:'POST',headers:{'Content-Type':'application/dns-message'},body:query(),cf:{country:'DE',asn:64512,colo:'FRA'}});
     const result=await dns(response);
     assert.equal(result.flags&15,0,name+String(logs));
@@ -105,9 +134,9 @@ test('checked-in client, attribution and maintained-list examples run through th
   }
 });
 
-test('checked-in direct and DNS ECH examples use JSON data without a vendor policy',async()=>{
+test('checked-in Native direct and DNS ECH examples use declared operations', async()=>{
   for(const name of ['ech-direct','ech-query']) {
-    await setup(await example(name),handler);
+    await setup({ DNS_CONFIG: JSON.stringify(await example(name)) },handler);
     const result=await dns(await post(undefined,query(name==='ech-query'?'www.example.com':'example.com',65)));
     assert.equal(result.flags&15,0,name+String(logs));
     assert.equal(result.records[0].type,65);
@@ -117,21 +146,44 @@ test('checked-in direct and DNS ECH examples use JSON data without a vendor poli
   }
 });
 
-test('maintained lists, original caching, attribution, ECH and JSON compose without hiding optional failures',async()=>{
-  const geo=(await example('attribution')).DNS_ADDRESS_SOURCES.geo;
+test('Native data, cache, attribution, ECH and JSON compose without hiding optional failures', async()=>{
   const signature=[0,65,8,2,0,0,0,60,119,53,148,0,59,154,202,0,0,1,...nameWire('example.com'),1];
-  await setup({
-    DNS_JSON:true,DNS_LIMITS:{maxNetworkRequests:5},
-    DNS_UPSTREAMS:{default:{transport:'https',url:'https://combo-resolver.example/query'},broken:{transport:'https',url:'https://combo-failure.example/query'}},
-    DNS_DOMAIN_LISTS:{selected:{url:'https://lists.example/combo',format:'text',refreshIntervalMs:60000}},
-    DNS_ADDRESS_SOURCES:{geo:{...geo,url:'https://geo.example/lookup?combo=1'}},
-    DNS_RULE_COMBO:{order:0,rules:[
-      {when:{field:'query.name',op:'inList',value:'selected'},actions:[requestDefault,{type:'enrichAddresses',source:'geo'}]},
-      {when:{collection:'response.addresses',quantifier:'any',where:{all:[{field:'item.asn',op:'eq',value:64512},{field:'item.country',op:'eq',value:'DE'}]}},actions:[{type:'queryEch',name:'ech.example',upstream:'default'},{type:'applyEch'}]},
-      {actions:[{type:'queryEch',name:'missing.example',upstream:'broken',onError:'continue'}]},
-      {when:{field:'lastAction.code',op:'eq',value:'UPSTREAM_FAILED'},actions:[{type:'setTtl',ttl:17,where:{field:'item.type',op:'eq',value:'HTTPS'}}]},
-    ]},
-  },async request=>{
+  const config = {
+    version: 1,
+    resources: {
+      dns: {
+        upstreams: { default: { transport: 'https', url: 'https://combo-resolver.example/query' }, broken: { transport: 'https', url: 'https://combo-failure.example/query' } },
+        cache: { read: true, write: true, maxTtl: 300 },
+      },
+      native: {
+        domainLists: { selected: { kind: 'remote', url: 'https://lists.example/combo', format: 'text', cacheTtl: 60 } },
+        addressSources: { geo: {
+          url: 'https://geo.example/lookup?combo=1', ipParam: 'ip',
+          fields: { ip: ['ip'], asn: ['network', 'asn'], country: ['location', 'country'] }, cacheTtl: 60,
+        } },
+      },
+    },
+    steps: [
+      { data: 'loadList', input: { type: 'domain', name: 'selected' } },
+      { library: 'dns', operation: 'query', input: { upstream: 'default' } },
+      { data: 'matchDomain', input: { name: 'selected', domain: { from: 'original.name' }, subdomains: true }, as: 'selected' },
+      { data: 'enrichAddress', input: { source: 'geo' }, as: 'geo' },
+      {
+        if: 'input.results.selected == true && input.results.geo.addresses["192.0.2.9"].asn == 64512 && input.results.geo.addresses["192.0.2.9"].country == "DE"',
+        then: [
+          { library: 'ech', operation: 'queryEch', input: { name: 'ech.example', upstream: 'default' }, as: 'ech' },
+          { library: 'ech', operation: 'applyEch', input: { config: { ref: 'results.ech' } } },
+        ],
+      },
+      { library: 'ech', operation: 'queryEch', input: { name: 'missing.example', upstream: 'broken' }, onError: 'continue' },
+      {
+        if: 'input.lastAction.success == false',
+        then: [{ library: 'dns', operation: 'setTtl', input: { ttl: 17, where: 'input.item.type == 65' } }],
+      },
+      { end: 'return' },
+    ],
+  };
+  await setup({ DNS_JSON:true, DNS_LIMITS:{maxNetworkRequests:5}, DNS_CONFIG:JSON.stringify(config) },async request=>{
     const url=new URL(request.url);
     if(url.hostname==='combo-failure.example')return new Response('private-combo-failure',{status:503});
     if(url.hostname!=='combo-resolver.example')return handler(request);
@@ -148,7 +200,7 @@ test('maintained lists, original caching, attribution, ECH and JSON compose with
   assert.equal(wire.flags&0x20,0);
   assert.equal(wire.records.find(rr=>rr.type===65).ttl,17);
   assert.ok(!wire.records.some(rr=>rr.type===46));
-  assert.ok(Buffer.from(wire.records[0].data).includes(Buffer.from(sampleConfig,'base64')));
+  assert.ok(Buffer.from(wire.records.find(rr=>rr.type===65).data).includes(Buffer.from(sampleConfig,'base64')));
   assert.equal(calls.length,5,String(calls));
   const response=await mf.dispatchFetch('https://doh.test/dns-query?name=example.com&type=HTTPS');
   assert.equal(response.status,200);
@@ -157,22 +209,22 @@ test('maintained lists, original caching, attribution, ECH and JSON compose with
   assert.equal(json.AD,false);
   assert.equal(json.Answer[0].TTL,17);
   assert.ok(json.Answer[0].data.includes(sampleConfig));
-  assert.equal(calls.length,6,'only the explicit failing action repeats; cached originals still run rules');
+  assert.equal(calls.length,6,'only the explicit failing action repeats; cached originals still run steps');
   assert.equal(calls.filter(call=>new URL(call.url).hostname==='lists.example').length,1);
-  assert.ok(logs.join('').includes('UPSTREAM_FAILED'));
+  assert.ok(logs.join('').includes('rolled_back_continue'));
   assert.ok(!logs.join('').includes('private-combo-failure'));
 });
 
 
-test('checked-in probe example fails closed against a controlled unsupported TLS source', { timeout:5000 }, async()=>{
+test('checked-in Native probe example fails closed against a controlled unsupported TLS source', { timeout:5000 }, async()=>{
   const sockets=new Set();let connections=0;
   const server=net.createServer(socket=>{connections++;sockets.add(socket);socket.on('error',()=>{});socket.on('close',()=>sockets.delete(socket));socket.once('data',()=>socket.end(Buffer.from([21,3,3,0,2,2,40])));});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
-    const bindings=await example('ech-probe');
-    const options=bindings.DNS_RULE_ECH_PROBE.rules[0].actions.find(action=>action.type==='probeEch').options;
-    options.hostname='127.0.0.1';options.port=server.address().port;options.timeoutMs=500;
-    await setup(bindings);
+    const config=await example('ech-probe');
+    const probe=config.steps.find(step=>step.library==='ech'&&step.operation==='probeEch').input.options;
+    probe.hostname='127.0.0.1';probe.port=server.address().port;probe.timeoutMs=500;
+    await setup({ DNS_CONFIG: JSON.stringify(config) });
     const result=await dns(await post(undefined,query('www.example.com',65)));
     assert.equal(result.flags&15,2,String(logs));
     assert.equal(connections,1);

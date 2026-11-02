@@ -1,4 +1,4 @@
-import { reusable, reusableResponse, cacheKey, ageMessage, normalizeNegative } from '../../../src/doh/cache.js';
+import { reusable, reusableResponse, cacheKey, ageMessage, normalizeNegative } from '../../../lib/dns/cache.js';
 import { buildQuery, parseMessage, buildResponse, setEdns, TYPES } from '../../../lib/dns-wasm/index.js';
 import { check, pad, ecs, cookie, unknown } from './common.js';
 
@@ -43,11 +43,11 @@ export async function eligibility(test) {
     check(reusableResponse(message([ecs(), pad()]), message([scoped, pad()])), 'valid scope rejected');
   });
   await test('exact-key-and-id', async () => {
-    const q = message([pad()]), target = { transport: 'https', url: 'https://fixture.example/dns-query' };
-    const first = (await cacheKey(target, q, 'resolver')).url;
-    q.id = 99; check((await cacheKey(target, q, 'resolver')).url === first, 'ID in key');
+    const q = message([pad()]), target = { transport: 'https', url: 'https://fixture.example/dns-query' }, budget = { run: fn => Promise.resolve(fn()) };
+    const first = await cacheKey(target, 'resolver', q, budget);
+    q.id = 99; check(await cacheKey(target, 'resolver', q, budget) === first, 'ID in key');
     q.additional[0].rdata.Opt.options[0].data[0] = 23;
-    check((await cacheKey(target, q, 'resolver')).url !== first, 'padding not in key');
+    check(await cacheKey(target, 'resolver', q, budget) !== first, 'padding not in key');
   });
   await test('negative-ttl-and-opt-flags', () => {
     const q = message([pad()]);

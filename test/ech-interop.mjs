@@ -11,6 +11,7 @@ import { Miniflare, Log, LogLevel } from 'miniflare';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { query, decode } from './helpers/dns-wire.mjs';
+import { embeddedIpListsTestPlugin } from './helpers/embedded-ip-lists-plugin.mjs';
 
 const openssl = process.env.ECH_PROBE_OPENSSL;
 if (!openssl) {
@@ -169,7 +170,7 @@ test('public DoH obtains authenticated ECH retry configs from a local TLS server
     const bundle = await build({
       entryPoints: [path.join(root, 'src/worker.js')], bundle: true, write: false,
       external: ['cloudflare:sockets'], format: 'esm', platform: 'browser',
-      plugins: [{ name: 'wasm-external', setup(buildApi) {
+      plugins: [embeddedIpListsTestPlugin(), { name: 'wasm-external', setup(buildApi) {
         buildApi.onResolve({ filter: /\.wasm$/ }, args => ({
           path: '../' + path.relative(root, path.resolve(args.resolveDir, args.path)).split(path.sep).join('/'), external: true,
         }));

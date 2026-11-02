@@ -4,13 +4,14 @@ import { Miniflare, Log, LogLevel } from 'miniflare';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { query, decode, responseWire, nameWire } from './helpers/dns-wire.mjs';
+import { query, decode, responseWire } from './helpers/dns-wire.mjs';
+import { embeddedIpListsTestPlugin } from './helpers/embedded-ip-lists-plugin.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const bundleWorker = entry => build({
   entryPoints: [path.join(root, entry)], bundle: true, write: false,
   external: ['cloudflare:sockets'], format: 'esm', platform: 'browser', outfile: path.join(root, 'test/doh-bundle.js'),
-  plugins: [{ name: 'wasm-external', setup(build) {
+  plugins: [embeddedIpListsTestPlugin(), { name: 'wasm-external', setup(build) {
     build.onResolve({ filter: /.wasm$/ }, args => ({
       path: '../' + path.relative(root, path.resolve(args.resolveDir, args.path)).split(path.sep).join('/'), external: true,
     }));
@@ -19,199 +20,198 @@ const bundleWorker = entry => build({
 const bundle = await bundleWorker('src/worker.js');
 const trustedBundle = await bundleWorker('test/domain-list-clock-worker.js');
 const logs = [];
-class TestLog extends Log {
-  constructor() { super(LogLevel.ERROR); }
-  log(message) { logs.push(message); }
-}
+class TestLog extends Log { constructor() { super(LogLevel.ERROR); } log(message) { logs.push(message); } }
 const calls = [];
 let upstream = async request => new Response(responseWire(new Uint8Array(await request.arrayBuffer())), { headers: { 'Content-Type': 'application/dns-message' } });
 const options = (bindings, trusted = false) => ({
   modules: true, modulesRoot: root, scriptPath: `${root}/test/doh-bundle.js`, script: (trusted ? trustedBundle : bundle).outputFiles[0].text,
-  compatibilityDate: '2026-10-19', compatibilityFlags: ['enable_request_signal', 'global_fetch_strictly_public', 'no_nodejs_compat', 'no_nodejs_compat_v2'], bindings: { DNS_CACHE: { read: false, write: false }, ...bindings }, log: new TestLog(),
-  handleRuntimeStdio(stdout, stderr) {
-    for (const stream of [stdout, stderr]) stream.setEncoding('utf8').on('data', text => logs.push(text));
-  },
-  modulesRules: [
-    { type: 'ESModule', include: ['**/*.js'], fallthrough: true },
-    { type: 'CompiledWasm', include: ['**/*.wasm'], fallthrough: true },
-  ],
-  outboundService: async request => {
-    calls.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers) });
-    const response = await upstream(request);
-    // Fix origin apparent age at zero unless this case supplies Date explicitly.
-    if (!response.headers.has('date')) response.headers.set('date', new Date(Date.now() + 60_000).toUTCString());
-    return response;
-  },
+  compatibilityDate: '2026-10-19', compatibilityFlags: ['enable_request_signal', 'global_fetch_strictly_public', 'no_nodejs_compat', 'no_nodejs_compat_v2'], bindings, log: new TestLog(),
+  handleRuntimeStdio(stdout, stderr) { for (const stream of [stdout, stderr]) stream.setEncoding('utf8').on('data', text => logs.push(text)); },
+  modulesRules: [{ type: 'ESModule', include: ['**/*.js'], fallthrough: true }, { type: 'CompiledWasm', include: ['**/*.wasm'], fallthrough: true }],
+  outboundService: async request => { calls.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers) }); return upstream(request); },
 });
 const mf = new Miniflare(options({}));
 after(() => mf.dispose());
-const fixed = { type: 'answer', records: [{ name: 'example.com', type: 'A', ttl: 60, rdata: { A: { addr: '192.0.2.1' } } }] };
-const source = url => ({ default: { transport: 'https', url } });
-const requestDefault = { type: 'queryUpstream', upstream: 'default' };
-const group = actions => ({ order: 0, rules: [{ actions }] });
+const fixed = { name: 'example.com', type: 'A', ttl: 60, rdata: { A: { addr: '192.0.2.1' } } };
+function nativeConfig(resources, steps, extra = {}) { return { ...extra, DNS_CONFIG: JSON.stringify({ version: 1, resources, steps }) }; }
+const answer = records => ({ library: 'dns', operation: 'answer', input: { records } });
+const resourcesWithDomainList = domainList => ({ native: { domainLists: { selected: domainList } } });
+const match = (domain, subdomains = false, name = 'selected') => ({ data: 'matchDomain', input: { name, domain, subdomains }, as: 'matched' });
+const branchAnswer = ttl => ({ if: 'input.results.matched == true', then: [answer([{ ...fixed, ttl }])] });
+const remoteSteps = (domain, { subdomains = false, ttl = 7 } = {}) => [
+  answer([fixed]),
+  { data: 'loadList', input: { type: 'domain', name: 'selected' }, as: 'loaded' },
+  match(domain, subdomains),
+  branchAnswer(ttl),
+];
 async function setup(bindings = {}, handler, trusted = false) {
   calls.length = 0; logs.length = 0;
   upstream = handler ?? (async request => new Response(responseWire(new Uint8Array(await request.arrayBuffer())), { headers: { 'Content-Type': 'application/dns-message' } }));
   await mf.setOptions(options(bindings, trusted));
 }
-const post = (url = 'https://doh.test/dns-query', wire = query(), headers = {}) => mf.dispatchFetch(url, {
-  method: 'POST', headers: { 'Content-Type': 'application/dns-message', ...headers }, body: wire,
-});
+const post = (url = 'https://doh.test/dns-query', wire = query(), headers = {}) => mf.dispatchFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/dns-message', ...headers }, body: wire });
 async function dns(response) {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('Content-Type'), 'application/dns-message');
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
   return decode(new Uint8Array(await response.arrayBuffer()));
 }
+const text = value => new Response(value, { headers: { 'Content-Type': 'text/plain' } });
+const json = value => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
 
-const lists = { selected: { domains: ['EXAMPLE.COM.'] } };
-const inList = { field: 'query.name', op: 'inList', value: 'selected' };
-const rules = { order: 0, rules: [
-  { actions: [fixed] },
-  { when: inList, actions: [{ type: 'setTtl', ttl: 7 }] },
-] };
 test('inline domain lists drive the public DoH pipeline without source access', async () => {
-  await setup({ DNS_DOMAIN_LISTS: lists, DNS_RULE_MAIN: rules });
+  const config = nativeConfig(resourcesWithDomainList({ kind: 'inline', entries: ['EXAMPLE.COM.'] }), [answer([fixed]), match({ from: 'query.name' }), branchAnswer(7)]);
+  await setup(config);
   const result = await dns(await post());
   assert.equal(result.flags & 15, 0, String(logs));
   assert.equal(result.records[0].ttl, 7);
   assert.equal(calls.length, 0);
 });
 
-test('maintained text and JSON sources atomically replace, invalidate on failure, and recover on configured clock boundaries', async () => {
+test('remote text and JSON lists refresh only on explicit load and fail closed after expiration', async () => {
   for (const format of ['text', 'json']) {
     let content = ['example.com'];
     let fault = false;
-    await setup({ DNS_DOMAIN_LISTS: { selected: { url: `https://list.test/${format}`, format, refreshIntervalMs: 1000 } }, DNS_RULE_MAIN: rules }, () => {
+    const definition = { kind: 'remote', url: `https://list.test/${format}-explicit`, format, cacheTtl: 1 };
+    const config = nativeConfig(resourcesWithDomainList(definition), remoteSteps({ from: 'query.name' }));
+    await setup(config, () => {
       if (fault) return new Response(format === 'json' ? '["example.com",' : 'example.com\n0.0.0.0 blocked.example', { headers: { 'Content-Type': format === 'json' ? 'application/json' : 'text/plain' } });
-      return new Response(format === 'json' ? JSON.stringify(content) : content.join('\r\n') + '\r\n', { headers: { 'Content-Type': format === 'json' ? 'application/json' : 'text/plain' } });
+      return format === 'json' ? json(content) : text(content.join('\r\n') + '\r\n');
     }, true);
     const at = (time, name = 'example.com') => post(undefined, query(name), { 'x-test-time': String(time) }).then(dns);
-    assert.equal((await at(10000)).records[0].ttl, 7);
+    assert.equal((await at(10000)).records[0].ttl, 7, String(logs));
     content = ['replacement.example'];
-    assert.equal((await at(10999)).records[0].ttl, 7);
-    assert.equal(calls.length, 1);
-    assert.equal((await at(11000)).records[0].ttl, 60);
+    assert.equal((await at(10999)).records[0].ttl, 7, 'fresh isolate snapshot remains usable');
+    assert.equal(calls.length, 1, 'match/load within the TTL do not redundantly fetch');
+    assert.equal((await at(11000)).records[0].ttl, 60, 'the next explicit load sees the replacement');
     assert.equal((await at(11001, 'replacement.example')).records[0].ttl, 7);
     assert.equal(calls.length, 2);
     fault = true;
     assert.equal((await at(12000, 'replacement.example')).flags & 15, 2, String(logs));
-    assert.equal((await at(12001, 'replacement.example')).flags & 15, 2);
-    assert.equal(calls.length, 3);
-    assert.ok(logs.join('').includes('"source":"selected"'));
-    assert.ok(logs.join('').includes('"rule":1'));
-    fault = false; content = ['example.com'];
-    assert.equal((await at(12999)).flags & 15, 2);
-    assert.equal((await at(13000)).records[0].ttl, 7);
+    assert.equal((await at(12001, 'replacement.example')).flags & 15, 2, 'failed explicit loads never fall back to the prior list');
     assert.equal(calls.length, 4);
+    assert.ok(logs.join('').includes('DATA_SOURCE_INVALID') || logs.join('').includes('DOMAIN_LIST_INVALID'), String(logs));
+    assert.ok(!logs.join('').includes(`list.test/${format}-explicit`));
+    fault = false; content = ['example.com'];
+    assert.equal((await at(12002)).records[0].ttl, 7, 'a healthy explicit load recovers without stale state');
+    assert.equal(calls.length, 5);
   }
 });
 
-test('list membership has exact and label-suffix semantics across current/original and record selectors', async () => {
-  for (const [op, name, matched] of [
-    ['inList','example.com',true], ['inList','a.example.com',false],
-    ['inListSuffix','a.example.com',true], ['inListSuffix','notexample.com',false],
+test('exact and suffix matching use explicit current and original query selectors', async () => {
+  const inline = resourcesWithDomainList({ kind: 'inline', entries: ['example.com'] });
+  for (const [name, subdomains, matched] of [
+    ['example.com', false, true], ['a.example.com', false, false],
+    ['a.example.com', true, true], ['notexample.com', true, false],
   ]) {
-    await setup({ DNS_DOMAIN_LISTS: lists, DNS_RULE_MAIN: { order: 0, rules: [
-      { actions: [fixed] }, { when: { ...inList, op }, actions: [{ type: 'setTtl', ttl: 5 }] },
-    ] } });
-    assert.equal((await dns(await post(undefined, query(name)))).records[0].ttl, matched ? 5 : 60);
+    await setup(nativeConfig(inline, [answer([fixed]), match({ from: 'query.name' }, subdomains), branchAnswer(5)]));
+    assert.equal((await dns(await post(undefined, query(name)))).records[0].ttl, matched ? 5 : 60, name);
   }
-  await setup({ DNS_DOMAIN_LISTS: lists, DNS_RULE_MAIN: { order: 0, rules: [
-    { actions: [fixed, { type: 'rewriteQuery', name: 'changed.example' }] },
-    { when: inList, actions: [{ type: 'setTtl', ttl: 1 }] },
-    { when: { ...inList, field: 'original.name' }, actions: [{ type: 'setTtl', ttl: 9, where: { ...inList, field: 'item.name' } }] },
-  ] } });
+  await setup(nativeConfig(inline, [
+    answer([fixed]),
+    { library: 'dns', operation: 'rewriteQuery', input: { name: 'changed.example' } },
+    match({ from: 'query.name' }),
+    { data: 'matchDomain', input: { name: 'selected', domain: { from: 'original.name' } }, as: 'originalMatch' },
+    { if: 'input.results.originalMatch == true', then: [answer([{ ...fixed, ttl: 9 }])] },
+  ]));
   assert.equal((await dns(await post())).records[0].ttl, 9);
   assert.equal(calls.length, 0);
 });
 
 test('first-load and transport/data faults are errors, not empty-list nonmatches, and never expose source URLs', async () => {
   const faults = [
-    () => new Response('', { status: 503 }),
-    () => new Response('', { status: 302, headers: { Location: 'https://other.test/private' } }),
-    () => { throw new Error('private-source-error'); },
-    () => new Response('["example.com",false]'),
-    () => new Response('["example.com", "bad domain"]'),
-    () => new Response(new Uint8Array([0xff,0xff])),
+    [() => new Response('', { status: 503 }), 'DATA_SOURCE_FAILED', 'json'],
+    [() => new Response('', { status: 302, headers: { Location: 'https://other.test/private' } }), 'DATA_SOURCE_FAILED', 'json'],
+    [() => { throw new Error('private-source-error'); }, 'DATA_SOURCE_FAILED', 'json'],
+    [() => json(['example.com', false]), 'DOMAIN_LIST_INVALID', 'json'],
+    [() => json(['example.com', 'bad domain']), 'DOMAIN_LIST_INVALID', 'json'],
+    [() => new Response(new Uint8Array([0xff, 0xff]), { headers: { 'Content-Type': 'text/plain' } }), 'DOMAIN_LIST_INVALID', 'text'],
   ];
-  for (const handler of faults) {
-    await setup({ LIST_SECRET: 'https://list.test/private-token', DNS_DOMAIN_LISTS: { selected: { urlSecret: 'LIST_SECRET', format: 'json', refreshIntervalMs: 1000 } }, DNS_RULE_MAIN: rules }, handler);
+  for (const [handler, code, format] of faults) {
+    const config = nativeConfig(resourcesWithDomainList({ kind: 'remote', urlSecret: 'LIST_SECRET', format, cacheTtl: 60 }), remoteSteps({ from: 'query.name' }), { LIST_SECRET: 'https://list.test/private-token' });
+    await setup(config, handler);
     const result = await dns(await post());
     assert.equal(result.flags & 15, 2, String(logs));
     assert.equal(calls.length, 1);
-    assert.ok(/DOMAIN_LIST_(FAILED|INVALID)/.test(logs.join('')), String(logs));
+    assert.ok(logs.join('').includes(code), String(logs));
     assert.ok(!/private-token|private-source-error|list\.test/.test(logs.join('')));
   }
 });
 
-test('list maintenance is bounded, shares network allowance and never starts before authorization', async () => {
-  const external = { selected: { url: 'https://list.test/bounded', format: 'text', refreshIntervalMs: 1000 } };
-  for (const [limits, handler, code] of [
-    [{ maxDomainListBytes: 8 }, () => new Response('example.com'), 'RESOURCE_LIMIT'],
-    [{ maxDomainListEntries: 1 }, () => new Response('example.com\nother.example'), 'RESOURCE_LIMIT'],
-    [{ domainListTimeoutMs: 30 }, async () => { await new Promise(resolve => setTimeout(resolve, 100)); return new Response('example.com'); }, 'DOMAIN_LIST_TIMEOUT'],
+test('list loading is bounded, shares the request quota, and does not begin before HTTP authorization', async () => {
+  for (const [limits, handler, codes] of [
+    [{ maxDomainListBytes: 8 }, () => text('example.com'), ['RESOURCE_LIMIT']],
+    [{ maxDomainListEntries: 1 }, () => text('example.com\nother.example'), ['RESOURCE_LIMIT']],
+    [{ domainListTimeoutMs: 30 }, async () => { await new Promise(resolve => setTimeout(resolve, 100)); return text('example.com'); }, ['UPSTREAM_TIMEOUT', 'EXECUTION_TIMEOUT']],
   ]) {
-    await setup({ DNS_LIMITS: limits, DNS_DOMAIN_LISTS: external, DNS_RULE_MAIN: rules }, handler);
+    const remote = resourcesWithDomainList({ kind: 'remote', url: 'https://list.test/bounded-explicit', format: 'text', cacheTtl: 60 });
+    await setup(nativeConfig(remote, remoteSteps({ from: 'query.name' }), { DNS_LIMITS: limits }), handler);
     assert.equal((await dns(await post())).flags & 15, 2, String(logs));
     assert.equal(calls.length, 1);
-    assert.ok(logs.join('').includes(code), String(logs));
+    assert.ok(codes.some(code => logs.join('').includes(code)), String(logs));
   }
-  await setup({ DNS_LIMITS: { maxNetworkRequests: 1 }, DNS_DOMAIN_LISTS: external, DNS_UPSTREAMS: source('https://dns.test/query'), DNS_RULE_MAIN: { order: 0, rules: [
-    { when: inList, actions: [requestDefault] },
-  ] } }, () => new Response('example.com'));
-  assert.equal((await dns(await post())).flags & 15, 2);
+  const nativeResources = resourcesWithDomainList({ kind: 'remote', url: 'https://list.test/quota', format: 'text', cacheTtl: 60 });
+  const quotaConfig = nativeConfig({ ...nativeResources, dns: { upstreams: { resolver: { transport: 'https', url: 'https://dns.test/query' } }, cache: { read: false, write: false, maxTtl: 0 } } }, [
+    answer([fixed]), { data: 'loadList', input: { type: 'domain', name: 'selected' }, as: 'loaded' },
+    { library: 'dns', operation: 'query', input: { upstream: 'resolver' }, onError: 'continue' },
+  ], { DNS_LIMITS: { maxNetworkRequests: 1 } });
+  await setup(quotaConfig, request => new URL(request.url).hostname === 'list.test' ? text('example.com') : new Response('', { status: 503 }));
+  const quotaResult = await dns(await post());
+  assert.equal(quotaResult.flags & 15, 2, String(logs));
   assert.equal(calls.length, 1);
+  assert.ok(logs.join('').includes('RESOURCE_LIMIT'), String(logs));
   assert.equal(new URL(calls[0].url).hostname, 'list.test');
-  await setup({ DNS_PATH_KEY: 'private', DNS_DOMAIN_LISTS: external, DNS_RULE_MAIN: rules }, () => new Response('example.com'));
+  const protectedConfig = nativeConfig(nativeResources, remoteSteps({ from: 'query.name' }), { DNS_PATH_KEY: 'private' });
+  await setup(protectedConfig, () => text('example.com'));
   assert.equal((await post()).status, 404);
   assert.equal(calls.length, 0);
 });
 
-test('all list configuration and references are validated, even when rules cannot execute', async () => {
+test('all list resources and references are validated before actions can stop or branch away', async () => {
   const invalid = [
-    { selected: { domains: ['bad domain'] } },
-    { selected: { domains: ['example.com'], url: 'https://list.test' } },
-    { selected: { url: 'http://list.test', format: 'text', refreshIntervalMs: 1000 } },
-    { selected: { url: 'https://list.test', format: 'hosts', refreshIntervalMs: 1000 } },
-    { selected: { url: 'https://list.test', format: 'text', refreshIntervalMs: 0 } },
-    { selected: { url: 'https://list.test', urlSecret: 'SECRET', format: 'text', refreshIntervalMs: 1000 } },
+    { kind: 'inline', entries: ['bad domain'] },
+    { kind: 'remote', url: 'http://list.test', format: 'text', cacheTtl: 60 },
+    { kind: 'remote', url: 'https://list.test', format: 'hosts', cacheTtl: 60 },
+    { kind: 'remote', url: 'https://list.test', format: 'text', cacheTtl: 0 },
+    { kind: 'remote', url: 'https://list.test', urlSecret: 'SECRET', format: 'text', cacheTtl: 60 },
   ];
-  for (const definitions of invalid) {
-    await setup({ DNS_DOMAIN_LISTS: definitions, DNS_RULE_MAIN: group([fixed, { type: 'return' }]) });
-    assert.equal((await dns(await post())).flags & 15, 2, JSON.stringify(definitions));
+  for (const definition of invalid) {
+    await setup(nativeConfig(resourcesWithDomainList(definition), [answer([fixed]), { end: 'return' }]));
+    assert.equal((await dns(await post())).flags & 15, 2, JSON.stringify(definition));
     assert.equal(calls.length, 0);
   }
-  await setup({ DNS_RULE_MAIN: { order: 0, rules: [{ actions: [fixed, { type: 'return' }] }, { when: inList, actions: [requestDefault] }] }, DNS_UPSTREAMS: source('https://dns.test/query') });
+  await setup(nativeConfig({}, [answer([fixed]), { end: 'return' }, match({ from: 'query.name' }, false, 'missing')]));
   assert.equal((await dns(await post())).flags & 15, 2);
   assert.equal(calls.length, 0);
 });
 
-test('concurrent refresh fails closed instead of sharing another requests pending I/O or old data', async () => {
-  let block = false;
-  let release;
+test('concurrent explicit loads do not share a pending request or reuse expired data', async () => {
+  let block = false, release, started;
   const gate = new Promise(resolve => { release = resolve; });
-  let started;
   const ready = new Promise(resolve => { started = resolve; });
-  await setup({ DNS_DOMAIN_LISTS: { selected: { url: 'https://list.test/concurrent', format: 'text', refreshIntervalMs: 1000 } }, DNS_RULE_MAIN: rules }, async () => {
+  const resources = resourcesWithDomainList({ kind: 'remote', url: 'https://list.test/concurrent-explicit', format: 'text', cacheTtl: 1 });
+  await setup(nativeConfig(resources, remoteSteps({ from: 'query.name' })), async () => {
     if (block) { started(); await gate; }
-    return new Response('example.com');
+    return text('example.com');
   }, true);
   const at = time => post(undefined, query(), { 'x-test-time': String(time) }).then(dns);
-  assert.equal((await at(10000)).records[0].ttl, 7);
+  assert.equal((await at(10000)).records[0].ttl, 7, String(logs));
   block = true;
-  const refreshing = at(11000);
+  const first = at(11000);
   await ready;
-  try { assert.equal((await at(11001)).flags & 15, 2, String(logs)); }
-  finally { release(); }
-  assert.equal((await refreshing).records[0].ttl, 7);
-  assert.equal((await at(11002)).records[0].ttl, 7);
-  assert.equal(calls.length, 2);
+  const second = at(11001);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(calls.length, 3, 'parallel explicit loads make independent source attempts instead of sharing pending I/O');
+  } finally { release(); }
+  assert.equal((await first).records[0].ttl, 7);
+  assert.equal((await second).records[0].ttl, 7);
 });
 
-test('configured domain-list state memory budget is enforced', async () => {
-  await setup({ DNS_LIMITS: { maxDomainListStateBytes: 1 }, DNS_DOMAIN_LISTS: { selected: { url: 'https://list.test/memory', format: 'text', refreshIntervalMs: 1000 } }, DNS_RULE_MAIN: rules }, () => new Response('example.com'));
+test('configured domain-list state memory budget is enforced after explicit fetch', async () => {
+  const resources = resourcesWithDomainList({ kind: 'remote', url: 'https://list.test/memory-explicit', format: 'text', cacheTtl: 60 });
+  await setup(nativeConfig(resources, remoteSteps({ from: 'query.name' }), { DNS_LIMITS: { maxDomainListStateBytes: 1 } }), () => text('example.com'));
   assert.equal((await dns(await post())).flags & 15, 2, String(logs));
   assert.ok(logs.join('').includes('RESOURCE_LIMIT'));
-  assert.equal(calls.length, 0);
+  assert.equal(calls.length, 1);
 });

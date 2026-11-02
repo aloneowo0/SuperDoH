@@ -1,59 +1,1686 @@
-DNS_CACHE
-{"read":true,"write":true,"maxTtl":300}
-
-DNS_DOMAIN_LISTS
-{"meta":{"domains":["facebook.com","fbcdn.net","instagram.com","cdninstagram.com","messenger.com","whatsapp.com","whatsapp.net","threads.net","meta.com","oculus.com","fbsbx.com","thefacebook.com","connect.facebook.net","www.facebook.com","m.facebook.com","b-graph.facebook.com","www.instagram.com","i.instagram.com","lookaside.facebook.com","graph.facebook.com","edge-mqtt.facebook.com","www.messenger.com","www.threads.net","web.whatsapp.com","xx.fbcdn.net","fb.com"]},"cfRemap":{"domains":["twimg.com","twitter.com","x.com","t.co","pixiv.net"]}}
-
-DNS_IP_LISTS
-{"cloudflare":{"url":"https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cloudflare.txt","format":"text","cacheTtl":3600},"meta":{"url":"https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/facebook.txt","format":"text","cacheTtl":3600}}
-
-DNS_JSON
-true
-
-DNS_LIMITS
-{"maxConfigBytes":131072,"maxConditionNodes":2048,"maxConditionSteps":65536,"maxNetworkRequests":6,"maxExecutionTimeMs":10000,"upstreamTimeoutMs":2000}
-
-DNS_PATHS
-["/resolve","/dns-query"]
-
-DNS_RULE_ENV_A_QUERY
-{"order":6,"rules":[{"actions":[{"type":"rewriteQuery","queryType":"A"},{"type":"queryUpstream","upstream":"resolver","onError":"continue"}]}]}
-
-DNS_RULE_ENV_BASE
-{"order":0,"rules":[{"when":{"not":{"field":"original.type","op":"eq","value":"HTTPS"}},"actions":[{"type":"queryUpstream","upstream":"resolver"},{"type":"return"}]}]}
-
-DNS_RULE_ENV_CF
-{"order":7,"rules":[{"when":{"all":[{"all":[{"field":"lastAction.actionType","op":"eq","value":"queryUpstream"},{"field":"lastAction.success","op":"eq","value":true}]},{"field":"query.type","op":"eq","value":"A"},{"field":"response.rcode","op":"eq","value":0},{"collection":"response.records","quantifier":"any","where":{"all":[{"field":"item.section","op":"eq","value":"answer"},{"field":"item.type","op":"eq","value":"A"},{"field":"item.ip","op":"inList","value":"cloudflare"}]}}]},"actions":[{"type":"rewriteQuery","queryType":"HTTPS"},{"type":"queryUpstream","upstream":"resolver"}]},{"when":{"all":[{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_CF"},{"all":[{"field":"lastAction.actionType","op":"eq","value":"queryUpstream"},{"field":"lastAction.success","op":"eq","value":true}]},{"field":"response.rcode","op":"eq","value":0}]},"actions":[{"type":"queryEch","name":"cloudflare-ech.com","upstream":"echPrimary","cache":{"read":true,"write":true,"maxTtl":600},"onError":"continue"}]},{"when":{"all":[{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_CF"},{"all":[{"field":"lastAction.actionType","op":"eq","value":"queryEch"},{"field":"lastAction.success","op":"eq","value":false}]}]},"actions":[{"type":"queryEch","name":"cloudflare-ech.com","upstream":"echSecondary","cache":{"read":true,"write":true,"maxTtl":600},"onError":"continue"}]},{"when":{"all":[{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_CF"},{"all":[{"field":"lastAction.actionType","op":"eq","value":"queryEch"},{"field":"lastAction.success","op":"eq","value":true}]}]},"actions":[{"type":"applyEch","onError":"continue"},{"type":"return"}]},{"when":{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_CF"},"actions":[{"type":"return"}]}]}
-
-DNS_RULE_ENV_CF_ADDRESS
-{"order":-10,"rules":[{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},"actions":[{"type":"queryUpstream","upstream":"resolver"}]},{"when":{"all":[{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},{"field":"response.rcode","op":"ne","value":0}]},"actions":[{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},"actions":[{"type":"rewriteQuery","name":"cf.090227.xyz","queryType":"A"},{"type":"queryUpstream","upstream":"resolver","onError":"continue"}]},{"when":{"all":[{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},{"field":"lastAction.success","op":"eq","value":true},{"field":"response.rcode","op":"eq","value":0},{"collection":"response.records","quantifier":"any","where":{"all":[{"field":"item.section","op":"eq","value":"answer"},{"field":"item.type","op":"eq","value":"A"},{"field":"item.ip","op":"inList","value":"cloudflare"}]}}]},"actions":[{"type":"removeRecords","where":{"all":[{"field":"item.section","op":"eq","value":"answer"},{"any":[{"field":"item.type","op":"eq","value":"CNAME"},{"all":[{"field":"item.type","op":"eq","value":"A"},{"not":{"field":"item.ip","op":"inList","value":"cloudflare"}}]}]}]}},{"type":"setRecordName","name":{"from":"original.name"},"where":{"all":[{"field":"item.section","op":"eq","value":"answer"},{"field":"item.type","op":"eq","value":"A"},{"field":"item.ip","op":"inList","value":"cloudflare"}]}},{"type":"setTtl","ttl":60,"where":{"all":[{"field":"item.section","op":"eq","value":"answer"},{"field":"item.type","op":"eq","value":"A"},{"field":"item.ip","op":"inList","value":"cloudflare"}]}},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},"actions":[{"type":"rewriteQuery","name":{"from":"original.name"},"queryType":"A"},{"type":"queryUpstream","upstream":"resolver"},{"type":"return"}]}]}
-
-DNS_RULE_ENV_CF_REMAP
-{"order":3,"rules":[{"when":{"all":[{"all":[{"field":"original.type","op":"eq","value":"HTTPS"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},{"field":"response.rcode","op":"eq","value":0}]},"actions":[{"type":"queryEch","name":"cloudflare-ech.com","upstream":"echPrimary","cache":{"read":true,"write":true,"maxTtl":600},"onError":"continue"}]},{"when":{"all":[{"all":[{"field":"original.type","op":"eq","value":"HTTPS"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_CF_REMAP"},{"field":"lastAction.actionType","op":"eq","value":"queryEch"},{"field":"lastAction.success","op":"eq","value":false}]},"actions":[{"type":"queryEch","name":"cloudflare-ech.com","upstream":"echSecondary","cache":{"read":true,"write":true,"maxTtl":600},"onError":"continue"}]},{"when":{"all":[{"all":[{"field":"original.type","op":"eq","value":"HTTPS"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_CF_REMAP"},{"all":[{"field":"lastAction.success","op":"eq","value":true},{"field":"lastAction.actionType","op":"eq","value":"queryEch"}]}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"HTTPS","ttl":300,"rdata":{"Https":{"priority":1,"target":".","params":[{"key":1,"data":[2,104,50,2,104,51]}]}}}]},{"type":"applyEch"},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"HTTPS"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]},"actions":[{"type":"return"}]}]}
-
-DNS_RULE_ENV_META_A_0
-{"order":-20,"rules":[{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.1"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"www.facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.1"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"m.facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.1"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"b-graph.facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.1"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"fbsbx.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.1"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"instagram.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.34"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"www.instagram.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.34"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"i.instagram.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.192"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"lookaside.facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.128"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"connect.facebook.net"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.128"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"graph.facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"157.240.31.16"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"edge-mqtt.facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"157.240.31.7"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"messenger.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.141"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"www.messenger.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.141"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"threads.net"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.192"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"www.threads.net"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.192"}}}]},{"type":"return"}]}]}
-
-DNS_RULE_ENV_META_A_1
-{"order":-20,"rules":[{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"meta.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.141"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"whatsapp.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.45.32"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"web.whatsapp.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.45.32"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"oculus.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.45.141"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"eq","value":"thefacebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.141"}}}]},{"type":"return"}]}]}
-
-DNS_RULE_ENV_META_A_SUFFIX
-{"order":-19,"rules":[{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"fbcdn.net"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.128"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"xx.fbcdn.net"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.128"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"cdninstagram.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.192"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"facebook.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.141"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"fb.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.141"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"whatsapp.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.45.32"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"whatsapp.net"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.45.32"}}}]},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"A"},{"field":"original.name","op":"suffix","value":"fbsbx.com"}]},"actions":[{"type":"answer","records":[{"name":{"from":"original.name"},"type":"A","ttl":300,"rdata":{"A":{"addr":"57.144.44.128"}}}]},{"type":"return"}]}]}
-
-DNS_RULE_ENV_META_IP
-{"order":21,"rules":[{"when":{"all":[{"all":[{"field":"lastAction.actionType","op":"eq","value":"queryUpstream"},{"field":"lastAction.success","op":"eq","value":true}]},{"field":"query.type","op":"eq","value":"A"},{"field":"response.rcode","op":"eq","value":0},{"collection":"response.records","quantifier":"any","where":{"all":[{"field":"item.section","op":"eq","value":"answer"},{"field":"item.type","op":"eq","value":"A"},{"field":"item.ip","op":"inList","value":"meta"}]}}]},"actions":[{"type":"rewriteQuery","queryType":"HTTPS"},{"type":"queryUpstream","upstream":"resolver"}]},{"when":{"all":[{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_META_IP"},{"field":"response.rcode","op":"eq","value":0}]},"actions":[{"type":"loadEch","config":"AsH+DQBECAAgACBoagCiXnMAHTpss2UZ+fW/N/wRflRdwnBsica6bun8NgAEAAEAATIVc2NvbnRlbnQueHguZmJjZG4ubmV0AAD+DQBBBQAgACCEpikd9ey1gwO/XpN3lcToJ/wzH7QlYfY3DZVicyiPAgAEAAEAATISZ3JhcGguZmFjZWJvb2suY29tAAD+DQBBCQAgACDP0okJjRYtkh5AWEPcjqA1Z9xWn2JkE49qj7n+gwY3GgAEAAEAATISdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBEAQAgACAdd+scUi0IYFsXnUIU7ko2Nd9+F8M26pAGZVpz/KrWPgAEAAEAAWQVZWNoLXB1YmxpYy5hdG1ldGEuY29tAAD+DQBBAwAgACC2SuomaKhQlkusWMQiUkCjuz8+0WR6jyC0DIsANT6gAQAEAAEAAWQSdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBIBwAgACBH8Vs19gc3DIDfTChp3+G6H71KivZY4dtweKazCugIQgAEAAEAATIZdmlkZW8tbGF4My0yLnh4LmZiY2RuLm5ldAAA/g0ASwYAIAAgti54XaD8VhwGEmxjGpaxUkuAz3VmpQSMOFSRgSPchR0ABAABAAEyHHNjb250ZW50LWxheDMtMi54eC5mYmNkbi5uZXQAAP4NAEgEACAAINQS+ceVTWrz9nffBM163+nvpZ9k5F5WK51t4DAGG3ReAAQAAQABZBl2aWRlby1sYXgzLTIueHguZmJjZG4ubmV0AAD+DQA7AAAgACBKTLEeFRxf7iC7wIdiRa2umX+yPtIeglGqBP7tfrgFdwAEAAEAAWQMZmFjZWJvb2suY29tAAD+DQA4AgAgACD+3t6VFcOw4TgdcWhjku+MWmbhq5VMyaPg3THh0iZNSAAEAAEAAWQJZmJjZG4ubmV0AAA="},{"type":"answer","records":[{"name":{"from":"original.name"},"type":"HTTPS","ttl":300,"rdata":{"Https":{"priority":1,"target":".","params":[{"key":1,"data":[2,104,50,2,104,51]}]}}}]},{"type":"applyEch","onError":"continue"},{"type":"return"}]},{"when":{"field":"lastAction.group","op":"eq","value":"DNS_RULE_ENV_META_IP"},"actions":[{"type":"return"}]}]}
-
-DNS_RULE_ENV_META_QUERY
-{"order":1,"rules":[{"when":{"field":"original.type","op":"eq","value":"HTTPS"},"actions":[{"type":"queryUpstream","upstream":"resolver"}]}]}
-
-DNS_RULE_ENV_META_SUFFIX
-{"order":2,"rules":[{"when":{"all":[{"field":"original.type","op":"eq","value":"HTTPS"},{"field":"original.name","op":"inListSuffix","value":"meta"},{"field":"response.rcode","op":"eq","value":0}]},"actions":[{"type":"loadEch","config":"AsH+DQBECAAgACBoagCiXnMAHTpss2UZ+fW/N/wRflRdwnBsica6bun8NgAEAAEAATIVc2NvbnRlbnQueHguZmJjZG4ubmV0AAD+DQBBBQAgACCEpikd9ey1gwO/XpN3lcToJ/wzH7QlYfY3DZVicyiPAgAEAAEAATISZ3JhcGguZmFjZWJvb2suY29tAAD+DQBBCQAgACDP0okJjRYtkh5AWEPcjqA1Z9xWn2JkE49qj7n+gwY3GgAEAAEAATISdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBEAQAgACAdd+scUi0IYFsXnUIU7ko2Nd9+F8M26pAGZVpz/KrWPgAEAAEAAWQVZWNoLXB1YmxpYy5hdG1ldGEuY29tAAD+DQBBAwAgACC2SuomaKhQlkusWMQiUkCjuz8+0WR6jyC0DIsANT6gAQAEAAEAAWQSdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBIBwAgACBH8Vs19gc3DIDfTChp3+G6H71KivZY4dtweKazCugIQgAEAAEAATIZdmlkZW8tbGF4My0yLnh4LmZiY2RuLm5ldAAA/g0ASwYAIAAgti54XaD8VhwGEmxjGpaxUkuAz3VmpQSMOFSRgSPchR0ABAABAAEyHHNjb250ZW50LWxheDMtMi54eC5mYmNkbi5uZXQAAP4NAEgEACAAINQS+ceVTWrz9nffBM163+nvpZ9k5F5WK51t4DAGG3ReAAQAAQABZBl2aWRlby1sYXgzLTIueHguZmJjZG4ubmV0AAD+DQA7AAAgACBKTLEeFRxf7iC7wIdiRa2umX+yPtIeglGqBP7tfrgFdwAEAAEAAWQMZmFjZWJvb2suY29tAAD+DQA4AgAgACD+3t6VFcOw4TgdcWhjku+MWmbhq5VMyaPg3THh0iZNSAAEAAEAAWQJZmJjZG4ubmV0AAA="},{"type":"answer","records":[{"name":{"from":"original.name"},"type":"HTTPS","ttl":300,"rdata":{"Https":{"priority":1,"target":".","params":[{"key":1,"data":[2,104,50,2,104,51]}]}}}]},{"type":"applyEch"},{"type":"return"}]},{"when":{"all":[{"field":"original.type","op":"eq","value":"HTTPS"},{"field":"original.name","op":"inListSuffix","value":"meta"}]},"actions":[{"type":"return"}]}]}
-
-DNS_RULE_ENV_NO_IPV6
-{"order":-30,"rules":[{"when":{"all":[{"field":"original.type","op":"eq","value":"AAAA"},{"any":[{"field":"original.name","op":"inListSuffix","value":"meta"},{"field":"original.name","op":"inListSuffix","value":"cfRemap"}]}]},"actions":[{"type":"answer","records":[],"rcode":0},{"type":"return"}]}]}
-
-DNS_RULE_ENV_RESTORE
-{"order":24,"rules":[{"actions":[{"type":"rewriteQuery","queryType":"HTTPS"},{"type":"queryUpstream","upstream":"resolver"},{"type":"return"}]}]}
-
-DNS_UPSTREAMS
-{"resolver":{"transport":"https","url":"https://dns.google/dns-query"},"echPrimary":{"transport":"https","url":"https://cloudflare-dns.com/dns-query"},"echSecondary":{"transport":"https","url":"https://dns.google/dns-query"}}
+{
+  "version": 1,
+  "resources": {
+    "dns": {
+      "upstreams": {
+        "resolver": {
+          "transport": "https",
+          "url": "https://dns.google/dns-query"
+        },
+        "echPrimary": {
+          "transport": "https",
+          "url": "https://cloudflare-dns.com/dns-query"
+        },
+        "echSecondary": {
+          "transport": "https",
+          "url": "https://dns.google/dns-query"
+        }
+      },
+      "cache": {
+        "read": true,
+        "write": true,
+        "maxTtl": 300
+      }
+    },
+    "native": {
+      "domainLists": {
+        "meta": {
+          "kind": "inline",
+          "entries": [
+            "facebook.com",
+            "fbcdn.net",
+            "instagram.com",
+            "cdninstagram.com",
+            "messenger.com",
+            "whatsapp.com",
+            "whatsapp.net",
+            "threads.net",
+            "meta.com",
+            "oculus.com",
+            "fbsbx.com",
+            "thefacebook.com",
+            "connect.facebook.net",
+            "fb.com",
+            "www.facebook.com",
+            "m.facebook.com",
+            "b-graph.facebook.com",
+            "www.instagram.com",
+            "i.instagram.com",
+            "lookaside.facebook.com",
+            "graph.facebook.com",
+            "edge-mqtt.facebook.com",
+            "www.messenger.com",
+            "www.threads.net",
+            "web.whatsapp.com",
+            "xx.fbcdn.net"
+          ]
+        },
+        "cfRemap": {
+          "kind": "inline",
+          "entries": [
+            "twimg.com",
+            "twitter.com",
+            "x.com",
+            "t.co",
+            "pixiv.net",
+            "native-cf.example"
+          ]
+        },
+        "routeSuffix0": {
+          "kind": "inline",
+          "entries": [
+            "fbcdn.net"
+          ]
+        },
+        "routeSuffix1": {
+          "kind": "inline",
+          "entries": [
+            "xx.fbcdn.net"
+          ]
+        },
+        "routeSuffix2": {
+          "kind": "inline",
+          "entries": [
+            "cdninstagram.com"
+          ]
+        },
+        "routeSuffix3": {
+          "kind": "inline",
+          "entries": [
+            "facebook.com"
+          ]
+        },
+        "routeSuffix4": {
+          "kind": "inline",
+          "entries": [
+            "fb.com"
+          ]
+        },
+        "routeSuffix5": {
+          "kind": "inline",
+          "entries": [
+            "whatsapp.com"
+          ]
+        },
+        "routeSuffix6": {
+          "kind": "inline",
+          "entries": [
+            "whatsapp.net"
+          ]
+        },
+        "routeSuffix7": {
+          "kind": "inline",
+          "entries": [
+            "fbsbx.com"
+          ]
+        }
+      },
+      "ipLists": {
+        "cloudflare": {
+          "kind": "remote",
+          "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cloudflare.txt",
+          "format": "text",
+          "cacheTtl": 3600
+        },
+        "meta": {
+          "kind": "remote",
+          "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/facebook.txt",
+          "format": "text",
+          "cacheTtl": 3600
+        }
+      }
+    }
+  },
+  "steps": [
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "meta"
+      },
+      "as": "loadMetaDomains"
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "cfRemap"
+      },
+      "as": "loadCfDomains"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "meta",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "isMeta"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "cfRemap",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "isCfRemap"
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"www.facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"m.facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"b-graph.facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"fbsbx.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"instagram.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.34"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"www.instagram.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.34"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"i.instagram.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.192"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"lookaside.facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.128"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"connect.facebook.net\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.128"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"graph.facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "157.240.31.16"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"edge-mqtt.facebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "157.240.31.7"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"messenger.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"www.messenger.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"threads.net\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.192"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"www.threads.net\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.192"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"meta.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"whatsapp.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.45.32"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"web.whatsapp.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.45.32"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"oculus.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.45.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.original.name == \"thefacebook.com\"",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix0"
+      },
+      "as": "routeSuffix0Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix0",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch0"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch0 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.128"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix1"
+      },
+      "as": "routeSuffix1Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix1",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch1"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch1 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.128"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix2"
+      },
+      "as": "routeSuffix2Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix2",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch2"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch2 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.192"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix3"
+      },
+      "as": "routeSuffix3Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix3",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch3"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch3 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix4"
+      },
+      "as": "routeSuffix4Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix4",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch4"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch4 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.141"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix5"
+      },
+      "as": "routeSuffix5Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix5",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch5"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch5 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.45.32"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix6"
+      },
+      "as": "routeSuffix6Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix6",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch6"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch6 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.45.32"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "data": "loadList",
+      "input": {
+        "type": "domain",
+        "name": "routeSuffix7"
+      },
+      "as": "routeSuffix7Loaded"
+    },
+    {
+      "data": "matchDomain",
+      "input": {
+        "name": "routeSuffix7",
+        "domain": {
+          "from": "original.name"
+        },
+        "subdomains": true
+      },
+      "as": "routeSuffixMatch7"
+    },
+    {
+      "if": "input.original.type == 1 && input.results.routeSuffixMatch7 == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [
+              {
+                "name": {
+                  "from": "original.name"
+                },
+                "type": "A",
+                "ttl": 300,
+                "rdata": {
+                  "A": {
+                    "addr": "57.144.44.128"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 28 && (input.results.isMeta == true || input.results.isCfRemap == true)",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "answer",
+          "input": {
+            "records": [],
+            "rcode": 0
+          }
+        },
+        {
+          "end": "return"
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1 && input.results.isCfRemap == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "query",
+          "input": {
+            "upstream": "resolver"
+          }
+        },
+        {
+          "if": "input.response.rcode == 0",
+          "then": [
+            {
+              "library": "dns",
+              "operation": "rewriteQuery",
+              "input": {
+                "name": "cf.090227.xyz",
+                "queryType": "A"
+              }
+            },
+            {
+              "library": "dns",
+              "operation": "query",
+              "input": {
+                "upstream": "resolver"
+              },
+              "onError": "continue"
+            },
+            {
+              "if": "input.lastAction.success == true && input.response.rcode == 0",
+              "then": [
+                {
+                  "data": "loadList",
+                  "input": {
+                    "type": "ip",
+                    "name": "cloudflare"
+                  },
+                  "as": "loadCloudflareIps"
+                },
+                {
+                  "data": "matchIp",
+                  "input": {
+                    "name": "cloudflare",
+                    "addresses": {
+                      "from": "response.answers"
+                    }
+                  },
+                  "as": "cfAddresses"
+                },
+                {
+                  "if": "input.results.cfAddresses.matched == true",
+                  "then": [
+                    {
+                      "library": "dns",
+                      "operation": "removeRecords",
+                      "input": {
+                        "where": "input.item.section == \"answer\" && input.item.type == 5"
+                      }
+                    },
+                    {
+                      "library": "dns",
+                      "operation": "removeRecords",
+                      "input": {
+                        "where": "input.item.section == \"answer\" && input.item.type == 1",
+                        "addressMatches": {
+                          "ref": "results.cfAddresses.addresses"
+                        },
+                        "addressMatched": false
+                      }
+                    },
+                    {
+                      "library": "dns",
+                      "operation": "setRecordName",
+                      "input": {
+                        "name": {
+                          "from": "original.name"
+                        },
+                        "where": "input.item.section == \"answer\" && input.item.type == 1",
+                        "addressMatches": {
+                          "ref": "results.cfAddresses.addresses"
+                        },
+                        "addressMatched": true
+                      }
+                    },
+                    {
+                      "library": "dns",
+                      "operation": "setTtl",
+                      "input": {
+                        "ttl": 60,
+                        "where": "input.item.section == \"answer\" && input.item.type == 1",
+                        "addressMatches": {
+                          "ref": "results.cfAddresses.addresses"
+                        },
+                        "addressMatched": true
+                      }
+                    },
+                    {
+                      "end": "return"
+                    }
+                  ],
+                  "else": [
+                    {
+                      "library": "dns",
+                      "operation": "rewriteQuery",
+                      "input": {
+                        "name": {
+                          "from": "original.name"
+                        },
+                        "queryType": "A"
+                      }
+                    },
+                    {
+                      "library": "dns",
+                      "operation": "query",
+                      "input": {
+                        "upstream": "resolver"
+                      }
+                    },
+                    {
+                      "end": "return"
+                    }
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "library": "dns",
+                  "operation": "rewriteQuery",
+                  "input": {
+                    "name": {
+                      "from": "original.name"
+                    },
+                    "queryType": "A"
+                  }
+                },
+                {
+                  "library": "dns",
+                  "operation": "query",
+                  "input": {
+                    "upstream": "resolver"
+                  }
+                },
+                {
+                  "end": "return"
+                }
+              ]
+            }
+          ],
+          "else": [
+            {
+              "end": "return"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 1",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "query",
+          "input": {
+            "upstream": "resolver"
+          }
+        },
+        {
+          "if": "input.response.rcode == 0",
+          "then": [
+            {
+              "data": "loadList",
+              "input": {
+                "type": "ip",
+                "name": "meta"
+              },
+              "as": "loadMetaIps"
+            },
+            {
+              "data": "matchIp",
+              "input": {
+                "name": "meta",
+                "addresses": {
+                  "from": "response.answers"
+                }
+              },
+              "as": "metaAddresses"
+            },
+            {
+              "if": "input.results.metaAddresses.matched == true",
+              "then": [
+                {
+                  "library": "dns",
+                  "operation": "rewriteQuery",
+                  "input": {
+                    "queryType": "HTTPS"
+                  }
+                },
+                {
+                  "library": "dns",
+                  "operation": "query",
+                  "input": {
+                    "upstream": "resolver"
+                  }
+                },
+                {
+                  "if": "input.response.rcode == 0",
+                  "then": [
+                    {
+                      "library": "dns",
+                      "operation": "answer",
+                      "input": {
+                        "records": [
+                          {
+                            "name": {
+                              "from": "original.name"
+                            },
+                            "type": "HTTPS",
+                            "ttl": 300,
+                            "rdata": {
+                              "Https": {
+                                "priority": 1,
+                                "target": ".",
+                                "params": [
+                                  {
+                                    "key": 1,
+                                    "data": [
+                                      2,
+                                      104,
+                                      50,
+                                      2,
+                                      104,
+                                      51
+                                    ]
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "library": "ech",
+                      "operation": "loadEch",
+                      "input": {
+                        "config": "AsH+DQBECAAgACBoagCiXnMAHTpss2UZ+fW/N/wRflRdwnBsica6bun8NgAEAAEAATIVc2NvbnRlbnQueHguZmJjZG4ubmV0AAD+DQBBBQAgACCEpikd9ey1gwO/XpN3lcToJ/wzH7QlYfY3DZVicyiPAgAEAAEAATISZ3JhcGguZmFjZWJvb2suY29tAAD+DQBBCQAgACDP0okJjRYtkh5AWEPcjqA1Z9xWn2JkE49qj7n+gwY3GgAEAAEAATISdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBEAQAgACAdd+scUi0IYFsXnUIU7ko2Nd9+F8M26pAGZVpz/KrWPgAEAAEAAWQVZWNoLXB1YmxpYy5hdG1ldGEuY29tAAD+DQBBAwAgACC2SuomaKhQlkusWMQiUkCjuz8+0WR6jyC0DIsANT6gAQAEAAEAAWQSdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBIBwAgACBH8Vs19gc3DIDfTChp3+G6H71KivZY4dtweKazCugIQgAEAAEAATIZdmlkZW8tbGF4My0yLnh4LmZiY2RuLm5ldAAA/g0ASwYAIAAgti54XaD8VhwGEmxjGpaxUkuAz3VmpQSMOFSRgSPchR0ABAABAAEyHHNjb250ZW50LWxheDMtMi54eC5mYmNkbi5uZXQAAP4NAEgEACAAINQS+ceVTWrz9nffBM163+nvpZ9k5F5WK51t4DAGG3ReAAQAAQABZBl2aWRlby1sYXgzLTIueHguZmJjZG4ubmV0AAD+DQA7AAAgACBKTLEeFRxf7iC7wIdiRa2umX+yPtIeglGqBP7tfrgFdwAEAAEAAWQMZmFjZWJvb2suY29tAAD+DQA4AgAgACD+3t6VFcOw4TgdcWhjku+MWmbhq5VMyaPg3THh0iZNSAAEAAEAAWQJZmJjZG4ubmV0AAA="
+                      },
+                      "as": "metaEch"
+                    },
+                    {
+                      "library": "ech",
+                      "operation": "applyEch",
+                      "input": {
+                        "config": {
+                          "ref": "results.metaEch"
+                        }
+                      }
+                    },
+                    {
+                      "end": "return"
+                    }
+                  ],
+                  "else": [
+                    {
+                      "end": "return"
+                    }
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "end": "return"
+                }
+              ]
+            }
+          ],
+          "else": [
+            {
+              "end": "return"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 65 && input.results.isMeta == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "query",
+          "input": {
+            "upstream": "resolver"
+          }
+        },
+        {
+          "if": "input.response.rcode == 0",
+          "then": [
+            {
+              "library": "dns",
+              "operation": "answer",
+              "input": {
+                "records": [
+                  {
+                    "name": {
+                      "from": "original.name"
+                    },
+                    "type": "HTTPS",
+                    "ttl": 300,
+                    "rdata": {
+                      "Https": {
+                        "priority": 1,
+                        "target": ".",
+                        "params": [
+                          {
+                            "key": 1,
+                            "data": [
+                              2,
+                              104,
+                              50,
+                              2,
+                              104,
+                              51
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "library": "ech",
+              "operation": "loadEch",
+              "input": {
+                "config": "AsH+DQBECAAgACBoagCiXnMAHTpss2UZ+fW/N/wRflRdwnBsica6bun8NgAEAAEAATIVc2NvbnRlbnQueHguZmJjZG4ubmV0AAD+DQBBBQAgACCEpikd9ey1gwO/XpN3lcToJ/wzH7QlYfY3DZVicyiPAgAEAAEAATISZ3JhcGguZmFjZWJvb2suY29tAAD+DQBBCQAgACDP0okJjRYtkh5AWEPcjqA1Z9xWn2JkE49qj7n+gwY3GgAEAAEAATISdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBEAQAgACAdd+scUi0IYFsXnUIU7ko2Nd9+F8M26pAGZVpz/KrWPgAEAAEAAWQVZWNoLXB1YmxpYy5hdG1ldGEuY29tAAD+DQBBAwAgACC2SuomaKhQlkusWMQiUkCjuz8+0WR6jyC0DIsANT6gAQAEAAEAAWQSdmlkZW8ueHguZmJjZG4ubmV0AAD+DQBIBwAgACBH8Vs19gc3DIDfTChp3+G6H71KivZY4dtweKazCugIQgAEAAEAATIZdmlkZW8tbGF4My0yLnh4LmZiY2RuLm5ldAAA/g0ASwYAIAAgti54XaD8VhwGEmxjGpaxUkuAz3VmpQSMOFSRgSPchR0ABAABAAEyHHNjb250ZW50LWxheDMtMi54eC5mYmNkbi5uZXQAAP4NAEgEACAAINQS+ceVTWrz9nffBM163+nvpZ9k5F5WK51t4DAGG3ReAAQAAQABZBl2aWRlby1sYXgzLTIueHguZmJjZG4ubmV0AAD+DQA7AAAgACBKTLEeFRxf7iC7wIdiRa2umX+yPtIeglGqBP7tfrgFdwAEAAEAAWQMZmFjZWJvb2suY29tAAD+DQA4AgAgACD+3t6VFcOw4TgdcWhjku+MWmbhq5VMyaPg3THh0iZNSAAEAAEAAWQJZmJjZG4ubmV0AAA="
+              },
+              "as": "metaEch"
+            },
+            {
+              "library": "ech",
+              "operation": "applyEch",
+              "input": {
+                "config": {
+                  "ref": "results.metaEch"
+                }
+              }
+            },
+            {
+              "end": "return"
+            }
+          ],
+          "else": [
+            {
+              "end": "return"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "if": "input.original.type == 65 && input.results.isCfRemap == true",
+      "then": [
+        {
+          "library": "dns",
+          "operation": "query",
+          "input": {
+            "upstream": "resolver"
+          }
+        },
+        {
+          "if": "input.response.rcode == 0",
+          "then": [
+            {
+              "library": "ech",
+              "operation": "queryEch",
+              "input": {
+                "name": "cloudflare-ech.com",
+                "upstream": "echPrimary",
+                "cache": {
+                  "read": true,
+                  "write": true,
+                  "maxTtl": 600
+                }
+              },
+              "as": "primaryEch",
+              "onError": "continue"
+            },
+            {
+              "if": "input.lastAction.success == true",
+              "then": [
+                {
+                  "library": "dns",
+                  "operation": "answer",
+                  "input": {
+                    "records": [
+                      {
+                        "name": {
+                          "from": "original.name"
+                        },
+                        "type": "HTTPS",
+                        "ttl": 300,
+                        "rdata": {
+                          "Https": {
+                            "priority": 1,
+                            "target": ".",
+                            "params": [
+                              {
+                                "key": 1,
+                                "data": [
+                                  2,
+                                  104,
+                                  50,
+                                  2,
+                                  104,
+                                  51
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "library": "ech",
+                  "operation": "applyEch",
+                  "input": {
+                    "config": {
+                      "ref": "results.primaryEch"
+                    }
+                  }
+                },
+                {
+                  "end": "return"
+                }
+              ],
+              "else": [
+                {
+                  "library": "ech",
+                  "operation": "queryEch",
+                  "input": {
+                    "name": "cloudflare-ech.com",
+                    "upstream": "echSecondary",
+                    "cache": {
+                      "read": true,
+                      "write": true,
+                      "maxTtl": 600
+                    }
+                  },
+                  "as": "secondaryEch",
+                  "onError": "continue"
+                },
+                {
+                  "if": "input.lastAction.success == true",
+                  "then": [
+                    {
+                      "library": "dns",
+                      "operation": "answer",
+                      "input": {
+                        "records": [
+                          {
+                            "name": {
+                              "from": "original.name"
+                            },
+                            "type": "HTTPS",
+                            "ttl": 300,
+                            "rdata": {
+                              "Https": {
+                                "priority": 1,
+                                "target": ".",
+                                "params": [
+                                  {
+                                    "key": 1,
+                                    "data": [
+                                      2,
+                                      104,
+                                      50,
+                                      2,
+                                      104,
+                                      51
+                                    ]
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "library": "ech",
+                      "operation": "applyEch",
+                      "input": {
+                        "config": {
+                          "ref": "results.secondaryEch"
+                        }
+                      }
+                    },
+                    {
+                      "end": "return"
+                    }
+                  ],
+                  "else": [
+                    {
+                      "end": "return"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "else": [
+            {
+              "end": "return"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "library": "dns",
+      "operation": "query",
+      "input": {
+        "upstream": "resolver"
+      }
+    },
+    {
+      "end": "return"
+    }
+  ]
+}

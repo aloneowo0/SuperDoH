@@ -1,29 +1,25 @@
 {
-  "DNS_UPSTREAMS": {
-    "northAmerica": { "transport": "https", "url": "https://na-resolver.example/dns-query" },
-    "europe": { "transport": "https", "url": "https://eu-resolver.example/dns-query" }
-  },
-  "DNS_RULE_CLIENT": {
-    "order": 0,
-    "rules": [
-      {
-        "when": {
-          "all": [
-            { "field": "query.name", "op": "suffix", "value": "example.com" },
-            { "field": "client.country", "op": "in", "value": ["US", "CA"] }
-          ]
-        },
-        "actions": [ { "type": "queryUpstream", "upstream": "northAmerica" } ]
+  "version": 1,
+  "resources": {
+    "dns": {
+      "upstreams": {
+        "northAmerica": { "transport": "https", "url": "https://na-resolver.example/dns-query" },
+        "europe": { "transport": "https", "url": "https://eu-resolver.example/dns-query" }
       },
-      {
-        "when": {
-          "all": [
-            { "field": "query.name", "op": "suffix", "value": "example.com" },
-            { "field": "client.country", "op": "in", "value": ["DE", "FR", "GB"] }
-          ]
-        },
-        "actions": [ { "type": "queryUpstream", "upstream": "europe" } ]
-      }
-    ]
-  }
+      "cache": { "read": false, "write": false }
+    }
+  },
+  "steps": [
+    {
+      "if": "input.query.name == \"example.com\" && (input.client.country == \"US\" || input.client.country == \"CA\")",
+      "then": [{ "library": "dns", "operation": "query", "input": { "upstream": "northAmerica" } }],
+      "else": [
+        {
+          "if": "input.query.name == \"example.com\" && (input.client.country == \"DE\" || input.client.country == \"FR\" || input.client.country == \"GB\")",
+          "then": [{ "library": "dns", "operation": "query", "input": { "upstream": "europe" } }]
+        }
+      ]
+    },
+    { "end": "return" }
+  ]
 }

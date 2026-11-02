@@ -2,6 +2,7 @@ import * as http from 'node:http';
 import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { acquireRequestLedger } from '../request-ledger.mjs';
 
 const endpoint = process.env.DNS_ECS_CHECK_URL;
 const token = process.env.DNS_ECS_CHECK_KEY;
@@ -12,55 +13,19 @@ if (typeof http.setGlobalProxyFromEnv !== 'function') throw new Error('This runn
 http.setGlobalProxyFromEnv();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const ledgerName = process.env.DNS_ECS_CHECK_LEDGER;
-if (!ledgerName) throw new Error('Set DNS_ECS_CHECK_LEDGER explicitly (for this reviewed retry use ledger-v2.json).');
-const versionMatch = /^ledger-v([2-9][0-9]*)\.json$/.exec(ledgerName);
-if (!versionMatch) throw new Error('Use a new versioned ledger filename such as ledger-v2.json.');
-const ledgerVersion = Number(versionMatch[1]);
-const resultsName = process.env.DNS_ECS_CHECK_RESULTS ?? `results-v${ledgerVersion}.json`;
+const repoRoot = path.resolve(here, '../../..');
+const ledgerPath = path.join(repoRoot, '.acceptance', 'native-cloud-ledger.jsonl');
+const ledger = await acquireRequestLedger({ filePath: ledgerPath, requestLimit: 200, requiredAttempts: 1 });
+const resultsName = process.env.DNS_ECS_CHECK_RESULTS ?? `results-${Date.now()}.json`;
 const localPath = (name, prefix) => {
-  if (name !== path.basename(name) || !new RegExp(`^${prefix}[A-Za-z0-9._-]*\\.json$`).test(name)) throw new Error('Ledger/results names must be JSON basenames inside the harness directory.');
+  if (name !== path.basename(name) || !new RegExp(`^${prefix}[A-Za-z0-9._-]*\\.json$`).test(name)) throw new Error('Results name must be a JSON basename inside the harness directory.');
   const resolved = path.resolve(here, name);
-  if (path.dirname(resolved) !== path.resolve(here)) throw new Error('Ledger/results file must remain inside the harness directory.');
+  if (path.dirname(resolved) !== path.resolve(here)) throw new Error('Results file must remain inside the harness directory.');
   return resolved;
 };
-const ledgerPath = localPath(ledgerName, 'ledger-');
 const resultsPath = localPath(resultsName, 'results-');
-const previousLedgerName = process.env.DNS_ECS_CHECK_PREVIOUS_LEDGER;
-if (!previousLedgerName || previousLedgerName !== path.basename(previousLedgerName)) throw new Error('Set DNS_ECS_CHECK_PREVIOUS_LEDGER to the prior ledger basename (for this retry: ledger-v2.json).');
-const expectedPreviousName = ledgerVersion === 2 ? 'ledger.json' : `ledger-v${ledgerVersion - 1}.json`;
-if (previousLedgerName !== expectedPreviousName) throw new Error(`Ledger ${ledgerName} must inherit from ${expectedPreviousName}.`);
-const previousLedger = path.join(here, previousLedgerName);
-for (const candidate of [ledgerPath, resultsPath]) {
-  try { await readFile(candidate); throw new Error(`Refusing to overwrite existing ${path.basename(candidate)}.`); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-}
-let previousUsed;
-try {
-  const previous = JSON.parse(await readFile(previousLedger, 'utf8'));
-  if (previous.budget !== 40 || !Number.isInteger(previous.used) || previous.used < 1 || previous.used > 40) throw new Error(`Prior ledger ${previousLedgerName} has invalid budget accounting.`);
-  const previousStartedAt = Date.parse(previous.startedAt);
-  if (!Number.isFinite(previousStartedAt) || Date.now() - previousStartedAt < 1050) throw new Error('Prior request must be at least 1050 ms old before another runner request.');
-  previousUsed = previous.used;
-} catch (error) {
-  if (error.code === 'ENOENT') throw new Error(`Required prior ledger ${previousLedgerName} is missing; refusing to reset the cumulative request budget.`);
-  throw error;
-}
-const state = {
-  budget: 40,
-  used: previousUsed,
-  inheritedUsed: previousUsed,
-  inheritedFrom: previousLedgerName,
-  startedAt: new Date().toISOString(),
-  result: 'pending',
-  resultsFile: resultsName,
-};
-await writeFile(ledgerPath, JSON.stringify(state, null, 2), { flag: 'wx' });
-if (state.used >= state.budget) throw new Error('The approved cloud request budget is exhausted.');
-state.used++;
-state.startedAt = new Date().toISOString();
-state.result = 'in-flight';
-await writeFile(ledgerPath, JSON.stringify(state, null, 2));
+try { await readFile(resultsPath); throw new Error(`Refusing to overwrite existing ${path.basename(resultsPath)}.`); }
+catch (error) { if (error.code !== 'ENOENT') { await ledger.close(); throw error; } }
 
 const requiredChecks = [
   'disabledDefaults', 'fullUpstreamPreflight', 'clientPrefixesAndOptPreservation', 'ipv6Truncation', 'nonBytePrefix', 'fixedNormalization',
@@ -70,9 +35,14 @@ const requiredChecks = [
   'queryEchIsolated', 'cancelledBeforeNetwork', 'responseIdentityMismatchRejected', 'cacheResultsSuccessful', 'cacheStatsSameColo',
   'cacheStatsSameIsolate', 'cacheSameSubnetHitAndCrossSubnetMiss', 'fixedResolverBoundary',
 ];
+let ordinal;
 let resultSaved = false;
+let ledgerResultSaved = false;
 let parsedBody;
+const state = { result: 'pending', resultsFile: resultsName };
 try {
+  ordinal = await ledger.recordAttempt({ purpose: 'Native ECS fixed acceptance suite', worker: 'ecs-check' });
+  state.result = 'in-flight';
   const response = await fetch(target, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
@@ -100,7 +70,8 @@ try {
     state.cacheStats = body.cacheStats ?? null;
     state.googleResolverError = body.googleResolverError ?? null;
     state.error = 'CHECKS_FAILED';
-    await writeFile(ledgerPath, JSON.stringify(state, null, 2));
+    await ledger.recordResult(ordinal, { outcome: 'failed', worker: 'ecs-check', status: response.status, failedChecks: state.failedChecks });
+    ledgerResultSaved = true;
     throw new Error(`Cloud ECS suite failed checks: ${state.failedChecks.join(', ')}.`);
   }
   state.result = 'completed';
@@ -108,8 +79,9 @@ try {
   state.cacheStats = body.cacheStats ?? null;
   state.googleResolverError = body.googleResolverError ?? null;
   state.limitation = body.limitation ?? null;
-  await writeFile(ledgerPath, JSON.stringify(state, null, 2));
-  console.log(JSON.stringify({ suite: body.suite, checks: body.checks, cacheStats: body.cacheStats, googleResolverError: body.googleResolverError, limitation: body.limitation, requestCount: state.used, ledger: ledgerName, results: resultsName }, null, 2));
+  await ledger.recordResult(ordinal, { outcome: 'success', worker: 'ecs-check', status: response.status, checks: requiredChecks.length });
+  ledgerResultSaved = true;
+  console.log(JSON.stringify({ suite: body.suite, checks: body.checks, cacheStats: body.cacheStats, googleResolverError: body.googleResolverError, limitation: body.limitation, requestCount: ledger.attempts, ledger: ledger.filePath, results: resultsName }, null, 2));
 } catch (error) {
   if (!resultSaved) {
     try {
@@ -128,7 +100,11 @@ try {
     state.result = 'failed';
     state.error = error?.name === 'TimeoutError' ? 'TIMEOUT' : String(error?.code ?? 'REQUEST_FAILED');
   }
-  try { await writeFile(ledgerPath, JSON.stringify(state, null, 2)); }
-  catch (ledgerError) { console.error(`Ledger write failed (${ledgerName}): ${ledgerError?.code ?? 'WRITE_FAILED'}`); }
+  if (ordinal && !ledgerResultSaved) {
+    try { await ledger.recordResult(ordinal, { outcome: 'failed', worker: 'ecs-check', status: state.httpStatus ?? null, error: state.error ?? 'REQUEST_FAILED' }); ledgerResultSaved = true; }
+    catch (ledgerError) { state.ledgerResultError = String(ledgerError?.code ?? 'LEDGER_WRITE_FAILED'); }
+  }
   throw error;
+} finally {
+  await ledger.close();
 }

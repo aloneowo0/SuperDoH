@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:rules": "node --test test/rules.mjs test/pipeline-ownership.mjs",
-    "test:ecs": "node --test test/ecs.mjs",
+    "build": "node scripts/build-worker.mjs",
+    "test:rules": "node --test test/native/conditions.mjs test/native/libraries.mjs test/native/registry.mjs test/native/records.mjs test/native/data.mjs test/native/ech.mjs test/native/ecs.mjs test/native/ownership.mjs test/native/dns-services.mjs",
+    "test:ecs": "node --test test/native/ecs.mjs test/native/dns-services.mjs",
     "test:libraries": "node lib/dns-wasm/test/smoke.mjs && node lib/dns-wasm/test/operations.mjs && node lib/ech-probe/test/node.mjs && node lib/ech-probe/test/workerd.mjs && node --test test/trust-store.mjs",
-    "test": "npm run typecheck && npm run test:runtime && npm run test:rules && npm run test:ecs && npm run test:name-values && npm run test:doh && npm run test:tcp && npm run test:tls && npm run test:cache && npm run test:records && npm run test:metadata && npm run test:attribution && npm run test:lists && npm run test:ech && npm run test:ech-probe && npm run test:json && npm run test:acceptance && npm run test:online-fixtures && npm run test:measurement && npm run test:libraries",
+    "test": "npm run typecheck && npm run test:native && npm run test:runtime && npm run test:name-values && npm run test:doh && npm run test:tcp && npm run test:tls && npm run test:cache && npm run test:records && npm run test:metadata && npm run test:attribution && npm run test:lists && npm run test:ech && npm run test:ech-probe && npm run test:json && npm run test:acceptance && npm run test:online-fixtures && npm run test:measurement && npm run test:libraries",
     "test:doh": "node --test test/doh.mjs",
     "test:tcp": "node --test test/tcp.mjs",
     "test:tls": "node --test test/tls.mjs",
@@ -21,12 +22,14 @@
     "test:ech-probe": "node --test test/ech-probe.mjs",
     "test:ech-interop": "node test/ech-interop.mjs",
     "test:json": "node --test test/json.mjs",
-    "test:acceptance": "node --test test/acceptance.mjs",
+    "test:acceptance": "node --test test/acceptance.mjs test/cloud/request-ledger.test.mjs test/cloud/main-parity/request-url.test.mjs",
     "test:measurement": "node --test test/acceptance-runner.mjs test/acceptance-report.mjs test/acceptance-safety.mjs",
     "test:online-fixtures": "node --test test/online-fixtures.mjs",
     "test:runtime": "node --test test/runtime-config.mjs",
     "test:name-values": "node --test test/name-values.mjs",
-    "build:ip-lists": "node scripts/build-ip-lists.mjs"
+    "build:ip-lists": "node scripts/build-ip-lists.mjs",
+    "build:libraries": "node scripts/build-libraries.mjs",
+    "test:native": "node scripts/build-libraries.mjs && node --test test/native/libraries.mjs test/native/registry.mjs test/native/conditions.mjs test/native/records.mjs test/native/data.mjs test/native/ech.mjs test/native/ecs.mjs test/native/ownership.mjs test/native/dns-services.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261019.1",
@@ -40,7 +43,7 @@
     "./worker": "./src/worker.js"
   },
   "dependencies": {
-    "re2js": "2.8.8"
+    "@bufbuild/cel": "0.6.1"
   },
   "overrides": {
     "miniflare@4.20260730.0": {

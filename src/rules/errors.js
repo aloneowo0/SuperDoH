@@ -1,4 +1,4 @@
-/** @typedef {{ group?: string, rule?: number, action?: number, source?: string }} Location */
+/** @typedef {{ group?: string, rule?: number, action?: number, source?: string, steps?: readonly number[] }} Location */
 
 export class RuleError extends Error {
   /** @param {string} code @param {string} message @param {Location} [location] @param {import('./types.js').FailureReason} [reason] */
@@ -32,6 +32,17 @@ const messages = Object.freeze({
   ATTRIBUTION_FAILED: 'Address attribution request failed.',
   ATTRIBUTION_INVALID: 'Invalid address attribution response.',
   CACHE_FAILED: 'DNS cache operation failed.',
+  DATA_CONFIG_INVALID: 'Invalid Native data configuration.',
+  DATA_SOURCE_FAILED: 'The configured Native data source is unavailable.',
+  DATA_SOURCE_INVALID: 'The configured Native data response is invalid.',
+  DATA_ACTION_INVALID: 'Invalid Native data action.',
+  DATA_VALUE_UNAVAILABLE: 'A referenced Native data value is unavailable.',
+  DATA_VALUE_INVALID: 'A referenced Native data value is invalid.',
+  DATA_PROJECTION_INVALID: 'Invalid Native data projection.',
+  ADDRESS_SOURCE_UNAVAILABLE: 'The configured address source is unavailable.',
+  ADDRESS_SOURCE_FAILED: 'The configured address source failed.',
+  ADDRESS_SOURCE_INVALID: 'The configured address response is invalid.',
+  ECH_PROBE_UNAVAILABLE: 'The ECH probe capability is unavailable.',
   ACCESS_DENIED: 'The requested endpoint is not available.',
   INVALID_HTTP: 'Invalid DoH HTTP request.',
   EXECUTION_TIMEOUT: 'DNS execution deadline exceeded.',
@@ -47,6 +58,7 @@ const messages = Object.freeze({
   NO_RESPONSE: 'This action requires an existing DNS response.',
   RESOURCE_LIMIT: 'Configured resource limit exceeded.',
   INVALID_STATE: 'Invalid DNS working state.',
+  NATIVE_RESULT_MISSING: 'A required Native result is unavailable.',
 });
 /** @param {Location} location */
 function safeLocation(location) {
@@ -54,6 +66,7 @@ function safeLocation(location) {
   const result = {};
   if (typeof location.group === 'string' && (/^[A-Za-z0-9_]{1,128}$/.test(location.group) || location.group === '<invalid>')) result.group = location.group;
   if (typeof location.source === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(location.source)) result.source = location.source;
+  if (Array.isArray(location.steps) && location.steps.length > 0 && location.steps.length <= 32 && location.steps.every(value => Number.isSafeInteger(value) && value >= 0 && value <= 32767)) result.steps = Object.freeze([...location.steps]);
   for (const key of /** @type {const} */ (['rule', 'action'])) {
     const value = location[key];
     if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) result[key] = value;
@@ -62,13 +75,15 @@ function safeLocation(location) {
 }
 /** @param {unknown} error @param {Location} [location] */
 export function normalizeFailure(error, location = {}) {
-  const known = error instanceof RuleError && Object.hasOwn(messages, error.code);
-  const code = known ? /** @type {keyof typeof messages} */ (error.code) : 'INVALID_STATE';
+  const candidateCode = error instanceof RuleError ? error.code
+    : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
+  const known = candidateCode !== undefined && Object.hasOwn(messages, candidateCode);
+  const code = known ? /** @type {keyof typeof messages} */ (candidateCode) : 'INVALID_STATE';
   // Values, stack and arbitrary cause chains may contain configuration or credentials.
-  const kind = known && error.reason ? error.reason.kind
+  const kind = known && error instanceof RuleError && error.reason ? error.reason.kind
     : error instanceof RangeError ? 'RangeError' : error instanceof TypeError ? 'TypeError' : 'Error';
   return new RuleError(code, messages[code], safeLocation({ ...location, ...(error instanceof RuleError ? error.location : {}) }),
-    known && !error.reason ? undefined : {
+    known && !(error instanceof RuleError && error.reason) ? undefined : {
       kind: kind === 'TypeError' || kind === 'RangeError' ? kind : 'Error',
       message: 'The DNS operation failed; raw exception details are withheld.',
     });
@@ -100,7 +115,7 @@ export function createReporter(options) {
     writeEvent(Object.freeze({ event: 'execution_failed', level: 'error', requestId, location: error.location, code: error.code, message: error.message, disposition: 'terminated', rolledBack: false }));
     throw error;
   }
-  /** @param {RuleError} error @param {import('./types.js').Action['type']} [actionType] @param {boolean} [continued] */
+  /** @param {RuleError} error @param {string} [actionType] @param {boolean} [continued] */
   const report = (error, actionType, continued = false) => {
     const safe = normalizeFailure(error);
     /** @type {import('./types.js').FailureEvent} */

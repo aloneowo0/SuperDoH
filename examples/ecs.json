@@ -1,19 +1,28 @@
 {
-  "DNS_UPSTREAMS": {
-    "resolver": { "transport": "https", "url": "https://resolver.example/dns-query" }
+  "version": 1,
+  "resources": {
+    "dns": {
+      "upstreams": {
+        "resolver": {
+          "transport": "https",
+          "url": "https://resolver.example/dns-query"
+        }
+      },
+      "ecs": {
+        "mode": "client",
+        "upstreams": ["resolver"],
+        "ipv4Prefix": 24,
+        "ipv6Prefix": 56
+      }
+    }
   },
-  "DNS_ECS": {
-    "mode": "client",
-    "upstreams": ["resolver"],
-    "ipv4Prefix": 24,
-    "ipv6Prefix": 56
-  },
-  "DNS_RULE_MAIN": {
-    "order": 0,
-    "rules": [
-      { "actions": [
-        { "type": "queryUpstream", "upstream": "resolver" }
-      ] }
-    ]
-  }
+  "steps": [
+    {
+      "library": "dns",
+      "operation": "query",
+      "input": {
+        "upstream": "resolver"
+      }
+    }
+  ]
 }

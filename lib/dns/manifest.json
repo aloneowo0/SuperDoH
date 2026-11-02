@@ -1,0 +1,9 @@
+{
+  "id": "dns",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "dependencies": {},
+  "operations": ["answer", "query", "addRecords", "removeRecords", "replaceRecords", "setTtl", "setRecordName", "rewriteQuery"],
+  "services": ["currentQuery", "query", "applyEch"],
+  "resources": ["upstreams", "cache", "ecs"]
+}

@@ -1,6 +1,8 @@
 import { requestContext } from './doh/metadata.js';
-import { executeQuery } from './index.js';
-import { loadLimits } from './rules/limits.js';
+import { executeDnsPlan } from './native/application.js';
+import { createWorkerPorts } from './platform/ports.js';
+import embeddedIpLists from './generated/ip-lists.js';
+import { loadLimits, within } from './rules/limits.js';
 import { RuleError, createReporter, normalizeFailure } from './rules/errors.js';
 import { parseQuery, finalizeResponse } from './doh/protocol.js';
 import { createBudget } from './doh/budget.js';
@@ -119,6 +121,54 @@ function loadPaths(value) {
   }
   return paths;
 }
+/** @param {unknown} value @param {number} maximum @returns {Record<string, unknown>} */
+function loadNativeConfiguration(value, maximum) {
+  if (typeof value !== 'string' || value.length === 0) throw new RuleError('INVALID_CONFIG', 'DNS_CONFIG must contain versioned JSON.');
+  within(new TextEncoder().encode(value).byteLength, maximum);
+  let configuration;
+  try { configuration = JSON.parse(value); }
+  catch { throw new RuleError('INVALID_CONFIG', 'DNS_CONFIG must contain valid JSON.'); }
+  if (!configuration || typeof configuration !== 'object' || Array.isArray(configuration)) throw new RuleError('INVALID_CONFIG', 'DNS_CONFIG must contain a JSON object.');
+  return configuration;
+}
+/** @param {Record<string, unknown>} configuration @returns {Set<string>} */
+function nativeDataBindingNames(configuration) {
+  const resources = configuration.resources;
+  const nativeResources = resources && typeof resources === 'object' && !Array.isArray(resources)
+    ? /** @type {Record<string, unknown>} */ (resources).native
+    : undefined;
+  /** @type {Set<string>} */
+  const names = new Set();
+  /** @param {unknown} value */
+  const collect = value => {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) { for (const item of value) collect(item); return; }
+    const fields = /** @type {Record<string, unknown>} */ (value);
+    if (typeof fields.urlSecret === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(fields.urlSecret)) names.add(fields.urlSecret);
+    for (const item of Object.values(fields)) collect(item);
+  };
+  collect(nativeResources);
+  return names;
+}
+/** @param {Record<string, unknown>} configuration @param {Record<string, unknown>} env @returns {Record<string, string>} */
+function nativeDataBindings(configuration, env) {
+  /** @type {Record<string, string>} */
+  const bindings = Object.create(null);
+  for (const name of nativeDataBindingNames(configuration)) if (typeof env[name] === 'string') Object.defineProperty(bindings, name, { value: env[name], enumerable: true });
+  return Object.freeze(bindings);
+}
+const supportedDnsBindings = new Set(['DNS_CONFIG', 'DNS_LIMITS', 'DNS_PATHS', 'DNS_PATH_KEY', 'DNS_JSON']);
+const legacyDnsBindings = new Set(['DNS_UPSTREAMS', 'DNS_CACHE', 'DNS_ECS', 'DNS_ADDRESS_SOURCES', 'DNS_DOMAIN_LISTS', 'DNS_IP_LISTS']);
+/** Reject legacy application bindings while allowing only explicitly referenced URL secrets. @param {Record<string, unknown>} env @param {Record<string, unknown>} configuration */
+function rejectLegacyBindings(env, configuration) {
+  const referenced = nativeDataBindingNames(configuration);
+  if (Object.keys(env).some(name => {
+    if (!name.startsWith('DNS_') || supportedDnsBindings.has(name)) return false;
+    return name.startsWith('DNS_RULE_') || legacyDnsBindings.has(name) || !referenced.has(name);
+  })) {
+    throw new RuleError('INVALID_CONFIG', 'Legacy DNS bindings are not supported; use DNS_CONFIG.');
+  }
+}
 /** @param {string} pathname @param {unknown} key @param {string[]} paths */
 async function authorize(pathname, key, paths) {
   if (key === undefined) return paths.includes(pathname);
@@ -178,7 +228,6 @@ export async function handleRequest(request, env, options = {}) {
   let wire;
   /** @type {ReturnType<typeof parseQuery> | undefined} */
   let query;
-  let executionStarted = false;
   let jsonRequest = false;
   try {
     const url = new URL(request.url);
@@ -204,20 +253,28 @@ export async function handleRequest(request, env, options = {}) {
       }
       return inputWire(request, url, limits.maxQueryBytes, requestBudget.signal);
     });
-    try { query = parseQuery(wire); }
+    const queryWire = wire;
+    if (!queryWire) throw new HttpError(400, 'INVALID_DNS_QUERY', 'The DNS query is invalid.');
+    try { query = parseQuery(queryWire); }
     catch { throw new HttpError(400, 'INVALID_DNS_QUERY', 'The DNS query is invalid.'); }
     if (configFailure) throw configFailure;
-    executionStarted = true;
-    const result = await executeQuery(wire, env, { ...options, context: options.context === undefined ? requestContext(request) : options.context, signal: budget.signal });
-    executionStarted = false;
+    const configuration = loadNativeConfiguration(env.DNS_CONFIG, limits.maxConfigBytes);
+    rejectLegacyBindings(env, configuration);
+    const context = options.context === undefined ? requestContext(request) : options.context;
+    const responseWire = await requestBudget.run(() => executeDnsPlan(queryWire, configuration, {
+      ports: createWorkerPorts(), limits: env.DNS_LIMITS, context, signal: requestBudget.signal,
+      requestId: options.requestId, onEvent: options.onEvent,
+      embedded: { domainLists: Object.freeze({}), ipLists: embeddedIpLists },
+      bindings: nativeDataBindings(configuration, env),
+    }));
     return jsonRequest
-      ? jsonDnsResponse(result.response)
-      : new Response(result.response, { headers: { 'Content-Type': mediaType, 'Cache-Control': 'no-store' } });
+      ? jsonDnsResponse(responseWire)
+      : new Response(responseWire, { headers: { 'Content-Type': mediaType, 'Cache-Control': 'no-store' } });
   } catch (error) {
     const failure = error instanceof HttpError
       ? new RuleError('INVALID_HTTP', 'Invalid DoH HTTP request.')
       : normalizeFailure(error);
-    if (!executionStarted) report(failure);
+    report(failure);
     if (query && wire) {
       const response = parseMessage(buildResponse(query, { rcode: 2 }));
       const failWire = finalizeResponse(response, query, wire, 512);

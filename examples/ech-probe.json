@@ -1,36 +1,43 @@
 {
-  "DNS_RULE_ECH_PROBE": {
-    "order": 0,
-    "rules": [
-      {
-        "actions": [
+  "version": 1,
+  "steps": [
+    {
+      "library": "dns",
+      "operation": "answer",
+      "input": {
+        "records": [
           {
-            "type": "answer",
-            "records": [
-              {
-                "name": "www.example.com",
-                "type": "HTTPS",
-                "ttl": 60,
-                "rdata": { "Https": { "priority": 1, "target": ".", "params": [] } }
-              }
-            ]
-          },
-          {
-            "type": "probeEch",
-            "options": {
-              "hostname": "example.test",
-              "port": 443,
-              "serverName": "example.test",
-              "alpn": ["h2"],
-              "timeoutMs": 8000,
-              "maxBytes": 65536,
-              "verifyCertificate": true,
-              "cacheTtl": 60
-            }
-          },
-          { "type": "applyEch", "where": { "field": "item.name", "op": "eq", "value": "www.example.com" } }
+            "name": "www.example.com",
+            "type": "HTTPS",
+            "class": 1,
+            "ttl": 60,
+            "rdata": { "Https": { "priority": 1, "target": ".", "params": [] } }
+          }
         ]
       }
-    ]
-  }
+    },
+    {
+      "library": "ech",
+      "operation": "probeEch",
+      "input": {
+        "options": {
+          "hostname": "example.test",
+          "port": 443,
+          "serverName": "example.test",
+          "alpn": ["h2"],
+          "timeoutMs": 8000,
+          "maxBytes": 65536,
+          "verifyCertificate": true,
+          "cacheTtl": 60
+        }
+      },
+      "as": "ech"
+    },
+    {
+      "library": "ech",
+      "operation": "applyEch",
+      "input": { "config": { "ref": "results.ech" }, "selector": "input.item.name == \"www.example.com\"" }
+    },
+    { "end": "return" }
+  ]
 }

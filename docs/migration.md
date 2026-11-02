@@ -1,61 +1,41 @@
-# Migration from historical SuperDoH configuration
+# 迁移到 Native 配置 v1
 
-This guide describes the current JSON-only runtime. Its supported named upstream transports are HTTPS and ordinary DNS over TCP. It does not preserve old automatic behavior. The parent contract is [issue #7](https://github.com/aloneowo0/SuperDoH/issues/7); the detailed runtime contract, fields, limits and failure semantics are in [rules.md](rules.md). The 2026-10-25 approved DoT scope decision is recorded in [ADR 0001](adr/0001-exclude-dot-from-current-scope.md).
+Native v1 是新的版本化声明式计划，不是旧 `DNS_RULE_*` JSON 的别名。它不读取旧规则组，不提供兼容层、自动转换器、配置生成器或逐字段 translator。`{ "order": ..., "rules": [...] }` 不是 Native v1；Native 执行入口会将它作为无效配置拒绝，而不是静默启用旧策略。请逐项人工重建、用固定离线测试验收，再按独立入口迁移/发布授权推进。此指南不表示现有 Worker 已切换、配置已部署或公网验收已通过。
 
-## ECH probe verification default change (2026-10-23)
+- Native 配置参考：[rules.md](rules.md) 与[完整 v1 契约](native-config-v1.md)。
+- Native data 能力参考：[native-data.md](native-data.md)。
+- 当前生产/测试入口迁移状态必须以独立 HTTP/Worker gate 为准；不要因本地 schema 测试通过就切换线上配置。
 
-`probeEch.options.verifyCertificate` and the public probe library now default to **false**. This intentionally changes the previous authenticated default: omitted/false skips CA trust-chain and hostname checks and returns an unauthenticated library result, while CertificateVerify, Finished and AEAD checks remain mandatory. To preserve previous identity authentication, set `verifyCertificate: true` explicitly on every probe; this is also required when supplying `caCertificates`. Authentication failures never trigger an automatic downgrade. The normalized verification policy remains part of cache identity, so unverified results cannot satisfy a verified lookup. This change does not establish Free-plan CPU compliance.
+## 不做自动翻译
 
-## Before changing the Worker
+| 旧规则语义 | Native v1 的人工重建方向 | 重要差异 |
+| --- | --- | --- |
+| `order`、命名 `DNS_RULE_*` 组、`rules` / `when` / `actions` | 组合一个 `{ version: 1, resources, steps }` 计划，按执行顺序列出调用和条件块 | Native 不保留旧环境变量分组/排序格式；不可直接复制旧 JSON |
+| 隐式默认上游、策略组、成员优选、failover/race/retry | 在 `resources.dns` 配置命名上游，并在 `steps` 中明确请求；失败后用后续 CEL 条件和显式请求构造顺序回退 | 仅配置上游不会联网；没有隐式默认、自动重试、竞速或 response-adoption 策略 |
+| `type` 风格旧动作 | 静态 Native library 调用 `{ library, operation, input }`，或 Native data 步骤 `{ data, input }` | 未知旧动作字段、旧操作名及伪装 `library: "native"` 均拒绝 |
+| 旧条件对象 `{ field, op, value }`、集合条件 | 受限 CEL 条件块 `if`，显式读取 `input.query` / `input.response` / `input.results` / `input.lastAction` 等只读投影 | 不是旧条件语法的 1:1 映射；只支持文档列出的 CEL 子集与 map 数据，不执行用户函数 |
+| 动作之间隐式共享变量或临时 JS 值 | 通过 `as` 保存明确的业务结果，并在后续输入中用严格 `{ "ref": "results.name.path" }` 读取 | 结果受词法作用域管理，需显式 `exports`；未绑定、未 export 或向前引用预检失败 |
+| 旧 `onError` / 可选动作约定 | 省略或 `"throw"` 表示失败终止；仅显式 `"continue"` 可选 | 失败会回滚当前动作候选并保留安全失败 `lastAction`，不会生成命名结果；预算/取消/条件错误仍致命 |
+| 域名/IP 列表和地址归属动作 | 使用 `resources.native` 和 `data: "loadList" / "matchDomain" / "matchIp" / "enrichAddress"` | 数据资源与 Native 控制流由 Native 所有，不作为 library registry 操作或用户代码运行 |
+| 旧查询重写、响应编辑和 ECH 流程 | 对照 Native 配置参考，使用当前已注册的显式 DNS/ECH 操作与 Native 控制流逐项重建 | 不假设旧字段、模板、参数插值、默认厂商或自动 ECH source 在新 schema 中存在 |
+| `transport: "tls"` DNS 上游 | 当前 Native DNS 上游只接受明确支持的 HTTPS 和普通 TCP 项 | 不自动改为 HTTPS/TCP，不降级、不切其他来源；DoT 范围取舍见 [ADR 0001](adr/0001-exclude-dot-from-current-scope.md) |
 
-1. Inventory the old configuration, upstream endpoints, policies, ECH values and any path key.
-2. Move connection URLs or tokens that should not be ordinary variables into Cloudflare **Secrets**. Reference each Secret by binding name through `urlSecret`; never commit the value.
-3. Prepare a `DNS_UPSTREAMS` JSON binding and one or more `DNS_RULE_*` JSON rule groups. Add `DNS_DOMAIN_LISTS`, `DNS_ADDRESS_SOURCES`, `DNS_CACHE`, `DNS_LIMITS` or `DNS_JSON` only when needed.
-4. Configure bindings in the correct Cloudflare Dashboard/Workers Builds environment. Production and Preview can have different variables and Secrets. Keep them as Worker environment bindings; do not copy secrets into Git, a generated JS file or command arguments. The checked-in `wrangler.jsonc` uses `keep_vars: true` to preserve Dashboard-managed runtime variables; build-only variables do not become runtime bindings. Secrets are not deleted by ordinary deployments. After connecting a build or changing environments, verify the intended bindings remain configured.
-5. Validate with controlled sources before switching a live route. No deployment or online acceptance is performed by this guide.
+## 人工重建步骤
 
-The current Worker entry is `src/worker.js` from the checked-in `wrangler.jsonc`. In a Git-driven Workers Builds setup, use the repository root, install dependencies with `npm ci`, and use the configured Wrangler entry for deployment (for example `npx wrangler deploy` where the Build environment is authorized). There is no `superdoh.config.js` generation step.
+1. 盘点旧配置所表达的实际处理顺序、所有显式与隐式网络请求、状态变化、失败分支、列表来源、ECH 数据来源及信任假设。不要只把 JSON key 机械改名。
+2. 将敏感 URL/凭据与 JSON 计划分离，使用部署宿主明确支持的 Secret binding 注入；禁止把 Secret 放入仓库、示例、测试固定日志或命令行参数。Native 的 `options.bindings` 只应接收配置显式引用的名称和值，不传入整个环境对象。
+3. 写出 `resources.dns` 和 `resources.native` 的资源清单，确认每项能力都是显式配置；未使用资源也必须满足完整静态验证。所有网络工作都应对应一个明确的步骤。
+4. 按旧的业务顺序手工组织 `steps`、`if/then/else`、`as` 与 `exports`。先定义正常成功流，再单独表达可选失败后希望执行的下一步；不要把“上游返回合法 SERVFAIL/REFUSED”与“传输或协议失败”混成同一条件。
+5. 检查 CEL 中读取的结果别名在每个词法位置已定义/导出；结果引用必须使用单键 `{ "ref": "results.name.path" }`。动态索引、数组或任意对象 path 不属于受支持的 CEL 数据形状。
+6. 用保留示例域名与固定 wire bytes 构造本地回归，验证成功响应、无响应、候选回滚、错误 code、步骤路径、网络调用数量及预算。确认所有未选分支的无效配置也会预检失败。
+7. 在授权的独立入口/部署 gate 完成前，保持生产配置不变。不要通过运行 Native 单测、构建 registry 或本地 Miniflare 结果推断线上可达性、CPU、账户配额或生产部署状态。
 
-## Removed behavior: replace, do not translate literally
+## 明确不兼容的格式
 
-| Historical configuration or behavior | Current migration |
-| --- | --- |
-| `defineCondition`, `defineAction`, custom JS/TS callbacks, extension registries, `extensions` | Removed. Express conditions with fields and `all`/`any`/`not`; use supported JSON actions. Unknown extensions/custom conditions/actions are rejected during preflight. |
-| `DNS_UPSTREAM`, default resolver, implicit default request | Removed. Define named entries in `DNS_UPSTREAMS`, then reference one explicitly with `queryUpstream` or `queryEch`. A configured source alone performs no request. |
-| `DNS_UPSTREAM_GROUPS`, `DNS_DEFAULT_UPSTREAM_GROUP`, group `members`, `accept` policy, group fallback/exhaustion | Removed. Write sequential rules that inspect `lastAction` and/or `response.rcode`, then explicitly request the next named source. There is no automatic retry, failover, race or response adoption policy. |
-| `transport: "tls"` in any `DNS_UPSTREAMS` definition, including unused definitions | Not supported in the current scope; whole-configuration preflight rejects it with `INVALID_CONFIG`. Do not translate it automatically to HTTPS/TCP and do not fall back. Choose a supported transport explicitly in a new configuration. This does not change the separate TLS-based ECH probe. |
-| Implicit fallback after no answer, after a failure, or after `stop` | Removed. A completed or stopped pipeline without a response returns the corresponding SERVFAIL behavior. Add an explicit request action if a request is intended. |
-| Old fields that decide whether NXDOMAIN, SERVFAIL or REFUSED is acceptable | Use explicit conditions on `response.rcode` and current `lastAction`. A valid DNS SERVFAIL/REFUSED is a successful upstream action; a later rule decides whether to query another source. A transport/protocol failure is a failed action and only continues when `onError: "continue"` is explicit. |
-| `superdoh.config.js`, file fallback, `configured` toggle, browser wizard, `ENTRANCE`/`PROXY`, custom homepage | Not part of the current Worker. Put JSON bindings in the runtime environment and use `/dns-query`; there is no configuration UI or disguised proxy route. |
-| Old public JSON DNS endpoint or implicit provider JSON | DNS JSON is an optional GET adapter on the same route. Set `DNS_JSON=true` and request `application/dns-json`; it is disabled by default and runs the same rule pipeline. |
-| Old vendor constants or implicit ECH SNI rewrite | Choose an explicit source action: `loadEch`, `queryEch`, or `probeEch`, then use `applyEch` against an existing HTTPS ServiceMode answer. The direct sample in `examples/ech-direct.json` contains a **synthetic structural fixture**, not a working server key. |
-| Request headers or edge location used as response-address geolocation | Keep `client.*`, `edge.*`, and `item.*` distinct. Use `enrichAddresses` after obtaining the response for response-address ASN/region data; matching an attribution field does not itself perform lookup. |
-| Old-list fallback that silently keeps stale data after refresh failure | Use `DNS_DOMAIN_LISTS` and `inList`/`inListSuffix`. A failed due refresh invalidates the previous version; a dependent condition fails visibly until a later successful maintenance pass. |
-| Automatic list loading on every condition, or list contents as executable rules | Lists are data. Core maintenance uses configured refresh intervals; predicate evaluation only performs in-memory membership checks. No JS/TS function or remote policy language is accepted. |
+Native 入口只接受 v1 顶层字段 `version`、可选 `resources` 与非空 `steps`；顶层旧 `order`/`rules`、旧组对象、旧 `type` 动作、未知字段或未知引用均不作为旧 schema 回退信号。它们会在 Native 预检时以固定脱敏配置错误拒绝。不存在通过空的旧配置、`onError: "continue"`、不命中分支或嵌套 `return` 绕过预检的路径。
 
-Removed legacy fields are not ignored for compatibility. Known removed configuration entrypoints and unsupported action/condition fields fail validation rather than silently restoring a prior default policy. Unrelated environment bindings are not interpreted as rules and do not enable historical features.
+该拒绝规则说明的是 Native v1 的输入契约；它本身不声称仍在单独 gate 中的 HTTP/Worker 旧入口已移除，也不代表用户现有部署会自动转换。迁移前应确认当前部署究竟调用哪个入口，并按独立发布计划安排切换。
 
-## Build the new environment
+## 本地检查
 
-A `DNS_UPSTREAMS` value names connections, not policies. HTTPS entries use `transport: "https"` with `url` or `urlSecret`; ordinary TCP entries use explicit `address`/`port` fields. A `transport: "tls"` entry is rejected during whole-configuration preflight even if unused. Current supported upstreams are HTTPS and ordinary TCP only; TLS identities in DNS upstream definitions are not accepted. The only default cache is for original upstream responses; cache hits still execute configured rules. A query action may locally override its cache policy, but no cache setting makes a source run implicitly. The independent TLS ECH probe remains separate from DNS upstream transport selection.
-
-Use `order` to place groups and keep rule/action array order explicit. The engine sorts groups by integer `order`, then binding name. A fallback is a later rule, for example a primary query with `onError: "continue"` followed by a condition on `lastAction.success` and `response.rcode`. The complete binding-object examples are in [`examples/`](../examples/); they use reserved example domains and require controlled endpoints or replacement before deployment.
-
-`DNS_PATH_KEY`, when set as a Secret, protects the exact route `/<key>/dns-query` before body parsing, rule/source validation or network work. The same path is used by JSON GET. Do not use a bearer token, request header or query parameter for the key. Do not put the path key in a URL committed to source control.
-
-## Validate and roll out
-
-- Run `npm run typecheck` and the relevant workerd tests from [acceptance.md](acceptance.md).
-- Confirm no rule without an explicit upstream/ECH/list/attribution operation causes a network request.
-- Confirm fallback rules distinguish action failure (`lastAction.success === false`) from a valid DNS response with an unsatisfactory RCODE.
-- Confirm required actions terminate; `onError: "continue"` rolls back only the failed action's DNS candidate and retains its failure result/event.
-- Confirm environment variables and Secrets are present in the correct Workers Builds environment before routing production queries.
-- Deploy only under the operator's own authorization. Local controlled tests do not establish public reachability, account-specific limits, or free-plan CPU compliance.
-
-### Public HTTPS Worker sources
-
-The checked-in runtime flags now include `global_fetch_strictly_public`. Explicit HTTPS sources (DNS, lists and attribution) are fetched through the public Internet front door, including another Worker in the same zone. Without this opt-in flag, same-zone Worker fetches can fail with platform error 1042 or bypass the intended Worker route toward an origin. This was reproduced and corrected on the isolated acceptance deployment; no existing business deployment was changed.
-
-This flag changes routing, not source policy: it does not add a default request, retry, fallback, service binding or TCP exception. Audit explicitly configured own-zone URLs before adopting the updated configuration: they now traverse public routing/security rules and can loop back to the same Worker if misconfigured. Public URLs must not assume private-origin reachability. For private service-to-service traffic, design an explicit authorized service-binding adapter separately rather than assuming that this HTTP configuration supplies one. Outbound raw TCP to Cloudflare IP ranges remains blocked by the platform.
-
-References: [public fetch routing](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#global-fetch-strictly-public), [error 1042](https://developers.cloudflare.com/workers/observability/errors/), [TCP restrictions](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/).
+在仓库当前配置允许的情况下，运行 `npm run build:libraries`、`npm run test:native` 与 `npm run typecheck`，再执行明确分配的 Native 离线入口验收。测试不应访问公共 DNS、外部列表、公共 ECH 服务或其他公网目标；使用 `.invalid` 固定端点、注入端口和真实 DNS wire 编解码验证边界。完整测试列表及当前 gate 以代码库脚本和协作验收记录为准。

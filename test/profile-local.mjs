@@ -1,4 +1,5 @@
 import fs from'node:fs';import path from'node:path';import net from'node:net';import{fileURLToPath}from'node:url';import{build}from'esbuild';import{Miniflare,Log,LogLevel}from'miniflare';import{query,decode,responseWire}from'./helpers/dns-wire.mjs';
+import { embeddedIpListsTestPlugin } from './helpers/embedded-ip-lists-plugin.mjs';
 import assert from'node:assert/strict';
 
 // Opt-in local diagnostic only; no deployment, credentials or public upstreams.
@@ -7,7 +8,7 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const outputRoot=path.join(root,'.acceptance');fs.mkdirSync(outputRoot,{recursive:true});
 const dir=fs.mkdtempSync(path.join(outputRoot,'local-profiles-'));
 console.log(JSON.stringify({outputDirectory:path.relative(root,dir)}));
-const bundled=await build({entryPoints:[path.join(root,'src/worker.js')],bundle:true,write:false,external:['cloudflare:sockets'],format:'esm',platform:'browser',plugins:[{name:'external-wasm',setup(api){api.onResolve({filter:/[.]wasm$/},args=>({path:'../'+path.relative(root,path.resolve(args.resolveDir,args.path)).split(path.sep).join('/'),external:true}));}}]});
+const bundled=await build({entryPoints:[path.join(root,'src/worker.js')],bundle:true,write:false,external:['cloudflare:sockets'],format:'esm',platform:'browser',plugins: [embeddedIpListsTestPlugin(), {name:'external-wasm',setup(api){api.onResolve({filter:/[.]wasm$/},args=>({path:'../'+path.relative(root,path.resolve(args.resolveDir,args.path)).split(path.sep).join('/'),external:true}));}}]});
 const sockets=new Set();let connections=0;
 const server=net.createServer(socket=>{connections++;sockets.add(socket);socket.on('error',()=>{});socket.on('close',()=>sockets.delete(socket));socket.once('data',()=>socket.end(Buffer.from([21,3,3,0,2,2,40])));});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));

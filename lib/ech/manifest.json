@@ -1,0 +1,9 @@
+{
+  "id": "ech",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "dependencies": { "dns": "1.0.0" },
+  "operations": ["loadEch", "queryEch", "probeEch", "applyEch"],
+  "services": [],
+  "resources": []
+}

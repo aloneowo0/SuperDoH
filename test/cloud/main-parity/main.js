@@ -1,6 +1,7 @@
-import { executeQuery } from '../../../src/index.js';
-import { buildQuery, parseMessage, getRcode, getSvcParam, TYPES } from '../../../lib/dns-wasm/index.js';
+import { executeDnsPlan } from '../../../src/native/application.js';
+import { buildQuery, parseMessage, getRcode, getSvcParam } from '../../../lib/dns-wasm/index.js';
 import config from '../../../examples/meta-cf-ech-env-only/bindings.json';
+import fixtureData from '../../../examples/meta-cf-ech-env-only/native-data.json';
 import routes from '../../../examples/meta-cf-ech-env-only/meta-routes.json';
 import { CF_ECH, META_ECH, scenarios } from './data.js';
 import { runCore } from './core.js';
@@ -16,13 +17,33 @@ export default {async fetch(request,env){
   const test=async(name,fn)=>{try{await fn();results.push({name,passed:true});}catch(error){results.push({name,passed:false,error:String(error.code??error.message).slice(0,160)});}};
   const execute=async(name,type,scenario='empty')=>{
     assert(scenarios.includes(scenario),'unlisted fixture');
-    const values=structuredClone(config),base=env.FIXTURE;
-    values.DNS_UPSTREAMS={resolver:{transport:'https',url:base+'/'+scenario+'/resolver'},echPrimary:{transport:'https',url:base+'/'+scenario+'/primary'},echSecondary:{transport:'https',url:base+'/'+scenario+'/secondary'}};
-    values.DNS_IP_LISTS=env.CHECK_IP_LISTS ? JSON.parse(env.CHECK_IP_LISTS) : {cloudflare:{url:base+'/cf-list',format:'text',cacheTtl:3600},meta:{url:base+'/meta-list',format:'text',cacheTtl:3600}};
-    values.DNS_CACHE={read:false,write:false};
-    values.DNS_ECS={mode:'client',upstreams:['resolver'],ipv4Prefix:24,ipv6Prefix:56};
-    const result=await executeQuery(buildQuery(name,type),values,{context:{client:{ip:'203.0.113.9'}},onEvent(){}});
-    const response=parseMessage(result.response);
+    const base=env.FIXTURE;
+    const configuration=structuredClone(config);
+    assert(configuration.version===1&&Array.isArray(configuration.steps)&&configuration.steps.length>0,'main-parity Native configuration must be generated before bundling');
+    configuration.resources ??= {};
+    configuration.resources.dns={
+      upstreams:{
+        resolver:{transport:'https',url:`${base}/${scenario}/resolver`},
+        echPrimary:{transport:'https',url:`${base}/${scenario}/primary`},
+        echSecondary:{transport:'https',url:`${base}/${scenario}/secondary`},
+      },
+      cache:{read:false,write:false},
+    };
+    configuration.resources.native ??= {};
+    configuration.resources.native.ipLists={
+      cloudflare:{kind:'remote',url:`${base}/cf-list`,format:'text',cacheTtl:3600},
+      meta:{kind:'remote',url:`${base}/meta-list`,format:'text',cacheTtl:3600},
+    };
+    const ports=Object.freeze({
+      clock:Object.freeze({now:()=>Date.now(),setTimeout:(fn,ms)=>setTimeout(fn,ms),clearTimeout:handle=>clearTimeout(handle)}),
+      network:Object.freeze({
+        fetch:(outgoing,signal)=>fetch(outgoing,{signal,redirect:'manual'}),
+        queryTcp:async()=>{throw new Error('parity fixture TCP egress denied');},
+      }),
+      cache:Object.freeze({async get(){return undefined;},async put(){}}),
+    });
+    const result=await executeDnsPlan(buildQuery(name,type),configuration,{ports,limits:fixtureData.limits,context:{client:{ip:'203.0.113.9'}},onEvent(){}});
+    const response=parseMessage(result);
     assert(response.questions[0].name===name&&response.questions[0].rtype===type,'client question changed');
     return response;
   };
@@ -59,7 +80,11 @@ export default {async fetch(request,env){
     await test('unrelated-A-not-remapped',async()=>{const p=await execute('notfacebook.example',1);assert(p.answers[0].rdata.A.addr==='203.0.113.22','unrelated affected');});
     await test('unrelated-AAAA-retained',async()=>{const p=await execute('example.net',28);assert(p.answers[0].rtype===28,'non-target blocked');});
     await test('unrelated-HTTPS-not-synthesized',async()=>{const p=await execute('example.net',65,'non-target');assert(!p.answers.length,'non-target ECH injected');});
-    await test('IP-classified-Meta-HTTPS-synthesized',()=>https('ip-meta.example','meta-ip',META_ECH));
+    await test('IP-classified-Meta-HTTPS-synthesized',async()=>{
+      const packet=await execute('ip-meta.example',1,'meta-ip');
+      const rr=packet.answers.find(record=>record.rtype===65);
+      assert(getRcode(packet)===0&&rr?.name==='ip-meta.example'&&getSvcParam(rr,5)===META_ECH,'IP-list classified ECH mismatch');
+    });
     await test('native-CF-ECH-still-applied',()=>https('native-cf.example','native-cf',CF_ECH));
   }
   return Response.json({suite,passed:results.length>0&&results.every(r=>r.passed),results});

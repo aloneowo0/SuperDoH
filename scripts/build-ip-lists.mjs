@@ -1,21 +1,41 @@
 import { mkdir, writeFile, rename, rm } from 'node:fs/promises';
 import * as http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildSnapshots } from './lib/build-ip-lists.js';
-http.setGlobalProxyFromEnv?.();
-const dir = new URL('../src/generated/', import.meta.url);
-await mkdir(dir, { recursive: true });
-const moduleFile = new URL('ip-lists.js', dir), manifestFile = new URL('ip-lists.manifest.json', dir);
-try {
-  const lists = await buildSnapshots(process.env.DNS_IP_LIST_SOURCES);
-  const manifest = Object.fromEntries(Object.entries(lists).map(([name, { snapshot, ...meta }]) => [name, { ...meta, entries: snapshot.entries, sourceBytes: snapshot.sourceBytes, intervals: snapshot.ranges.reduce((n, family) => n + family.length, 0) }]));
-  await writeFile(new URL('ip-lists.js.tmp', dir), '// Generated at deployment; do not edit.\nexport default ' + JSON.stringify(lists) + ';\n');
-  await writeFile(new URL('ip-lists.manifest.json.tmp', dir), JSON.stringify(manifest, null, 2) + '\n');
-  await rename(new URL('ip-lists.manifest.json.tmp', dir), manifestFile);
-  await rename(new URL('ip-lists.js.tmp', dir), moduleFile);
-  console.log(JSON.stringify({ embeddedIpLists: manifest }));
-} catch (error) {
-  // A failed build must not leave a previous successful module available for publication.
-  for (const file of [moduleFile, manifestFile, new URL('ip-lists.js.tmp', dir), new URL('ip-lists.manifest.json.tmp', dir)]) await rm(file, { force: true });
-  console.error('IP list build failed:', error?.code ?? error?.name ?? 'BUILD_FAILED');
-  process.exitCode = 1;
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+
+/** Build one immutable deployment snapshot. Any failure removes both current and partial artifacts.
+ * @param {{sources?: unknown; outputDirectory?: string; fetcher?: typeof fetch}} [options]
+ */
+export async function buildIpListSnapshots({ sources = process.env.DNS_IP_LIST_SOURCES, outputDirectory = path.join(root, 'src/generated'), fetcher = fetch } = {}) {
+  const moduleFile = path.join(outputDirectory, 'ip-lists.js');
+  const manifestFile = path.join(outputDirectory, 'ip-lists.manifest.json');
+  const moduleTemp = `${moduleFile}.tmp`;
+  const manifestTemp = `${manifestFile}.tmp`;
+  try {
+    const lists = await buildSnapshots(sources, fetcher);
+    const manifest = Object.fromEntries(Object.entries(lists).map(([name, { snapshot, ...meta }]) => [name, { ...meta, entries: snapshot.entries, sourceBytes: snapshot.sourceBytes, intervals: snapshot.ranges.reduce((n, family) => n + family.length, 0) }]));
+    await mkdir(outputDirectory, { recursive: true });
+    await writeFile(moduleTemp, '// Generated at deployment; do not edit.\nexport default ' + JSON.stringify(lists) + ';\n');
+    await writeFile(manifestTemp, JSON.stringify(manifest, null, 2) + '\n');
+    await rename(manifestTemp, manifestFile);
+    await rename(moduleTemp, moduleFile);
+    return { moduleFile, manifestFile, manifest };
+  } catch (error) {
+    await Promise.all([moduleFile, manifestFile, moduleTemp, manifestTemp].map(file => rm(file, { force: true })));
+    throw error;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  http.setGlobalProxyFromEnv?.();
+  try {
+    const result = await buildIpListSnapshots();
+    console.log(JSON.stringify({ embeddedIpLists: result.manifest }));
+  } catch (error) {
+    console.error('IP list build failed:', error?.code ?? error?.name ?? 'BUILD_FAILED');
+    process.exitCode = 1;
+  }
 }

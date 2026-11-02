@@ -84,7 +84,7 @@ test('HTTPS reply carries the synthetic ECH ServiceParam and no-store variant is
     offset += length;
   }
   const echExample = JSON.parse(await readFile(path.join(root, 'examples/ech-direct.json'), 'utf8'));
-  const echBase64 = echExample.DNS_RULE_ECH_DIRECT.rules[0].actions.find(action => action.type === 'loadEch').config;
+  const echBase64 = echExample.steps.find(step => step.library === 'ech' && step.operation === 'loadEch').input.config;
   assert.deepEqual(params.get(5), [...Buffer.from(echBase64, 'base64')]);
   const noStore = await postDns('/dns-no-store', packet);
   assert.equal(noStore.status, 200);
