@@ -1,0 +1,92 @@
+{
+  "name": "@superdoh/dns",
+  "version": "0.1.0",
+  "description": "Sans-I/O TypeScript DNS packet parser, editor, and protocol toolkit backed by Rust/WASM",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": [
+    "./dist/runtime/*.js",
+    "./dist/entry/*.js"
+  ],
+  "exports": {
+    ".": {
+      "workerd": {
+        "types": "./dist/entry/index.workerd.d.ts",
+        "default": "./dist/entry/index.workerd.js"
+      },
+      "node": {
+        "types": "./dist/entry/index.node.d.ts",
+        "default": "./dist/entry/index.node.js"
+      },
+      "browser": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "default": {
+        "types": "./dist/entry/index.node.d.ts",
+        "default": "./dist/entry/index.node.js"
+      }
+    },
+    "./doh": {
+      "workerd": {
+        "types": "./dist/entry/doh.workerd.d.ts",
+        "default": "./dist/entry/doh.workerd.js"
+      },
+      "node": {
+        "types": "./dist/entry/doh.node.d.ts",
+        "default": "./dist/entry/doh.node.js"
+      },
+      "browser": {
+        "types": "./dist/doh.d.ts",
+        "default": "./dist/doh.js"
+      },
+      "default": {
+        "types": "./dist/entry/doh.node.d.ts",
+        "default": "./dist/entry/doh.node.js"
+      }
+    },
+    "./ech": {
+      "workerd": {
+        "types": "./dist/entry/ech.workerd.d.ts",
+        "default": "./dist/entry/ech.workerd.js"
+      },
+      "node": {
+        "types": "./dist/entry/ech.node.d.ts",
+        "default": "./dist/entry/ech.node.js"
+      },
+      "browser": {
+        "types": "./dist/ech.d.ts",
+        "default": "./dist/ech.js"
+      },
+      "default": {
+        "types": "./dist/entry/ech.node.d.ts",
+        "default": "./dist/entry/ech.node.js"
+      }
+    },
+    "./tcp": {
+      "types": "./dist/tcp.d.ts",
+      "default": "./dist/tcp.js"
+    },
+    "./init": {
+      "types": "./dist/init.d.ts",
+      "default": "./dist/init.js"
+    },
+    "./wasm": {
+      "types": "./dist/wasm/dns_bindgen_bg.wasm.d.ts",
+      "default": "./dist/wasm/dns_bindgen_bg.wasm"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "LICENSE.domain",
+    "THIRD_PARTY_LICENSES.txt"
+  ],
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --skipLibCheck --lib ES2022,DOM,DOM.Iterable test/typecheck.ts",
+    "test": "node --test test/node.test.mjs test/workerd.test.mjs test/packaging.test.mjs"
+  }
+}

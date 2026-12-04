@@ -1,0 +1,31 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const buildQuery: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+export const decodeCookieJson: (a: number, b: number, c: number) => void;
+export const decodeEcsJson: (a: number, b: number, c: number) => void;
+export const decodeEdeJson: (a: number, b: number, c: number) => void;
+export const decodeKeepaliveJson: (a: number, b: number, c: number) => void;
+export const decodePadding: (a: number, b: number, c: number) => void;
+export const decodeRdataJson: (a: number, b: number, c: number, d: number) => void;
+export const decodeSvcParamJson: (a: number, b: number, c: number, d: number) => void;
+export const encodeCookieJson: (a: number, b: number, c: number) => void;
+export const encodeEcsJson: (a: number, b: number, c: number) => void;
+export const encodeEdeJson: (a: number, b: number, c: number) => void;
+export const encodeKeepaliveJson: (a: number, b: number, c: number) => void;
+export const encodeMessageJson: (a: number, b: number, c: number, d: number, e: number) => void;
+export const encodePadding: (a: number, b: number) => void;
+export const encodeRdataJson: (a: number, b: number, c: number, d: number) => void;
+export const encodeResponseJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+export const encodeSvcParamJson: (a: number, b: number, c: number, d: number) => void;
+export const extractIpsJson: (a: number, b: number, c: number, d: number) => void;
+export const matchResponseJson: (a: number, b: number, c: number, d: number, e: number) => void;
+export const parseMessageJson: (a: number, b: number, c: number, d: number) => void;
+export const toDnsJson: (a: number, b: number, c: number) => void;
+export const typeCode: (a: number, b: number, c: number) => void;
+export const typeName: (a: number, b: number) => void;
+export const validateMessageJson: (a: number, b: number, c: number) => void;
+export const __wbindgen_add_to_stack_pointer: (a: number) => number;
+export const __wbindgen_export: (a: number, b: number) => number;
+export const __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_export3: (a: number, b: number, c: number) => void;
