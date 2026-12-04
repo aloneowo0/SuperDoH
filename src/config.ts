@@ -15,14 +15,14 @@ import type {
 
 export const UPSTREAMS: readonly UpstreamEndpoint[] = [
   { name: 'google', url: 'tls://dns.google:853', ecs: true, domestic: false },
-  { name: 'quad9', url: 'tls://dns11.quad9.net:853', ecs: true, domestic: false },
+  { name: 'quad9', url: 'tls://dns.quad9.net:853', ecs: false, domestic: false },
 ];
 
 export const ECS_PREFIX4 = 24;
 export const ECS_PREFIX6 = 56;
-export const ECS_PROTECT_MS = 20;
+export const ECS_PROTECT_MS = 180;
 export const HARD_TIMEOUT_MS = 800;
-export const PREFERRED_TIMEOUT_MS = 300;
+export const PREFERRED_TIMEOUT_MS = 450;
 
 /** Precompiled blocked response CIDRs: 0.0.0.0/32, 127.0.0.0/8, ::/128, ::1/128. */
 export const BLOCKED_CIDRS: CompiledCidrs = {

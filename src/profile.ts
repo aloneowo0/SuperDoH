@@ -472,12 +472,12 @@ export async function resolveWithProfiles(
       blockedCidrs: config.blockedCidrs,
       foreignOnly: true,
       connectFn: env?.__DNS_CONNECT__,
-      accept: verifyCidrs
-        ? (evalRes) =>
-            evalRes.ips.some(
-              (ip) => ip.rtype === clientReq.qtype && matchCompiledBytes(ip.bytes, verifyCidrs),
-            )
-        : undefined,
+      accept: (evalRes) =>
+        evalRes.ips.some(
+          (ip) =>
+            ip.rtype === clientReq.qtype &&
+            (!verifyCidrs || matchCompiledBytes(ip.bytes, verifyCidrs)),
+        ),
     });
 
     if (prefRes.ok && prefRes.classification === 'positive') {

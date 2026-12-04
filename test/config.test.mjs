@@ -467,7 +467,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       cfg.upstreams.map((u) => ({ name: u.name, url: u.url, ecs: u.ecs })),
       [
         { name: 'google', url: 'tls://dns.google:853', ecs: true },
-        { name: 'quad9', url: 'tls://dns11.quad9.net:853', ecs: true },
+        { name: 'quad9', url: 'tls://dns.quad9.net:853', ecs: false },
       ],
     );
     for (const u of cfg.upstreams) {

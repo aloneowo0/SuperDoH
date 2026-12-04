@@ -252,7 +252,7 @@ before(async () => {
       .replaceAll('\\', '/');
 
     // Default Worker wrapper: bridges DEFAULT_CONFIG's DoT sockets (`tls://dns.google:853`,
-    // `tls://dns11.quad9.net:853`) over real @superdoh/dns/tcp length-prefixed streams inside workerd
+    // `tls://dns.quad9.net:853`) over real @superdoh/dns/tcp length-prefixed streams inside workerd
     // into Miniflare's outboundService fetch handler for deterministic offline testing.
     fs.writeFileSync(
       defaultWrapperEntryPath,
@@ -2424,7 +2424,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
       dotQuery,
       [
         { name: 'google-dot', url: 'tls://dns.google:853', ecs: true, domestic: false },
-        { name: 'quad9-dot', url: 'tls://dns11.quad9.net:853', ecs: true, domestic: false },
+        { name: 'quad9-dot', url: 'tls://dns.quad9.net:853', ecs: false, domestic: false },
       ],
       {
         timeoutMs: 300,

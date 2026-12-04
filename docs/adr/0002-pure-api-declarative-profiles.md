@@ -20,8 +20,8 @@ SuperDoH v1 根 Worker 在演进过程中积累了较多面向公开多租户展
    - 移除自定义 `src/logger.ts` 与 `X-DoH-Request-ID` 响应头，改由 `wrangler.jsonc` 原生 `observability`（`enabled: true, head_sampling_rate: 1`）承接请求级观测，源码仅在真实错误或降级回退时输出精简 `console.warn` / `console.error`。
 
 2. **全 Worker 统一的多传输双路轻量上游调度器（`src/upstream.ts`）**：
-   - 将所有上游 DNS 请求统一收口至 `queryDualPath`，同时支持 `https://`（DoH `fetch`）、`tls://` / `dot://`（DoT，`cloudflare:sockets` `secureTransport: 'on'` + `@superdoh/dns/tcp`）与 `tcp://`（DNS-over-TCP，`secureTransport: 'off'`），默认最多并发 **2 路**，内置默认配置采用双 ECS DoT 上游（`google` `tls://dns.google:853` + `quad9` `tls://dns11.quad9.net:853`）。
-   - 当混配 `ecs: true` 与 `ecs: false` 上游时保留 `ecsProtectMs`（默认 `20ms`）ECS 优先保护窗：窗口期内暂存非 ECS 上游的正向应答，等待 ECS 上游结果；同为 ECS 上游时首个有效正向应答零延迟直接胜出。一旦选定胜出者或窗口结束，立即同步 `abort()` 另一路控制器（取消未读响应流或关闭在途 TCP/TLS 套接字）并清理定时器，避免无谓消耗 Cloudflare Workers Free 计划的 6 并发出站连接配额。
+   - 将所有上游 DNS 请求统一收口至 `queryDualPath`，同时支持 `https://`（DoH `fetch`）、`tls://` / `dot://`（DoT，`cloudflare:sockets` `secureTransport: 'on'` + `@superdoh/dns/tcp`）与 `tcp://`（DNS-over-TCP，`secureTransport: 'off'`），默认最多并发 **2 路**，内置默认配置采用 DoT 双上游（`google` `tls://dns.google:853` `ecs: true` + `quad9` `tls://dns.quad9.net:853` `ecs: false`）。
+   - 保留 `ecsProtectMs`（默认 `180ms`，适配 DoT 握手与 GeoDNS ECS 解析耗时）ECS 优先保护窗：窗口期内 `ecs: true` 上游正向应答零延迟直接胜出，暂存 `ecs: false` 上游的早期正向应答并在 ECS 路径失败或保护窗届满时立即放行。一旦选定胜出者或窗口结束，立即同步 `abort()` 另一路控制器（取消未读响应流或关闭在途 TCP/TLS 套接字）并清理定时器，避免无谓消耗 Cloudflare Workers Free 计划的 6 并发出站连接配额。
 
 3. **声明式 `ServiceProfile` 策略表与 `HTTPS(65)` 地址提示快捷匹配**：
    - 用 `src/config.ts` 中的有序 `SERVICE_PROFILES` 表替代核心引擎内的硬编码服务商判断；`src/profile.ts` 与 `src/ech.ts` 仅根据 `regions`（默认 `['CN']`）、`match`（`domains` / `cidrs`）、`blockIpv6`、`address`（`preferred` 或 `static` `prepend`/`merge-cidr`/`replace`）与 `ech`（`dns` 或 `tls-probe`）执行通用解释。
