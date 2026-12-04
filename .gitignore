@@ -1,14 +1,8 @@
-/node_modules/
+node_modules/
 .wrangler/
+packages/*/dist/
+packages/dns/rust/target/
+*.tgz
 .dev.vars*
 .env*
-
-/.acceptance/
-/test/cloud/native-acceptance/.acceptance/native-cloud-acceptance/dry-run/
-
-# Deployment-specific compiled IP lists (regenerated before every deploy).
-/src/generated/ip-lists.js
-/src/generated/ip-lists.manifest.json
-/src/generated/*.tmp
-
-/test/cloud/native-cel/.acceptance/native-cel/dry-run/
+.DS_Store
