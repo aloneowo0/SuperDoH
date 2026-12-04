@@ -1,89 +1,123 @@
 # SuperDoH
 
-基于 Cloudflare Workers（`workerd`，无需 `nodejs_compat`）的 DNS over HTTPS（DoH）代理服务与 TypeScript 工作区，底层构建于两个跨运行时独立协议包 [`@superdoh/dns`](./packages/dns/README.md) 与 [`@superdoh/ech-probe`](./packages/ech-probe/README.md) 之上。
+运行于 Cloudflare Workers（`workerd`，无需 `nodejs_compat`）的精简纯 API DNS over HTTPS（DoH）代理服务与 TypeScript 工作区，底层基于 [`@superdoh/dns`](./packages/dns/README.md) 与 [`@superdoh/ech-probe`](./packages/ech-probe/README.md) 构建，默认面向自用生产部署（如自定义域名 `h.mk01.top`）及 Workers 最佳实践样板。
 
 ## 核心特性
 
-- **多上游并发竞速与 ECS 保护窗**：`concurrentAll` 按 `autoConcurrency` 并发请求已启用的 DoH 上游，在起始 `ecsProtectMs`（默认 20ms）窗口内仅允许支持 ECS 的上游正向应答立即胜出，避免略快的无 ECS 公共解析器覆盖就近调度结果；任一上游胜出后立即通过 `AbortController` 取消其余在途请求并释放响应流。
-- **两阶段 `auto` 智能解析**：
-  - **第一阶段（基准竞速）**：完成多上游并发竞速，单次提取应答中的原始 IPv4/IPv6 字节并直接传递至下一阶段，避免 `Response.clone()` 与二次报文解包。
-  - **第二阶段（按归属分流优化）**：当客户端所在地区命中 `regions` 配置时，结合域名规则与延迟编译的 `O(log N)` 合并区间 CIDR 匹配器（Loyalsoldier GeoIP + 内置 Vercel 网段）执行归属分类：
-    - **CDN 优选域名替换（`CF` / `CFT` / `VRC`）**：向境外上游（自动排除 `dnspod`、`alidns`、`360`）并发解析配置的优选域名，校验返回地址仍归属同一 CDN 后替换应答记录；无可用地址时自动回退至第一阶段结果。
-    - **Meta 静态映射与多上游过滤路由**：对 Meta 系域名（`AAAA` 查询直接返回空 `NOERROR`）合并内置静态可达 IPv4 映射与多上游竞速结果（`metaHardTimeoutMs` 硬超时 + 首包后 `metaCollectWindowMs` 收集窗口），经 Meta GeoIP CIDR 过滤去重后输出最多 `metaMaxIps`（默认 4）条 IPv4 记录。
-    - **Cealing-Host Google 代理 IPv4 前置**：构建期按需拉取 Cealing-Host 规则，命中 Google 系域名 `A` 查询时将代理 IPv4 去重前置，并保留第一阶段原始 IPv4 作为尾部回退。
-- **动态 `HTTPS(65)` ECH 注入**：
-  - **Cloudflare ECH**：通过上游查询 `cloudflare-ech.com` 的 `HTTPS` 记录获取实时 `ECHConfigList` 与 ALPN。
-  - **Meta 动态 ECH**：基于 `@superdoh/ech-probe`（底层使用 `cloudflare:sockets`）直接对 Meta 边缘节点发起零 PKI TLS 1.3 握手提取实时 ECH `retry_configs`，替代会随密钥轮换而失效的静态硬编码配置。
-  - **缓存、CNAME 剥离与 DNSSEC 失效处理**：内置并发单飞合并（in-flight coalescing）与两级缓存（10 分钟新鲜期 / 1 小时故障陈旧回退）；为 Meta 合成无 CNAME 链的干净 ServiceMode `HTTPS` 记录（`priority=1, target="."`）；改写或合成记录时自动清除 `AD`、`TC` 标志，显式剥离消息认证（`TSIG`/`SIG(0)`）并仅移除覆盖 `HTTPS(65)` 的 `RRSIG`。
-- **协议合规与安全过滤**：
-  - 自动附加 EDNS(0)（`UDP payload 4096`、`DO=1`）；当客户端查询未携带 ECS 时，从 `CF-Connecting-IP` 提取公网地址并按掩码截断注入 ECS（默认 IPv4 `/24`、IPv6 `/56`，自动跳过私有与保留地址段）。
-  - 应答 IP 黑名单过滤（`blockedCidrs`，拦截回环、未指定地址及自定义污染网段）。
+- **极简纯 API 与单路径路由**：无前端页面、无网站反代、无运行期配置生成器。
+  - 未设置 `ENTRANCE` 时，仅响应 `/dns-query`（DoH）与 `/health`（运行状态 JSON）。
+  - 设置 `ENTRANCE`（如 `s3cr3t` 或 `/s3cr3t`）时，DoH 直接挂载于 `/<ENTRANCE>`（不拼接 `/dns-query`），健康检查挂载于 `/<ENTRANCE>/health`；校验失败时采用 **fail-closed** 策略全部返回 `404`，其余未匹配路径零开销直接返回 `404`。
+  - 通过 `wrangler.jsonc` 原生 `observability`（`enabled: true`）进行请求观测，代码中仅在真实异常或降级路径输出精简 `console.warn` / `console.error`，不分配逐请求日志对象。
+- **统一双路上游调度器（`src/upstream.ts`）**：
+  - 全项目唯一的 DoH 上游 `fetch` + `AbortController` 调度原语（`queryDualPath`），每次查询默认最多并发 **2 路**（优先 1 路支持 ECS 的主力上游 `google` + 1 路无 ECS 兜底上游 `cloudflare`）。
+  - 保留起始 `ecsProtectMs`（默认 `20ms`）ECS 保护窗：窗口期内仅允许支持 ECS 的上游正向应答立即胜出，暂存无 ECS 上游的早期正向应答；任一路径确定胜出或窗口结束时，立即同步 `abort()` 另一在途请求并释放未采纳响应流（`cancelDnsResponseBody`），全程单次有界读取（上限 65,535 字节），不使用 `Response.clone()`。
+- **声明式 `ServiceProfile` 分流引擎（`src/config.ts`、`src/profile.ts`）**：
+  - 核心引擎无硬编码服务商分支，所有分流、地址改写与 ECH 行为均由 `SERVICE_PROFILES` 声明式驱动，并在客户端 `request.cf.country` 命中 `regions`（默认 `['CN']`，可设为 `['*']` 全局生效）时激活：
+    - `match`：支持域名精确/后缀匹配（`domains`）与预编译 `O(log N)` 合并区间 CIDR 匹配（`cidrs`）。
+    - `blockIpv6`：命中域名规则的 `AAAA` 查询直接返回空 `NOERROR`（NODATA），引导双栈客户端优先使用经优化的 IPv4。
+    - `address`：支持 `preferred`（经 `foreignOnly: true` 无国内解析器污染的上游解析优选域名，可选通过 `verifyCidrs` 校验返回地址归属，失败自动回退第一阶段结果）与 `static`（支持 `prepend`、`merge-cidr` 与 `replace` 三种模式）。
+    - 内置默认画像覆盖 `cf-remap`（`twimg.com`/`twitter.com`/`x.com`/`t.co`/`pixiv.net`）、`meta`、`google`、`cf`、`cft`、`vrc`。
+- **策略驱动的动态 `HTTPS(65)` ECH 引擎（`src/ech.ts`）**：
+  - **零额外查询优先分类**：处理 `HTTPS(65)` 应答时，依次按域名规则、`ipv4hint` / `ipv6hint` 服务参数（零额外查询）与轻量级缓存 `A` 记录探测（256 项 LRU + 单飞合并）匹配具备 `ech` 策略的画像。
+  - **双模式获取 ECH 配置**：支持 `dns` 模式（查询如 `cloudflare-ech.com` 的 `HTTPS` 记录）与 `tls-probe` 模式（调用 `@superdoh/ech-probe` 经 `cloudflare:sockets` 对目标执行零 PKI TLS 1.3 握手提取实时 `retry_configs`），均内置并发单飞合并（in-flight coalescing）与两级缓存（10 分钟新鲜期 / 1 小时故障陈旧回退）。
+  - **DNSSEC 与 CNAME 语义安全**：按策略可选剥离 CNAME 链并合成干净 ServiceMode `HTTPS` 记录（`priority = 1, target = "."`），或在保留 CNAME 的同时原地更新 `ech` 参数；编码时清除 `TC` 标志，显式剥离消息认证（`TSIG` / `SIG(0)`），并由 `@superdoh/dns` 仅移除覆盖 `HTTPS(65)` 的 `RRSIG` 及清除 `AD` 标志。
+- **协议合规与静态离线数据链路**：
+  - 自动附加 EDNS(0)（`UDP payload 4096`、`DO=1`），仅对公网 `CF-Connecting-IP` 按 `/24`（IPv4）与 `/56`（IPv6）截断注入 ECS（自动跳过私网、CGNAT、回环、链路本地及保留地址段）。
+  - 响应 IP 黑名单过滤（`BLOCKED_CIDRS`，拦截 `0.0.0.0/32`、`127.0.0.0/8`、`::/128`、`::1/128`）。
   - Chrome DoH Canary 域名（`use-application-dns.net`）`A`/`AAAA` 查询固定返回 `NXDOMAIN`。
-  - `remap` 列表内域名的 `AAAA` 查询返回空 `NOERROR`（NODATA），引导双栈客户端优先使用经优选的 IPv4。
-  - 完整支持 RFC 8484 二进制线格式（`GET ?dns=`、`POST application/dns-message`）与 `application/dns-json`（`GET ?name=&type=` 或 `Accept: application/dns-json`），依托 `@superdoh/dns` 支持 38 种常见 DNS 记录类型的解析与编码。
-- **伪装入口、运行时上游与内置工具页**：
-  - **反向代理伪装**：同时设置环境变量 `ENTRANCE`（如 `/secret-path`）与 `PROXY`（如 `https://example.com`）后，DoH、`/health`、`/config.json` 与前端页面仅在 `/<ENTRANCE>` 前缀下响应；其余路径自动剥离敏感头与 `Set-Cookie` 后反向代理至 `PROXY`，且对误发往公开路径的 DoH 请求返回 `404`。
-  - **运行时自定义上游**：支持通过环境变量 `CUSTOM_<NAME>=https://...` 动态挂载额外 DoH 上游（默认开启 ECS），无需重新构建。
-  - **内置前端页面**：提供轻量中英文首页（`/` 与 `/en`），内置在线 DoH 拨测面板与 `superdoh.config.js` 配置生成器（`configured: 0` 时展示首次配置向导）。
+  - 完整支持 RFC 8484 二进制线格式（`GET ?dns=`、`POST application/dns-message`）与 `application/dns-json`（`GET ?name=&type=` 或 `Accept: application/dns-json`），支持 `@superdoh/dns` 全部 38 种原生 DNS 记录类型。
+  - 纯静态 TypeScript 配置（`src/config.ts`）与仓库提交的预编译区间常量（`src/data/cidrs.ts`、`src/data/google-proxy.ts`），保证 `npm run build`、`wrangler dev`、`wrangler deploy` 与 `npm test` 零联网请求、零前置代码生成即可启动。
 
 ## 路由端点
 
-以下路径在启用伪装入口时均需加上 `/<ENTRANCE>` 前缀：
+| 环境变量 `ENTRANCE` | DoH 端点 | 健康检查端点 | 其他路径 |
+| --- | --- | --- | --- |
+| 未设置 / 空 / `/` | `/dns-query` | `/health` | `404` |
+| `s3cr3t` 或 `/s3cr3t` | `/s3cr3t` | `/s3cr3t/health` | `404` |
+| 非法非空路径（如含 `..` 或空白/非法字符） | —（fail closed） | —（fail closed） | 全部 `404` |
 
-| 路径 | 说明 |
-| --- | --- |
-| `/dns-query` | 默认两阶段 `auto` DoH 端点（支持 RFC 8484 `GET`/`POST` 与 `application/dns-json`） |
-| `/<provider>/dns-query` | 指定单一上游查询（如 `/google/dns-query`、`/cloudflare_Public/dns-query` 或自定义上游名） |
-| `/health` | 运行状态摘要（JSON） |
-| `/config.json` | 当前生效的上游列表、超时参数与地区优化配置快照（JSON） |
-| `/`、`/en` | 中文 / 英文在线拨测与 `superdoh.config.js` 生成器界面 |
+- DoH 响应默认返回 `Cache-Control: no-store`、`Vary: Accept` 与 `X-Upstream-Time`（上游耗时毫秒数）。
+- 健康检查返回 `200 application/json`：`{ status: "ok", upstreams, profiles, echEnabled }`。
 
 ## 部署与本地开发
 
-### 方式一：Fork + Cloudflare Workers Builds（两步配置流程）
-
-1. **首次部署（`configured: 0`）**：Fork 本仓库，在 Cloudflare Dashboard 创建 Worker 并关联 GitHub 仓库（Workers Builds 会按 `wrangler.jsonc` 自动执行 `npm run build`）。仓库默认 `configured: 0`，首次部署后以内置 `google` + `cloudflare_Public` 上游运行，不拉取外部规则。
-2. **生成并启用正式配置（`configured: 0 -> 1`）**：访问已部署的 Worker 首页，通过配置向导勾选上游与地区优化项，复制生成的配置代码覆盖仓库根目录 `superdoh.config.js`（此时 `configured: 1`），提交推送即可触发 Workers Builds 拉取远程 GeoIP / Cealing-Host 数据并完成正式部署。
-3. **可选环境变量**：在 Cloudflare Worker 的 Variables and Secrets 中可按需配置 `ENTRANCE`、`PROXY` 或 `CUSTOM_<NAME>`。
-
-### 方式二：本地开发与 CLI 部署
-
-编辑 [`superdoh.config.js`](./superdoh.config.js)（正式启用配置需设 `configured: 1`，支持通过根目录 `.env` 覆盖同名构建期参数）：
+### 1. 常用开发、构建与测试命令
 
 ```bash
 # 安装工作区依赖
 npm install
 
-# 构建工作区包（@superdoh/dns、@superdoh/ech-probe）并编译生成 src/generated/{config,templates}.ts
+# 仅编译工作区子包（@superdoh/dns、@superdoh/ech-probe）— 零联网、零代码生成
 npm run build
 
-# 本地启动 workerd 预览
+# 类型检查（工作区子包 + 根 Worker 严格模式）
+npm run typecheck
+
+# 本地启动 workerd 预览（零联网、零代码生成）
 npm run dev
 
 # 部署至 Cloudflare Workers（predeploy 会自动执行 npm run build）
 npm run deploy
 
-# 运行完整测试套件（构建 + TypeScript 类型检查 + Rust 单元测试 + 子包 Node/workerd/打包测试 + Worker 测试）
+# 运行完整测试套件（子包构建 + 类型检查 + Rust 单元测试 + 子包测试 + Worker/Miniflare 测试）
 npm test
+
+# 仅运行根 Worker 与配置/数据测试
+npm run test:worker
 ```
 
-如需从 Rust 源码重新编译 `@superdoh/dns` 的 WASM 二进制（仓库已内置预编译产物，常规构建无需执行），需安装 `rustc`、`wasm32-unknown-unknown` target 与 `wasm-bindgen-cli` 后运行 `npm run build:wasm`。
+### 2. 按需离线同步 GeoIP 与 Cealing-Host 数据
 
-## 工作区子包与架构文档
+仓库已内置完整可用的预编译 `src/data/cidrs.ts` 与 `src/data/google-proxy.ts`，常规构建与部署无需运行同步命令。需要更新上游网段或 Google 代理规则时，手动执行 `scripts/sync-data.mjs`：
+
+```bash
+# 直接联网同步并预编译区间常量写入 src/data/
+npm run sync-data
+
+# 通过本地代理同步（或使用环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）
+npm run sync-data -- --proxy http://127.0.0.1:7889
+
+# 仅同步 GeoIP CIDR，跳过 Cealing-Host 拉取
+npm run sync-data -- --skip-cealing
+```
+
+同步脚本会拉取 Loyalsoldier GeoIP（`cloudflare.txt`、`cloudfront.txt`、`facebook.txt`）、合并内置 Vercel 网段以及 Cealing-Host Google/YouTube 规则，离线排序合并为紧凑十六进制 `Uint32Array` / `BigInt` 区间字面量写回 `src/data/`。同步后运行 `npm test` 校验区间不变量并提交更新后的 `src/data/`。
+
+### 3. Cloudflare Workers 生产部署（`h.mk01.top`）
+
+1. 在 Cloudflare Workers 中绑定仓库或通过 `wrangler deploy` 部署（`wrangler.jsonc` 已配置 `build.command: "npm run build:packages"`、`no_nodejs_compat`、`no_nodejs_compat_v2` 与原生 `observability`）。
+2. 在 Worker 的 Custom Domains / Routes 中绑定自定义域名（如 `h.mk01.top`）。
+3. 如需隐藏公开 `/dns-query` 路径，在 Cloudflare Dashboard 或 Secret 中设置环境变量 `ENTRANCE`（例如 `/your-secret-path`），生效后 DoH 地址即为 `https://h.mk01.top/your-secret-path`。
+
+如需从 Rust 源码重新编译 `@superdoh/dns` 的 WASM 二进制（仓库已内置预编译产物，常规开发无需执行），请安装 `rustc`、`wasm32-unknown-unknown` target 与 `wasm-bindgen-cli` 后运行 `npm run build:wasm`。
+
+## 架构概览与工作区文档
 
 | 模块 / 文档 | 路径 | 说明 |
 | --- | --- | --- |
+| Worker 入口与单路径路由 | [`src/index.ts`](./src/index.ts) | `normalizeEntrance`（fail-closed）、单路径路由分发、Canary 处理、健康检查 |
+| 静态配置与声明式画像 | [`src/config.ts`](./src/config.ts) | `UPSTREAMS`、超时/ECS/黑名单常量与 `SERVICE_PROFILES` 策略表 |
+| 预编译离线数据 | [`src/data/`](./src/data) | `cidrs.ts`（`CF`/`CFT`/`META`/`VRC` 合并区间）与 `google-proxy.ts` |
+| 双路上游调度器 | [`src/upstream.ts`](./src/upstream.ts) | `selectDualUpstreams` 与 `queryDualPath`（最大 2 路并发、ECS 保护窗、立即 `abort()`） |
+| 画像分流解析引擎 | [`src/profile.ts`](./src/profile.ts) | 地区激活、两阶段分流、`HTTPS(65)` 地址提示快捷匹配与 LRU 缓存 `A` 探测 |
+| 动态 ECH 引擎 | [`src/ech.ts`](./src/ech.ts) | `dns` / `tls-probe` 策略获取、单飞合并、10m/1h 缓存与 `HTTPS` 记录改写/合成 |
+| RFC 8484 DoH 编解码 | [`src/doh.ts`](./src/doh.ts) | Wire / DNS-JSON 解析协商、有界响应流读取（65,535B）与响应构造 |
+| EDNS(0) 与安全性 | [`src/edns.ts`](./src/edns.ts) | EDNS(0)/ECS 注入、应答校验与 `blockedCidrs` 过滤、`SERVFAIL`/IP 报文构建 |
+| CIDR 区间匹配器 | [`src/cidr.ts`](./src/cidr.ts) | 原始字节到 `uint32`/`bigint` 转换及 `O(log N)` 二分查找 |
+| 共享类型定义 | [`src/types.ts`](./src/types.ts) | Worker 配置、画像策略与内部流转类型契约 |
+| 离线数据同步脚本 | [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需拉取 GeoIP 与 Cealing-Host 并编译写入 `src/data/`（支持 `CONNECT` 代理与重定向） |
 | [`@superdoh/dns`](./packages/dns/README.md) | [`packages/dns`](./packages/dns) | Sans-I/O DNS 线格式解析器、DNSSEC 安全编辑器、EDNS(0)/ECS/EDE、SVCB/HTTPS、RFC 8484 DoH、DNS-over-TCP 与 ECHConfigList 工具库（Rust `domain 0.13.1` + WASM） |
-| [`@superdoh/ech-probe`](./packages/ech-probe/README.md) | [`packages/ech-probe`](./packages/ech-probe) | 零 PKI TLS 1.3 ECH `retry_configs` 探测器（打包体积约 23 KiB），含可选完整 X.509 信任链校验子路径 `./verified` 与纯配置解析子路径 `./config` |
-| [领域词汇表 (`CONTEXT.md`)](./CONTEXT.md) | [`CONTEXT.md`](./CONTEXT.md) | 工作区与 Worker 统一领域术语定义 |
-| [ADR 0001](./docs/adr/0001-worker-architecture.md) | [`docs/adr/0001-worker-architecture.md`](./docs/adr/0001-worker-architecture.md) | Worker 架构决策记录（无 `nodejs_compat`、单次解析热路径、动态 Meta ECH 探测） |
+| [`@superdoh/ech-probe`](./packages/ech-probe/README.md) | [`packages/ech-probe`](./packages/ech-probe) | 零 PKI TLS 1.3 ECH `retry_configs` 探测器（打包体积约 23 KiB），含可选 X.509 信任链校验子路径 `./verified` 与纯配置解析子路径 `./config` |
+| [领域词汇表 (`CONTEXT.md`)](./CONTEXT.md) | [`CONTEXT.md`](./CONTEXT.md) | 工作区与 Worker 统一领域语言、模块边界与核心不变量 |
+| [ADR 0001](./docs/adr/0001-worker-architecture.md) | [`docs/adr/0001-worker-architecture.md`](./docs/adr/0001-worker-architecture.md) | 基础 Worker 架构决策（无 `nodejs_compat`、单次解析热路径、动态 Meta ECH 探测） |
+| [ADR 0002](./docs/adr/0002-pure-api-declarative-profiles.md) | [`docs/adr/0002-pure-api-declarative-profiles.md`](./docs/adr/0002-pure-api-declarative-profiles.md) | 纯 API 单路径路由、双路调度器、声明式 `ServiceProfile` 与离线预编译数据链路决策 |
 
 ## 已知限制
 
-- **DNSSEC 签名剥离**：注入或合成 `HTTPS(65)` ECH 参数会改动上游原始应答记录，编码时会自动清除 `AD` 标志并剥离覆盖 `HTTPS(65)` 的 `RRSIG`。依赖上游递归解析器校验的常规客户端与浏览器不受影响，但在本地执行严格 DNSSEC 验证的 stub resolver 会拒绝被修改的 RRset。
-- **Cloudflare Workers Free 计划 6 并发出站连接限制**：Free 计划限制单次请求最多同时维持 6 个出站连接（`fetch` 与 `cloudflare:sockets` 共享配额）。当请求进入第二阶段优选域名解析，或 `HTTPS` 查询遇到 Meta ECH 缓存冷启动触发 TLS 套接字探测时，过高的并发数可能触及上限。Free 计划建议将 `superdoh.config.js` 中的 `autoConcurrency` 调整为 `4`–`5`（默认值为 `6`）。
-- **地区分流依赖 `request.cf.country`**：`regions` 依据 Cloudflare 边缘注入的客户端国家码匹配规则。本地运行 `wrangler dev` 时 `request.cf.country` 通常为空，除非在 `regions` 中配置通配键 `'*'`，否则本地环境不会触发地区优选与 ECH 注入。
-- **默认公开首页与 `/config.json`**：未同时配置 `ENTRANCE` 与 `PROXY` 伪装入口时，首页、`/health` 与 `/config.json`（包含已启用的上游 URL 列表及运行参数）均对公网可见；如需隐藏服务特征与配置摘要，请启用 `ENTRANCE` + `PROXY`。
+- **DNSSEC 签名剥离**：注入或合成 `HTTPS(65)` ECH 参数以及二阶段地址替换会改写上游原始应答记录，编码时会自动清除 `AD` 标志并剥离覆盖被修改 RRset 的 `RRSIG`。依赖上游递归解析器校验的常规客户端与浏览器不受影响，但在本地执行严格 DNSSEC 验证的 stub resolver 会拒绝被修改的 RRset。
+- **Cloudflare Workers Free 计划 6 并发出站连接限制**：Free 计划限制单次请求最多同时维持 6 个出站连接（`fetch` 与 `cloudflare:sockets` 共享配额）。统一双路调度器将单次上游查询收口为最多 2 路并发，在常规二阶段优选解析或 `HTTPS(65)` ECH 探测时仍可保持在配额以内；当 `tls-probe` 冷启动连续尝试多个目标时采用顺序探测与单飞合并以控制并发峰值。
+- **地区分流依赖 `request.cf.country`**：`ServiceProfile.regions` 依据 Cloudflare 边缘注入的客户端国家码激活（默认 `['CN']`）。本地运行 `wrangler dev` 时 `request.cf.country` 通常为空，如需在本地或全局测试地区策略，可在 `src/config.ts` 中临时将对应画像的 `regions` 设为 `['*']`。
+- **静态配置修改需重新部署**：所有上游端点与 `ServiceProfile` 策略静态定义在 `src/config.ts` 中，变更后需重新执行 `wrangler deploy`（或推送触发 Workers Builds）；若仅需隔离路径访问，可通过运行时环境变量 `ENTRANCE` 控制。
 
 ## 许可证
 

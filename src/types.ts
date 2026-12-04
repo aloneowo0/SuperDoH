@@ -2,102 +2,99 @@ import type { ExtractedIp, ParsedMessage } from '@superdoh/dns';
 import type { DohFormat } from '@superdoh/dns/doh';
 import type { ConnectFn } from '@superdoh/ech-probe';
 
-export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'none';
+export type Ipv6Interval = readonly [bigint, bigint];
 
-export type CdnOwner =
-  | 'CF'
-  | 'META'
-  | 'CFT'
-  | 'VRC'
-  | 'GOOGLE'
-  | 'FASTLY'
-  | 'NETFLIX'
-  | 'TELEGRAM'
-  | 'TWITTER'
-  | 'TOR';
+export interface CompiledCidrs {
+  /** Sorted, merged disjoint `[start, end]` uint32 pairs (`v4[2*i] = start`, `v4[2*i+1] = end`). */
+  readonly v4: Uint32Array;
+  /** Sorted, merged disjoint `[start, end]` 128-bit unsigned bigint intervals. */
+  readonly v6: readonly Ipv6Interval[];
+}
 
-export type EchOwner = 'CF' | 'META';
-
-export type ResponseClassification = 'positive' | 'negative' | 'invalid';
-
-export interface UpstreamEntry {
+export interface UpstreamEndpoint {
+  readonly name: string;
   readonly url: string;
   readonly ecs: boolean;
+  /** True for domestic resolvers excluded when `foreignOnly: true` (default false). */
+  readonly domestic?: boolean | undefined;
 }
-
-export type UpstreamMap = Record<string, UpstreamEntry>;
-
-export interface BlockedRange {
-  readonly family: 4 | 6;
-  readonly addr?: readonly number[] | undefined;
-  readonly mask: number;
-}
-
-export interface GoogleProxyEntry {
-  readonly ips: readonly string[];
-  readonly sni: string | null;
-  readonly match: readonly string[];
-}
-
-export interface RegionEntry {
-  readonly preferredCf: string;
-  readonly preferredCft: string;
-  readonly preferredVrc: string;
-  readonly remap: readonly string[];
-  readonly ech: boolean;
-  readonly google?: readonly GoogleProxyEntry[] | undefined;
-}
-
-export type RegionConfigMap = Record<string, RegionEntry>;
 
 export interface Env {
   readonly ENTRANCE?: string | undefined;
-  readonly PROXY?: string | undefined;
-  /** Optional custom ConnectFn hook used in tests to mock TCP sockets for Meta ECH probing. */
+  /** Optional custom ConnectFn hook used in tests to mock TCP sockets for TLS ECH probing. */
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
-  readonly [key: `CUSTOM_${string}`]: string | undefined;
 }
 
-export interface RuntimeUpstreams {
-  readonly upstreams: UpstreamMap;
-  readonly upstreamKeys: readonly string[];
-  readonly foreignUpstreams: readonly string[];
-  readonly validProviders: ReadonlySet<string>;
+export interface ProfileMatch {
+  /** Exact or subdomain suffix rules (case-insensitive, trailing dot ignored; leading '.' is suffix). */
+  readonly domains?: readonly string[] | undefined;
+  /** Precompiled CIDR intervals matched against Stage-1 IPs or HTTPS(65) hints. */
+  readonly cidrs?: CompiledCidrs | undefined;
 }
 
-export interface FallbackRecord {
-  readonly stage: string;
-  readonly domain?: string | undefined;
-  readonly owner?: string | undefined;
-  readonly reason: string;
-  readonly from: string;
-  readonly to: string;
+export type StaticAddressMode = 'prepend' | 'merge-cidr' | 'replace';
+
+export interface StaticAddressRule {
+  readonly domains: readonly string[];
+  readonly ips: readonly string[];
 }
 
-export interface RequestContext {
-  requestId: string;
-  startedAt: number;
-  provider: string | null;
-  qname: string;
-  qtype: number;
-  region: string;
-  clientIP: string | null;
-  owner: string | null;
-  classificationSource?: string | undefined;
-  optimizationTarget?: string | undefined;
-  optimizationApplied: boolean;
-  echInjected: boolean;
-  echStatus: string | null;
-  auto1: { elapsedMs: number; rcode: number; answerCount: number } | null;
-  preferred: { owner: string; candidateCount: number; fallback: boolean } | null;
-  meta: {
-    firstValidMs: number;
-    candidateCount: number;
-    reachableCount: number;
-    staticCandidateCount: number;
-  } | null;
-  googleProxy: { mixed: number; proxy: number; total: number } | null;
-  fallbacks: FallbackRecord[];
+export type AddressPolicy =
+  | {
+      readonly kind: 'preferred';
+      readonly domain: string;
+      readonly ttl?: number | undefined;
+      readonly timeoutMs?: number | undefined;
+      readonly verifyCidrs?: CompiledCidrs | undefined;
+    }
+  | {
+      readonly kind: 'static';
+      readonly mode: StaticAddressMode;
+      readonly exactRules?: Readonly<Record<string, readonly string[]>> | undefined;
+      readonly rules: readonly StaticAddressRule[];
+      readonly allowedCidrs?: CompiledCidrs | undefined;
+      readonly maxIps?: number | undefined;
+      readonly ttl?: number | undefined;
+    };
+
+export interface EchProbeTarget {
+  readonly hostname: string;
+  readonly serverName: string;
+  readonly port?: number | undefined;
+}
+
+export type EchPolicy =
+  | {
+      readonly kind: 'dns';
+      readonly domain: string;
+      readonly stripCname?: boolean | undefined;
+      readonly defaultAlpn?: readonly string[] | undefined;
+    }
+  | {
+      readonly kind: 'tls-probe';
+      readonly targets: readonly EchProbeTarget[];
+      readonly stripCname?: boolean | undefined;
+      readonly defaultAlpn?: readonly string[] | undefined;
+    };
+
+export interface ServiceProfile {
+  readonly id: string;
+  readonly regions: readonly string[];
+  readonly match: ProfileMatch;
+  readonly blockIpv6?: boolean | undefined;
+  readonly address?: AddressPolicy | undefined;
+  readonly ech?: EchPolicy | undefined;
+}
+
+export interface WorkerConfig {
+  readonly upstreams: readonly UpstreamEndpoint[];
+  readonly ecsPrefix4: number;
+  readonly ecsPrefix6: number;
+  readonly ecsProtectMs: number;
+  readonly hardTimeoutMs: number;
+  readonly preferredTimeoutMs: number;
+  readonly blockedCidrs: CompiledCidrs;
+  readonly profiles: readonly ServiceProfile[];
 }
 
 export interface ParsedClientDohRequest {
@@ -107,7 +104,6 @@ export interface ParsedClientDohRequest {
   readonly qname: string;
   readonly qtype: number;
   readonly clientHadOpt: boolean;
-  forcedOwner: EchOwner | null;
 }
 
 export interface DnsFlowResult {
@@ -115,22 +111,15 @@ export interface DnsFlowResult {
   readonly upstreamTime?: number | undefined;
   readonly rcode: number;
   readonly answerCount: number;
+  readonly ips?: readonly ExtractedIp[] | undefined;
 }
+
+export type ResponseClassification = 'positive' | 'negative' | 'invalid';
 
 export interface EvaluatedUpstreamResponse {
   readonly passed: boolean;
   readonly classification: ResponseClassification;
   readonly reason: string | null;
-  readonly rcode: number;
-  readonly answerCount: number;
-  readonly ips: readonly ExtractedIp[];
-}
-
-export interface UpstreamQueryResult {
-  readonly wire: Uint8Array | null;
-  readonly time: number;
-  readonly valid: boolean;
-  readonly classification: ResponseClassification;
   readonly rcode: number;
   readonly answerCount: number;
   readonly ips: readonly ExtractedIp[];

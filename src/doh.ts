@@ -7,8 +7,7 @@ import {
   toDnsJson,
   type DohFormat,
 } from '@superdoh/dns/doh';
-import { logRequestEnd } from './logger.js';
-import type { DnsFlowResult, ParsedClientDohRequest, RequestContext } from './types.js';
+import type { DnsFlowResult, ParsedClientDohRequest } from './types.js';
 
 export const MAX_DNS_MESSAGE_BYTES = 65535;
 
@@ -153,7 +152,6 @@ export async function parseClientDohRequest(
         qname: normalizeDomainName(q.name),
         qtype: q.rtype,
         clientHadOpt: getEdns(query) !== null,
-        forcedOwner: null,
       },
     };
   } catch (err) {
@@ -291,12 +289,10 @@ export async function readDnsResponseBody(
 export function createFinalDohResponse(
   flow: DnsFlowResult,
   format: DohFormat,
-  ctx: RequestContext,
 ): Response {
   const headers: Record<string, string> = {
     'Cache-Control': 'no-store',
     Vary: 'Accept',
-    'X-DoH-Request-ID': ctx.requestId,
   };
   if (flow.upstreamTime !== undefined) {
     headers['X-Upstream-Time'] = String(flow.upstreamTime);
@@ -308,42 +304,10 @@ export function createFinalDohResponse(
       headers['Content-Type'] = `${DNS_JSON_MEDIA_TYPE};charset=utf-8`;
       return new Response(JSON.stringify(dnsJson), { status: 200, headers });
     } catch {
-      return jsonError('invalid_dns_response', 502, {
-        'X-DoH-Request-ID': ctx.requestId,
-      });
+      return jsonError('invalid_dns_response', 502);
     }
   }
 
   headers['Content-Type'] = DNS_MEDIA_TYPE;
   return new Response(toBodyInit(flow.wire), { status: 200, headers });
-}
-
-export function finishHttpError(
-  ctx: RequestContext,
-  response: Response,
-  result: string,
-  extra?: Record<string, unknown>,
-): Response {
-  let out = response;
-  try {
-    out.headers.set('X-DoH-Request-ID', ctx.requestId);
-  } catch {
-    const headers = new Headers(out.headers);
-    headers.set('X-DoH-Request-ID', ctx.requestId);
-    out = new Response(out.body, {
-      status: out.status,
-      statusText: out.statusText,
-      headers,
-    });
-  }
-
-  logRequestEnd(ctx, {
-    result,
-    rcode: -1,
-    answerCount: 0,
-    httpStatus: out.status,
-    ...(extra ?? {}),
-  });
-
-  return out;
 }

@@ -17,8 +17,9 @@ import {
   type ParsedMessage,
   type Validation,
 } from '@superdoh/dns';
-import { BLOCKED_RANGES, ECS_PREFIX4, ECS_PREFIX6 } from './generated/config.js';
-import type { BlockedRange, EvaluatedUpstreamResponse } from './types.js';
+import { matchCompiledBytes } from './cidr.js';
+import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './config.js';
+import type { CompiledCidrs, EvaluatedUpstreamResponse } from './types.js';
 
 const UDP_PAYLOAD_SIZE = 4096;
 const EDNS_DO_BIT = 0x8000;
@@ -161,39 +162,6 @@ function parsePublicIp(clientIP: string | null | undefined): PublicIp | null {
   return trimmed.includes(':') ? parsePublicIpv6(trimmed) : parsePublicIpv4(trimmed);
 }
 
-function matchesPrefix(
-  bytes: readonly number[],
-  target: readonly number[] | undefined,
-  mask: number,
-): boolean {
-  let bits = mask;
-  for (let i = 0; i < bytes.length && bits > 0; i++) {
-    const take = bits < 8 ? bits : 8;
-    const byteMask = (0xff << (8 - take)) & 0xff;
-    const expected = target?.[i] ?? 0;
-    if (((bytes[i] ?? 0) & byteMask) !== (expected & byteMask)) {
-      return false;
-    }
-    bits -= take;
-  }
-  return bits <= 0;
-}
-
-function isBlockedIp(
-  bytes: readonly number[],
-  blockedRanges: readonly BlockedRange[],
-): boolean {
-  const family: 4 | 6 | null = bytes.length === 4 ? 4 : bytes.length === 16 ? 6 : null;
-  if (family === null) return false;
-  for (let i = 0; i < blockedRanges.length; i++) {
-    const range = blockedRanges[i]!;
-    if (range.family === family && matchesPrefix(bytes, range.addr, range.mask)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isFirstQuestionClassIn(wire: Uint8Array): boolean {
   let off = 12;
   const len = wire.byteLength;
@@ -271,7 +239,7 @@ export function prepareQuery(
 export function evaluateUpstreamResponse(
   responseWire: Uint8Array,
   queryWire: Uint8Array,
-  blockedRanges: readonly BlockedRange[] = BLOCKED_RANGES,
+  blockedCidrs: CompiledCidrs = BLOCKED_CIDRS,
 ): EvaluatedUpstreamResponse {
   let validation: Validation;
   try {
@@ -339,7 +307,7 @@ export function evaluateUpstreamResponse(
     }
 
     for (let i = 0; i < ips.length; i++) {
-      if (isBlockedIp(ips[i]!.bytes, blockedRanges)) {
+      if (matchCompiledBytes(ips[i]!.bytes, blockedCidrs)) {
         return {
           passed: false,
           classification,

@@ -1,5 +1,5 @@
 /**
- * Encrypted Client Hello (ECH) fetching, dynamic TLS probing, caching, and HTTPS RR injection.
+ * Policy-driven Encrypted Client Hello (ECH) fetcher, TLS probe, cache, and HTTPS RR injector.
  */
 
 import {
@@ -19,23 +19,12 @@ import {
 } from '@superdoh/dns';
 import { extractHttpsEch, parseEchConfigList, setHttpsEch } from '@superdoh/dns/ech';
 import { probeEch, probeWithConnect } from '@superdoh/ech-probe';
-import { DNS_FETCH_HEADERS, cancelDnsResponseBody, readDnsResponseBody } from './doh.js';
-import { evaluateUpstreamResponse } from './edns.js';
-import { BLOCKED_RANGES, HARD_TIMEOUT_MS } from './generated/config.js';
-import { logEvent, recordFallback } from './logger.js';
-import { META_ECH_PROBE_TARGETS } from './meta-route.js';
-import type {
-  CachedEchConfig,
-  EchOwner,
-  Env,
-  RequestContext,
-  RuntimeUpstreams,
-} from './types.js';
+import { queryDualPath } from './upstream.js';
+import type { CachedEchConfig, EchPolicy, Env, WorkerConfig } from './types.js';
 
 export const FRESH_TTL_MS = 600_000;
 export const STALE_TTL_MS = 3_600_000;
 
-const CF_ECH_DOMAIN = 'cloudflare-ech.com';
 const DEFAULT_ALPN: readonly string[] = ['h2', 'h3'];
 const textDecoder = new TextDecoder();
 
@@ -57,10 +46,8 @@ interface TimestampedEchCache {
   readonly data: CachedEchConfig;
 }
 
-let cfEchCache: TimestampedEchCache | null = null;
-let metaEchCache: TimestampedEchCache | null = null;
-let cfInFlight: Promise<CachedEchConfig | null> | null = null;
-let metaInFlight: Promise<CachedEchConfig | null> | null = null;
+const echCache = new Map<string, TimestampedEchCache>();
+const inFlight = new Map<string, Promise<CachedEchConfig | null>>();
 let cacheGeneration = 0;
 
 function randomQueryId(): number {
@@ -69,7 +56,20 @@ function randomQueryId(): number {
   return arr[0]!;
 }
 
-function extractAlpnFromMessage(msg: ParsedMessage): readonly string[] {
+function policyCacheKey(policy: EchPolicy): string {
+  if (policy.kind === 'dns') {
+    return `dns:${normalizeDomainName(policy.domain)}`;
+  }
+  const targetsKey = policy.targets
+    .map((t) => `${t.hostname}:${t.port ?? 443}:${t.serverName}`)
+    .join(',');
+  return `tls:${targetsKey}`;
+}
+
+function extractAlpnFromMessage(
+  msg: ParsedMessage,
+  fallbackAlpn: readonly string[],
+): readonly string[] {
   for (let i = 0; i < msg.answers.length; i++) {
     const rec = msg.answers[i]!;
     if (rec.rtype !== TYPES.HTTPS || !('Https' in rec.rdata)) continue;
@@ -88,153 +88,70 @@ function extractAlpnFromMessage(msg: ParsedMessage): readonly string[] {
     }
     break;
   }
-  return DEFAULT_ALPN;
+  return fallbackAlpn;
 }
 
-function getStaleEch(
-  cached: TimestampedEchCache | null,
-  stage: string,
-  owner: EchOwner,
-  ctx: RequestContext | null,
-): CachedEchConfig | null {
-  if (!cached || Date.now() - cached.ts >= STALE_TTL_MS) return null;
-  recordFallback(ctx, {
-    stage,
-    owner,
-    reason: 'using_last_known_good',
-    from: 'fresh_ech',
-    to: 'stale_ech',
-  });
-  return {
-    base64: cached.data.base64,
-    alpn: cached.data.alpn,
-    stale: true,
-  };
-}
-
-async function refreshCfEch(
-  runtimeUpstreams: RuntimeUpstreams,
-  ctx: RequestContext | null,
+async function refreshDnsEch(
+  policy: Extract<EchPolicy, { kind: 'dns' }>,
+  config: WorkerConfig,
+  cacheKey: string,
   gen: number,
 ): Promise<CachedEchConfig | null> {
   try {
-    const keys = runtimeUpstreams.upstreamKeys.slice(0, 3);
-    if (keys.length === 0) return null;
-
-    const queryWire = buildQuery(CF_ECH_DOMAIN, TYPES.HTTPS, randomQueryId());
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => {
-      try {
-        ctrl.abort();
-      } catch {
-        // ignore
-      }
-    }, HARD_TIMEOUT_MS);
-    const deadline = Date.now() + HARD_TIMEOUT_MS;
-    let winningWire: Uint8Array | null = null;
-
-    try {
-      for (let i = 0; i < keys.length && winningWire === null && Date.now() < deadline; i++) {
-        const upstream = runtimeUpstreams.upstreams[keys[i]!];
-        if (!upstream) continue;
+    const queryWire = buildQuery(policy.domain, TYPES.HTTPS, randomQueryId());
+    const res = await queryDualPath(queryWire, config.upstreams, {
+      timeoutMs: config.hardTimeoutMs,
+      ecsProtectMs: config.ecsProtectMs,
+      blockedCidrs: config.blockedCidrs,
+      foreignOnly: true,
+      accept: (_evalRes, respWire) => {
         try {
-          const res = await fetch(upstream.url, {
-            method: 'POST',
-            headers: DNS_FETCH_HEADERS,
-            body: queryWire,
-            signal: ctrl.signal,
-          });
-          if (res.status !== 200) {
-            cancelDnsResponseBody(res);
-            continue;
-          }
-          const respWire = await readDnsResponseBody(res);
-          const evalRes = evaluateUpstreamResponse(respWire, queryWire, BLOCKED_RANGES);
-          if (evalRes.passed && evalRes.classification === 'positive') {
-            winningWire = respWire;
-          }
+          return extractHttpsEch(parseMessage(respWire)).length > 0;
         } catch {
-          // try next upstream
+          return false;
         }
-      }
-    } finally {
-      clearTimeout(timer);
-    }
+      },
+    });
 
-    if (!winningWire) return null;
+    if (!res.ok || res.classification !== 'positive') return null;
 
-    const msg = parseMessage(winningWire);
-    const echConfigs = extractHttpsEch(msg);
-    const base64 = echConfigs[0];
+    const msg = parseMessage(res.wire);
+    const base64 = extractHttpsEch(msg)[0];
     if (!base64) return null;
 
-    const alpn = extractAlpnFromMessage(msg);
-    const data: CachedEchConfig = {
-      base64,
-      alpn,
-    };
-
+    const alpn = extractAlpnFromMessage(msg, policy.defaultAlpn ?? DEFAULT_ALPN);
+    const data: CachedEchConfig = { base64, alpn };
     if (gen === cacheGeneration) {
-      cfEchCache = { ts: Date.now(), data };
+      echCache.set(cacheKey, { ts: Date.now(), data });
     }
     return data;
   } catch (err) {
-    logEvent('error', 'ech_error', ctx, {
-      stage: 'fetchCfEch',
-      domain: CF_ECH_DOMAIN,
-      errorName: err instanceof Error ? err.name : 'Error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
+    console.warn(`[ech] dns refresh failed for ${policy.domain}:`, err);
     return null;
   }
 }
 
-/**
- * Fetch Cloudflare's current ECH configuration from `cloudflare-ech.com` HTTPS(65).
- * Coalesces concurrent requests, caches fresh results for 10m, and serves stale up to 1h on failure.
- */
-export async function fetchCfEch(
-  runtimeUpstreams: RuntimeUpstreams,
-  ctx: RequestContext | null = null,
-): Promise<CachedEchConfig | null> {
-  if (cfEchCache && Date.now() - cfEchCache.ts < FRESH_TTL_MS) {
-    return cfEchCache.data;
-  }
-
-  let task = cfInFlight;
-  if (!task) {
-    const gen = cacheGeneration;
-    const created = refreshCfEch(runtimeUpstreams, ctx, gen).finally(() => {
-      if (cfInFlight === created) {
-        cfInFlight = null;
-      }
-    });
-    cfInFlight = created;
-    task = created;
-  }
-
-  const fresh = await task;
-  if (fresh) return fresh;
-  return getStaleEch(cfEchCache, 'fetchCfEch', 'CF', ctx);
-}
-
-async function refreshMetaEch(
+async function refreshTlsProbeEch(
+  policy: Extract<EchPolicy, { kind: 'tls-probe' }>,
+  config: WorkerConfig,
   env: Env | undefined,
-  ctx: RequestContext | null,
+  cacheKey: string,
   gen: number,
 ): Promise<CachedEchConfig | null> {
   const connectFn = env?.__ECH_CONNECT__;
   const timeoutMs = connectFn
-    ? HARD_TIMEOUT_MS
-    : Math.min(Math.max(HARD_TIMEOUT_MS, 1500), 3000);
+    ? config.hardTimeoutMs
+    : Math.min(Math.max(config.hardTimeoutMs, 1500), 3000);
+  const alpn = policy.defaultAlpn ?? DEFAULT_ALPN;
 
   let lastError: unknown = null;
 
-  for (let i = 0; i < META_ECH_PROBE_TARGETS.length; i++) {
-    const target = META_ECH_PROBE_TARGETS[i]!;
+  for (let i = 0; i < policy.targets.length; i++) {
+    const target = policy.targets[i]!;
     try {
       const options = {
         hostname: target.hostname,
+        ...(target.port !== undefined ? { port: target.port } : {}),
         serverName: target.serverName,
         alpn: ['h2'] as const,
         timeoutMs,
@@ -246,11 +163,10 @@ async function refreshMetaEch(
       const parsed = parseEchConfigList(result.base64);
       const data: CachedEchConfig = {
         base64: parsed.base64,
-        alpn: DEFAULT_ALPN,
+        alpn,
       };
-
       if (gen === cacheGeneration) {
-        metaEchCache = { ts: Date.now(), data };
+        echCache.set(cacheKey, { ts: Date.now(), data });
       }
       return data;
     } catch (err) {
@@ -258,45 +174,59 @@ async function refreshMetaEch(
     }
   }
 
-  logEvent('warn', 'ech_error', ctx, {
-    stage: 'fetchMetaEch',
-    targetsTried: META_ECH_PROBE_TARGETS.length,
-    errorName: lastError instanceof Error ? lastError.name : 'Error',
-    errorMessage:
-      lastError instanceof Error
-        ? lastError.message
-        : String(lastError ?? 'All Meta ECH probe targets failed'),
-  });
+  console.warn(
+    `[ech] tls-probe failed across ${policy.targets.length} target(s):`,
+    lastError instanceof Error ? lastError.message : String(lastError ?? 'unknown error'),
+  );
   return null;
 }
 
 /**
- * Dynamically probe Meta's live TLS 1.3 ECH retry-config across `META_ECH_PROBE_TARGETS`.
- * Coalesces concurrent probes, caches fresh results for 10m, and serves stale up to 1h on failure.
+ * Fetch an ECH configuration for a declarative `EchPolicy` with single-flight dedup
+ * and 10-minute fresh / 1-hour stale caching.
  */
-export async function fetchMetaEch(
-  env: Env | undefined,
-  ctx: RequestContext | null = null,
+export async function getEchConfig(
+  policy: EchPolicy,
+  config: WorkerConfig,
+  env?: Env,
 ): Promise<CachedEchConfig | null> {
-  if (metaEchCache && Date.now() - metaEchCache.ts < FRESH_TTL_MS) {
-    return metaEchCache.data;
+  const key = policyCacheKey(policy);
+  const cached = echCache.get(key);
+  if (cached && Date.now() - cached.ts < FRESH_TTL_MS) {
+    return cached.data;
   }
 
-  let task = metaInFlight;
+  let task = inFlight.get(key);
   if (!task) {
     const gen = cacheGeneration;
-    const created = refreshMetaEch(env, ctx, gen).finally(() => {
-      if (metaInFlight === created) {
-        metaInFlight = null;
+    const promise = (
+      policy.kind === 'dns'
+        ? refreshDnsEch(policy, config, key, gen)
+        : refreshTlsProbeEch(policy, config, env, key, gen)
+    ).finally(() => {
+      if (inFlight.get(key) === promise) {
+        inFlight.delete(key);
       }
     });
-    metaInFlight = created;
-    task = created;
+    inFlight.set(key, promise);
+    task = promise;
   }
 
   const fresh = await task;
   if (fresh) return fresh;
-  return getStaleEch(metaEchCache, 'fetchMetaEch', 'META', ctx);
+
+  const staleCandidate = echCache.get(key);
+  if (staleCandidate && Date.now() - staleCandidate.ts < STALE_TTL_MS) {
+    console.warn(`[ech] serving stale ECH config for ${key}`);
+    return {
+      base64: staleCandidate.data.base64,
+      alpn: staleCandidate.data.alpn,
+      stale: true,
+    };
+  }
+
+  console.warn(`[ech] no ECH config available for ${key}`);
+  return null;
 }
 
 /**
@@ -306,12 +236,12 @@ export function injectHttpsEch(
   responseWire: Uint8Array,
   clientQuery: ParsedMessage,
   clientWire: Uint8Array,
-  owner: EchOwner,
+  policy: EchPolicy,
   echConfig: CachedEchConfig,
-  ctx: RequestContext | null = null,
+  preParsedMsg?: ParsedMessage,
 ): InjectHttpsEchResult {
   try {
-    const msg = parseMessage(responseWire);
+    const msg = preParsedMsg ?? parseMessage(responseWire);
     if (msg.rcode !== 0) {
       return { wire: responseWire, changed: false, status: 'rcode_not_noerror' };
     }
@@ -355,11 +285,7 @@ export function injectHttpsEch(
       return { wire: encoded, changed: true, status: 'built' };
     };
 
-    if (owner === 'META') {
-      return buildFreshHttpsWire();
-    }
-
-    if (msg.answers.length === 0) {
+    if (policy.stripCname === true || msg.answers.length === 0) {
       return buildFreshHttpsWire();
     }
 
@@ -403,13 +329,7 @@ export function injectHttpsEch(
     }
     return { wire: encoded, changed: true, status: 'injected' };
   } catch (err) {
-    logEvent('error', 'ech_error', ctx, {
-      stage: 'injectHttpsEch',
-      domain: clientQuery.questions[0]?.name ?? ctx?.qname ?? '',
-      owner,
-      errorName: err instanceof Error ? err.name : 'Error',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
+    console.warn('[ech] injectHttpsEch failed:', err);
     return { wire: responseWire, changed: false, status: 'failed' };
   }
 }
@@ -417,8 +337,6 @@ export function injectHttpsEch(
 /** Clear all module-level ECH caches and in-flight promises (test-only helper). */
 export function __resetEchCachesForTests(): void {
   cacheGeneration++;
-  cfEchCache = null;
-  metaEchCache = null;
-  cfInFlight = null;
-  metaInFlight = null;
+  echCache.clear();
+  inFlight.clear();
 }

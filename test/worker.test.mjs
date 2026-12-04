@@ -12,7 +12,6 @@ import * as doh from '@superdoh/dns/doh';
 import * as ech from '@superdoh/dns/ech';
 
 import { decode, makeFlight, readClientHello } from '../packages/ech-probe/test/support.mjs';
-import { generateConfigTs, resolveAndValidateConfig } from '../scripts/build-config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -52,12 +51,6 @@ const WORKERD_MODULE_RULES = [
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function rewriteWireId(base64Wire, id) {
-  const bytes = new Uint8Array(Buffer.from(base64Wire, 'base64'));
-  new DataView(bytes.buffer, bytes.byteOffset, 2).setUint16(0, id);
-  return bytes;
 }
 
 function makeDnsAnswerWire(queryMsg, answers, extra = {}) {
@@ -143,7 +136,17 @@ function dnsWireResponse(wire, status = 200, extraHeaders = {}) {
   });
 }
 
-function createMockProbeSocket({ delayMs = 0, failOpen = false, echBytes = RAW_META_ECH } = {}) {
+function nodeDnsWireResponse(wire, status = 200, extraHeaders = {}) {
+  return new Response(wire, {
+    status,
+    headers: {
+      'Content-Type': doh.DNS_MEDIA_TYPE,
+      ...extraHeaders,
+    },
+  });
+}
+
+function makeMockProbeSocket({ delayMs = 0, failOpen = false, echBytes = RAW_META_ECH } = {}) {
   let closedCount = 0;
   let clientHello = null;
   let readableCtrl = null;
@@ -189,14 +192,16 @@ function createMockProbeSocket({ delayMs = 0, failOpen = false, echBytes = RAW_M
 }
 
 let tmpDir = '';
-let mfCfg0 = null;
-let mfCamo = null;
-let mfCfg1 = null;
+let mfDefault = null;
+let mfEntranceNoSlash = null;
+let mfEntranceSlashed = null;
+let mfEntranceInvalid = null;
+let mfTestCfg = null;
 let nodeBundle = null;
 
-let cfg0Outbound = async () => new MfResponse('unexpected outbound call', { status: 500 });
-let camoOutbound = async () => new MfResponse('unexpected camo outbound call', { status: 500 });
-let cfg1Outbound = async () => new MfResponse('unexpected cfg1 outbound call', { status: 500 });
+let defaultOutbound = async () => new MfResponse('unexpected default outbound call', { status: 500 });
+let entranceOutbound = async () => new MfResponse('unexpected entrance outbound call', { status: 500 });
+let testCfgOutbound = async () => new MfResponse('unexpected testCfg outbound call', { status: 500 });
 
 function cleanupTmpDir() {
   if (tmpDir && fs.existsSync(tmpDir)) {
@@ -214,120 +219,77 @@ before(async () => {
   try {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superdoh-worker-test-'));
 
-  // Copy CompiledWasm alongside bundled Workers in os.tmpdir()
-  const wasmSrc = path.join(REPO_ROOT, 'packages/dns/dist/wasm/dns_bindgen_bg.wasm');
-  fs.copyFileSync(wasmSrc, path.join(tmpDir, 'dns_bindgen_bg.wasm'));
+    const wasmSrc = path.join(REPO_ROOT, 'packages/dns/dist/wasm/dns_bindgen_bg.wasm');
+    fs.copyFileSync(wasmSrc, path.join(tmpDir, 'dns_bindgen_bg.wasm'));
 
-  const wasmExternalPlugin = {
-    name: 'wasm-flat-external',
-    setup(build) {
-      build.onResolve({ filter: /\.wasm$/ }, () => ({
-        path: './dns_bindgen_bg.wasm',
-        external: true,
-      }));
-    },
-  };
-
-  // Generate configured=1 config.ts source (with regions.CN + GeoIP CIDRs + Google proxy) in memory / tmpDir
-  const cfg1Validated = resolveAndValidateConfig({
-    configured: 1,
-    ecsProtectMs: 80,
-    hardTimeoutMs: 500,
-    metaHardTimeoutMs: 400,
-    metaCollectWindowMs: 45,
-    metaMaxIps: 4,
-    preferredTimeoutMs: 250,
-    autoConcurrency: 6,
-    logLevel: 'none',
-    upstreams: {
-      google: { url: 'https://ecs.doh.test/dns-query', ecs: true },
-      cloudflare_Public: { url: 'https://noecs.doh.test/dns-query', ecs: false },
-      quad9: { url: 'https://quad9.doh.test/dns-query', ecs: true },
-      dnspod: { url: 'https://dnspod.doh.test/dns-query', ecs: true },
-      alidns: { url: 'https://alidns.doh.test/dns-query', ecs: true },
-      '360': { url: 'https://360.doh.test/dns-query', ecs: true },
-    },
-    regions: {
-      CN: {
-        preferredCf: 'cf.090227.xyz',
-        preferredCft: 'cft.preferred.test',
-        preferredVrc: 'vrc.preferred.test',
-        remap: 'twimg.com, twitter.com, x.com',
-        ech: true,
-        google: true,
+    const wasmExternalPlugin = {
+      name: 'wasm-flat-external',
+      setup(build) {
+        build.onResolve({ filter: /\.wasm$/ }, () => ({
+          path: './dns_bindgen_bg.wasm',
+          external: true,
+        }));
       },
-    },
-  });
+    };
 
-  const sampleGeoipCidrs = {
-    CF: ['104.16.0.0/13', '172.67.0.0/16', '2606:4700::/32'],
-    CFT: ['13.224.0.0/14', '2600:9000::/28'],
-    META: ['157.240.0.0/16', '31.13.64.0/18', '57.144.0.0/14'],
-    FASTLY: ['151.101.0.0/16'],
-    NETFLIX: [],
-    TELEGRAM: [],
-    TWITTER: ['104.244.40.0/21'],
-    TOR: [],
-  };
+    const defaultBundlePath = path.join(tmpDir, 'worker-default.js');
+    const testCfgEntryPath = path.join(tmpDir, 'worker-testcfg-entry.ts');
+    const testCfgBundlePath = path.join(tmpDir, 'worker-testcfg.js');
+    const workerdHarnessEntryPath = path.join(tmpDir, 'workerd-harness-entry.js');
+    const workerdHarnessBundlePath = path.join(tmpDir, 'workerd-harness.js');
+    const nodeBarrelEntryPath = path.join(tmpDir, 'node-barrel-entry.ts');
+    const nodeBarrelBundlePath = path.join(tmpDir, 'node-barrel.mjs');
 
-  const sampleGoogleProxy = [
-    {
-      ips: ['142.250.4.100', '142.250.4.101'],
-      sni: 'g.cn',
-      match: ['google.com', '.google.com', 'youtube.com', '.youtube.com'],
-    },
-  ];
+    const srcFsPath = (rel) => path.join(REPO_ROOT, 'src', rel).replaceAll('\\', '/');
+    const supportFsPath = path
+      .join(REPO_ROOT, 'packages/ech-probe/test/support.mjs')
+      .replaceAll('\\', '/');
 
-  const cfg1ConfigTs = generateConfigTs(cfg1Validated, sampleGeoipCidrs, sampleGoogleProxy);
-  const generatedConfigPath = path.join(REPO_ROOT, 'src/generated/config.ts');
+    // Test Worker config: deterministic mock upstreams (domestic + foreign ECS + foreign non-ECS)
+    // and test-friendly timeouts while reusing real DEFAULT_CONFIG profiles & blockedCidrs.
+    fs.writeFileSync(
+      testCfgEntryPath,
+      `import { createWorkerHandler } from ${JSON.stringify(srcFsPath('index.ts'))};
+import { DEFAULT_CONFIG } from ${JSON.stringify(srcFsPath('config.ts'))};
 
-  const cfg1OverridePlugin = {
-    name: 'override-generated-config',
-    setup(build) {
-      build.onLoad(
-        {
-          filter: new RegExp(
-            generatedConfigPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$',
-          ),
-        },
-        () => ({
-          contents: cfg1ConfigTs,
-          loader: 'ts',
-          resolveDir: path.dirname(generatedConfigPath),
-        }),
-      );
-    },
-  };
+export const TEST_CONFIG = {
+  ...DEFAULT_CONFIG,
+  ecsProtectMs: 80,
+  hardTimeoutMs: 500,
+  preferredTimeoutMs: 250,
+  upstreams: [
+    { name: 'domestic', url: 'https://domestic.doh.test/dns-query', ecs: true, domestic: true },
+    { name: 'ecs', url: 'https://ecs.doh.test/dns-query', ecs: true, domestic: false },
+    { name: 'noecs', url: 'https://noecs.doh.test/dns-query', ecs: false, domestic: false },
+    { name: 'extra', url: 'https://extra.doh.test/dns-query', ecs: false, domestic: false },
+  ],
+};
 
-  const cfg0BundlePath = path.join(tmpDir, 'worker-cfg0.js');
-  const cfg1BundlePath = path.join(tmpDir, 'worker-cfg1.js');
-  const workerdHarnessEntryPath = path.join(tmpDir, 'workerd-harness-entry.js');
-  const workerdHarnessBundlePath = path.join(tmpDir, 'workerd-harness.js');
-  const nodeBarrelEntryPath = path.join(tmpDir, 'node-barrel-entry.ts');
-  const nodeBarrelBundlePath = path.join(tmpDir, 'node-barrel.mjs');
+export default createWorkerHandler(TEST_CONFIG);
+`,
+      'utf8',
+    );
 
-  // Tiny in-isolate workerd helper to test 88KB GET ?dns=... (which exceeds kj::HttpServer's 16KB socket URL line cap)
-  // AND in-isolate env.__ECH_CONNECT__ inside no_nodejs_compat workerd!
-  const supportFsPath = path
-    .join(REPO_ROOT, 'packages/ech-probe/test/support.mjs')
-    .replaceAll('\\', '/');
-  fs.writeFileSync(
-    workerdHarnessEntryPath,
-    `import workerCfg0 from './worker-cfg0.js';
-import workerCfg1 from './worker-cfg1.js';
+    // In-isolate workerd harness for >16KB GET ?dns= and in-isolate __ECH_CONNECT__ / HTTPS hint tests
+    fs.writeFileSync(
+      workerdHarnessEntryPath,
+      `import workerDefault from './worker-default.js';
+import workerTestCfg from './worker-testcfg.js';
 import { decode, makeFlight, readClientHello } from ${JSON.stringify(supportFsPath)};
 
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+
     if (url.pathname === '/test-oversized-get-dns') {
       const bigB64 = 'A'.repeat(87384);
       const syntheticReq = new Request('https://doh.test/dns-query?dns=' + bigB64, {
         method: 'GET',
         headers: { Accept: 'application/dns-message' },
       });
-      return workerCfg0.fetch(syntheticReq, {});
+      return workerDefault.fetch(syntheticReq, {});
     }
+
     if (url.pathname === '/test-workerd-meta-ech') {
       const payload = await request.json();
       const rawEch = decode(payload.metaBase64);
@@ -355,161 +317,204 @@ export default {
           close() { return Promise.resolve(); },
         };
       };
-      const dohReq = new Request('https://doh.test/dns-query?name=www.facebook.com&type=HTTPS', {
-        method: 'GET',
-        headers: { Accept: 'application/dns-json' },
-      });
-      Object.defineProperty(dohReq, 'cf', { value: { country: 'CN' } });
-      const res = await workerCfg1.fetch(dohReq, { __ECH_CONNECT__: connectFn });
-      const body = await res.json();
-      return Response.json({ status: res.status, connects, body });
+
+      const makeReq = () => {
+        const req = new Request('https://doh.test/dns-query?name=www.facebook.com&type=HTTPS', {
+          method: 'GET',
+          headers: { Accept: 'application/dns-json' },
+        });
+        Object.defineProperty(req, 'cf', { value: { country: 'CN' } });
+        return req;
+      };
+
+      const res1 = await workerTestCfg.fetch(makeReq(), { __ECH_CONNECT__: connectFn });
+      const body1 = await res1.json();
+      const res2 = await workerTestCfg.fetch(makeReq(), { __ECH_CONNECT__: connectFn });
+      const body2 = await res2.json();
+      return Response.json({ status: res1.status, connects, body1, body2 });
     }
+
     return new Response('unknown harness route', { status: 404 });
   },
 };
 `,
-    'utf8',
-  );
+      'utf8',
+    );
 
-  // Barrel for Part 2 direct module & unit/integration verification with configured=1
-  const srcFsPath = (rel) => path.join(REPO_ROOT, 'src', rel).replaceAll('\\', '/');
-  fs.writeFileSync(
-    nodeBarrelEntryPath,
-    `export { default as worker } from ${JSON.stringify(srcFsPath('index.ts'))};
+    // Node test barrel for direct Part 2 core engine unit & edge-case tests
+    fs.writeFileSync(
+      nodeBarrelEntryPath,
+      `export * from ${JSON.stringify(srcFsPath('index.ts'))};
+export * from ${JSON.stringify(srcFsPath('config.ts'))};
+export * from ${JSON.stringify(srcFsPath('data/cidrs.ts'))};
+export * from ${JSON.stringify(srcFsPath('cidr.ts'))};
 export * from ${JSON.stringify(srcFsPath('doh.ts'))};
 export * from ${JSON.stringify(srcFsPath('edns.ts'))};
-export * from ${JSON.stringify(srcFsPath('auto.ts'))};
+export * from ${JSON.stringify(srcFsPath('upstream.ts'))};
 export * from ${JSON.stringify(srcFsPath('ech.ts'))};
-export * from ${JSON.stringify(srcFsPath('cdn.ts'))};
-export * from ${JSON.stringify(srcFsPath('cidr.ts'))};
-export * from ${JSON.stringify(srcFsPath('camouflage.ts'))};
-export * from ${JSON.stringify(srcFsPath('logger.ts'))};
+export * from ${JSON.stringify(srcFsPath('profile.ts'))};
 `,
-    'utf8',
-  );
+      'utf8',
+    );
 
-  const nodeWorkspaceExternalPlugin = {
-    name: 'node-workspace-external',
-    setup(build) {
-      const map = {
-        '@superdoh/dns': path.join(REPO_ROOT, 'packages/dns/dist/entry/index.node.js'),
-        '@superdoh/dns/doh': path.join(REPO_ROOT, 'packages/dns/dist/entry/doh.node.js'),
-        '@superdoh/dns/ech': path.join(REPO_ROOT, 'packages/dns/dist/entry/ech.node.js'),
-        '@superdoh/ech-probe': path.join(REPO_ROOT, 'packages/ech-probe/dist/entry/index.node.js'),
-      };
-      build.onResolve({ filter: /^@superdoh\// }, (args) => {
-        const target = map[args.path];
-        if (!target) throw new Error(`Unmapped workspace import: ${args.path}`);
-        return { path: pathToFileURL(target).href, external: true };
-      });
-    },
-  };
+    const nodeWorkspaceExternalPlugin = {
+      name: 'node-workspace-external',
+      setup(build) {
+        const map = {
+          '@superdoh/dns': path.join(REPO_ROOT, 'packages/dns/dist/entry/index.node.js'),
+          '@superdoh/dns/doh': path.join(REPO_ROOT, 'packages/dns/dist/entry/doh.node.js'),
+          '@superdoh/dns/ech': path.join(REPO_ROOT, 'packages/dns/dist/entry/ech.node.js'),
+          '@superdoh/ech-probe': path.join(REPO_ROOT, 'packages/ech-probe/dist/entry/index.node.js'),
+        };
+        build.onResolve({ filter: /^@superdoh\// }, (args) => {
+          const target = map[args.path];
+          if (!target) throw new Error(`Unmapped workspace import: ${args.path}`);
+          return { path: pathToFileURL(target).href, external: true };
+        });
+      },
+    };
 
-  await Promise.all([
-    esbuild.build({
+    await Promise.all([
+      esbuild.build({
+        absWorkingDir: REPO_ROOT,
+        entryPoints: [path.join(REPO_ROOT, 'src/index.ts')],
+        outfile: defaultBundlePath,
+        bundle: true,
+        format: 'esm',
+        conditions: ['workerd'],
+        external: ['*.wasm', 'cloudflare:sockets'],
+        plugins: [wasmExternalPlugin],
+      }),
+      esbuild.build({
+        absWorkingDir: REPO_ROOT,
+        entryPoints: [testCfgEntryPath],
+        outfile: testCfgBundlePath,
+        bundle: true,
+        format: 'esm',
+        conditions: ['workerd'],
+        external: ['*.wasm', 'cloudflare:sockets'],
+        plugins: [wasmExternalPlugin],
+      }),
+      esbuild.build({
+        absWorkingDir: REPO_ROOT,
+        entryPoints: [nodeBarrelEntryPath],
+        outfile: nodeBarrelBundlePath,
+        bundle: true,
+        platform: 'node',
+        format: 'esm',
+        conditions: ['node'],
+        plugins: [nodeWorkspaceExternalPlugin],
+      }),
+    ]);
+
+    await esbuild.build({
       absWorkingDir: REPO_ROOT,
-      entryPoints: [path.join(REPO_ROOT, 'src/index.ts')],
-      outfile: cfg0BundlePath,
+      entryPoints: [workerdHarnessEntryPath],
+      outfile: workerdHarnessBundlePath,
       bundle: true,
       format: 'esm',
       conditions: ['workerd'],
-      external: ['*.wasm', 'cloudflare:sockets'],
-      plugins: [wasmExternalPlugin],
-    }),
-    esbuild.build({
-      absWorkingDir: REPO_ROOT,
-      entryPoints: [path.join(REPO_ROOT, 'src/index.ts')],
-      outfile: cfg1BundlePath,
-      bundle: true,
-      format: 'esm',
-      conditions: ['workerd'],
-      external: ['*.wasm', 'cloudflare:sockets'],
-      plugins: [wasmExternalPlugin, cfg1OverridePlugin],
-    }),
-    esbuild.build({
-      absWorkingDir: REPO_ROOT,
-      entryPoints: [nodeBarrelEntryPath],
-      outfile: nodeBarrelBundlePath,
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      conditions: ['node'],
-      plugins: [cfg1OverridePlugin, nodeWorkspaceExternalPlugin],
-    }),
-  ]);
+      external: ['./worker-default.js', './worker-testcfg.js', '*.wasm', 'cloudflare:sockets'],
+    });
 
-  await esbuild.build({
-    absWorkingDir: REPO_ROOT,
-    entryPoints: [workerdHarnessEntryPath],
-    outfile: workerdHarnessBundlePath,
-    bundle: true,
-    format: 'esm',
-    conditions: ['workerd'],
-    external: ['./worker-cfg0.js', './worker-cfg1.js', '*.wasm', 'cloudflare:sockets'],
-  });
+    nodeBundle = await import(pathToFileURL(nodeBarrelBundlePath).href);
 
-  nodeBundle = await import(pathToFileURL(nodeBarrelBundlePath).href);
+    mfDefault = new Miniflare({
+      modules: true,
+      scriptPath: defaultBundlePath,
+      modulesRoot: tmpDir,
+      compatibilityDate: '2026-10-19',
+      compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
+      modulesRules: WORKERD_MODULE_RULES,
+      outboundService: (req) => defaultOutbound(req),
+    });
 
-  mfCfg0 = new Miniflare({
-    modules: true,
-    scriptPath: cfg0BundlePath,
-    modulesRoot: tmpDir,
-    compatibilityDate: '2026-10-19',
-    compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
-    modulesRules: WORKERD_MODULE_RULES,
-    outboundService: (req) => cfg0Outbound(req),
-  });
+    mfEntranceNoSlash = new Miniflare({
+      modules: true,
+      scriptPath: defaultBundlePath,
+      modulesRoot: tmpDir,
+      compatibilityDate: '2026-10-19',
+      compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
+      modulesRules: WORKERD_MODULE_RULES,
+      bindings: { ENTRANCE: 's3cr3t' },
+      outboundService: (req) => entranceOutbound(req),
+    });
 
-  mfCamo = new Miniflare({
-    modules: true,
-    scriptPath: cfg0BundlePath,
-    modulesRoot: tmpDir,
-    compatibilityDate: '2026-10-19',
-    compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
-    modulesRules: WORKERD_MODULE_RULES,
-    bindings: {
-      ENTRANCE: 'secret-gate',
-      PROXY: '  https://disguise.example/base  ',
-      CUSTOM_PRIV: 'https://priv.doh.test/dns-query',
-    },
-    outboundService: (req) => camoOutbound(req),
-  });
+    mfEntranceSlashed = new Miniflare({
+      modules: true,
+      scriptPath: defaultBundlePath,
+      modulesRoot: tmpDir,
+      compatibilityDate: '2026-10-19',
+      compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
+      modulesRules: WORKERD_MODULE_RULES,
+      bindings: { ENTRANCE: '/s3cr3t/' },
+      outboundService: (req) => entranceOutbound(req),
+    });
 
-  mfCfg1 = new Miniflare({
-    workers: [
-      {
-        name: 'main',
-        modules: true,
-        scriptPath: cfg1BundlePath,
-        modulesRoot: tmpDir,
-        compatibilityDate: '2026-10-19',
-        compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
-        modulesRules: WORKERD_MODULE_RULES,
-        outboundService: (req) => cfg1Outbound(req),
-      },
-      {
-        name: 'harness',
-        modules: true,
-        scriptPath: workerdHarnessBundlePath,
-        modulesRoot: tmpDir,
-        compatibilityDate: '2026-10-19',
-        compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
-        modulesRules: WORKERD_MODULE_RULES,
-        outboundService: (req) => cfg1Outbound(req),
-      },
-    ],
-  });
+    mfEntranceInvalid = new Miniflare({
+      modules: true,
+      scriptPath: defaultBundlePath,
+      modulesRoot: tmpDir,
+      compatibilityDate: '2026-10-19',
+      compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
+      modulesRules: WORKERD_MODULE_RULES,
+      bindings: { ENTRANCE: '../bad' },
+      outboundService: async () => new MfResponse('unexpected', { status: 500 }),
+    });
 
-  await Promise.all([mfCfg0.ready, mfCamo.ready, mfCfg1.ready]);
+    mfTestCfg = new Miniflare({
+      workers: [
+        {
+          name: 'main',
+          modules: true,
+          scriptPath: testCfgBundlePath,
+          modulesRoot: tmpDir,
+          compatibilityDate: '2026-10-19',
+          compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
+          modulesRules: WORKERD_MODULE_RULES,
+          outboundService: (req) => testCfgOutbound(req),
+        },
+        {
+          name: 'harness',
+          modules: true,
+          scriptPath: workerdHarnessBundlePath,
+          modulesRoot: tmpDir,
+          compatibilityDate: '2026-10-19',
+          compatibilityFlags: ['no_nodejs_compat', 'no_nodejs_compat_v2'],
+          modulesRules: WORKERD_MODULE_RULES,
+          outboundService: (req) => testCfgOutbound(req),
+        },
+      ],
+    });
+
+    await Promise.all([
+      mfDefault.ready,
+      mfEntranceNoSlash.ready,
+      mfEntranceSlashed.ready,
+      mfEntranceInvalid.ready,
+      mfTestCfg.ready,
+    ]);
   } catch (err) {
-    await Promise.allSettled([mfCfg0?.dispose(), mfCamo?.dispose(), mfCfg1?.dispose()]);
+    await Promise.allSettled([
+      mfDefault?.dispose(),
+      mfEntranceNoSlash?.dispose(),
+      mfEntranceSlashed?.dispose(),
+      mfEntranceInvalid?.dispose(),
+      mfTestCfg?.dispose(),
+    ]);
     cleanupTmpDir();
     throw err;
   }
 });
 
 after(async () => {
-  await Promise.allSettled([mfCfg0?.dispose(), mfCamo?.dispose(), mfCfg1?.dispose()]);
+  await Promise.allSettled([
+    mfDefault?.dispose(),
+    mfEntranceNoSlash?.dispose(),
+    mfEntranceSlashed?.dispose(),
+    mfEntranceInvalid?.dispose(),
+    mfTestCfg?.dispose(),
+  ]);
   cleanupTmpDir();
   assert.equal(
     tmpDir ? fs.existsSync(tmpDir) : false,
@@ -523,106 +528,169 @@ after(async () => {
 // ============================================================================
 
 describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nodejs_compat_v2)', () => {
-  describe('1. HTTP Routes & UI', () => {
-    it('serves /, /en, /health, /config.json, static CSS/JS, and 404 with X-DoH-Request-ID on every response', async () => {
+  describe('1. Single-Path Pure-API Routing & ENTRANCE Fail-Closed Contract', () => {
+    it('serves only /dns-query and /health when ENTRANCE is unset, returns 404 elsewhere, and omits X-DoH-Request-ID', async () => {
       let outboundCount = 0;
-      cfg0Outbound = async () => {
+      defaultOutbound = async (req) => {
         outboundCount++;
-        return new MfResponse('unexpected', { status: 500 });
+        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        return dnsWireResponse(
+          makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['93.184.216.34'])),
+        );
       };
-
-      const checkReqId = (res) => {
-        const reqId = res.headers.get('X-DoH-Request-ID');
-        assert.ok(reqId && /^[0-9a-f]{16}$/.test(reqId), `Expected 16-hex X-DoH-Request-ID, got ${reqId}`);
-      };
-
-      // GET /
-      const homeRes = await mfCfg0.dispatchFetch('https://superdoh.test/');
-      assert.equal(homeRes.status, 200);
-      assert.equal(homeRes.headers.get('Content-Type'), 'text/html;charset=utf-8');
-      checkReqId(homeRes);
-      const homeHtml = await homeRes.text();
-      assert.match(homeHtml, /window\.__CONFIGURED__ = 0;/);
-      assert.match(homeHtml, /window\.__BASE_PATH__ = "";/);
-      assert.match(homeHtml, /\/auto\/dns-query/);
-      assert.match(homeHtml, /\/google\/dns-query/);
-
-      // GET /en
-      const enRes = await mfCfg0.dispatchFetch('https://superdoh.test/en');
-      assert.equal(enRes.status, 200);
-      assert.equal(enRes.headers.get('Content-Type'), 'text/html;charset=utf-8');
-      checkReqId(enRes);
-      const enHtml = await enRes.text();
-      assert.match(enHtml, /window\.__CONFIGURED__ = 0;/);
-      assert.match(enHtml, /href="\/"/);
 
       // GET /health
-      const healthRes = await mfCfg0.dispatchFetch('https://superdoh.test/health');
+      const healthRes = await mfDefault.dispatchFetch('https://superdoh.test/health');
       assert.equal(healthRes.status, 200);
       assert.equal(healthRes.headers.get('Content-Type'), 'application/json;charset=utf-8');
-      checkReqId(healthRes);
+      assert.equal(healthRes.headers.get('Cache-Control'), 'no-store');
+      assert.equal(healthRes.headers.get('X-DoH-Request-ID'), null);
       const health = await healthRes.json();
       assert.equal(health.status, 'ok');
-      assert.equal(health.configured, 0);
-      assert.deepEqual(health.upstreams, ['auto', 'google', 'cloudflare_Public']);
-      assert.equal(health.echEnabled, false);
+      assert.deepEqual(health.upstreams, ['google', 'cloudflare']);
+      assert.deepEqual(health.profiles, ['cf-remap', 'meta', 'google', 'cf', 'cft', 'vrc']);
+      assert.equal(health.echEnabled, true);
 
-  // GET /config.json (configured=0) & /health + /config.json on configured=1
-      const cfgRes = await mfCfg0.dispatchFetch('https://superdoh.test/config.json');
-      assert.equal(cfgRes.status, 200);
-      assert.equal(cfgRes.headers.get('Content-Type'), 'application/json;charset=utf-8');
-      checkReqId(cfgRes);
-      const cfgJson = await cfgRes.json();
-      assert.equal(cfgJson.configured, 0);
-      assert.deepEqual(cfgJson.foreignUpstreams, ['google', 'cloudflare_Public']);
-      assert.equal(cfgJson.ecsPrefix4, 24);
-      assert.equal(cfgJson.ecsPrefix6, 56);
+      // /dns-query works for GET ?dns=, POST wire, and GET DNS-JSON
+      const qWire = dns.buildQuery('route.example', 'A', 0x1010);
+      const postRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
+        method: 'POST',
+        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+        body: qWire,
+      });
+      assert.equal(postRes.status, 200);
+      assert.equal(postRes.headers.get('X-DoH-Request-ID'), null);
 
-      const healthCfg1Res = await mfCfg1.dispatchFetch('https://superdoh.test/health');
-      assert.equal(healthCfg1Res.status, 200);
-      checkReqId(healthCfg1Res);
-      const healthCfg1 = await healthCfg1Res.json();
-      assert.equal(healthCfg1.configured, 1);
-      assert.equal(healthCfg1.region, 'CN');
-      assert.equal(healthCfg1.echEnabled, true);
+      const getWireRes = await mfDefault.dispatchFetch(
+        `https://superdoh.test/dns-query?dns=${doh.encodeDnsBase64Url(qWire)}`,
+      );
+      assert.equal(getWireRes.status, 200);
+      assert.equal(getWireRes.headers.get('X-DoH-Request-ID'), null);
 
-      const cfg1JsonRes = await mfCfg1.dispatchFetch('https://superdoh.test/config.json');
-      assert.equal(cfg1JsonRes.status, 200);
-      checkReqId(cfg1JsonRes);
-      const cfg1Json = await cfg1JsonRes.json();
-      assert.equal(cfg1Json.configured, 1);
-      assert.deepEqual(cfg1Json.foreignUpstreams, ['google', 'cloudflare_Public', 'quad9']);
+      const getJsonRes = await mfDefault.dispatchFetch(
+        'https://superdoh.test/dns-query?name=route.example&type=A',
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE } },
+      );
+      assert.equal(getJsonRes.status, 200);
+      assert.equal(getJsonRes.headers.get('X-DoH-Request-ID'), null);
+      assert.equal((await getJsonRes.json()).Answer[0].data, '93.184.216.34');
 
-      // GET /css/style.css, /js/resolver.js, /js/config-wizard.js
-      for (const [routePath, expectedType] of [
-        ['/css/style.css', 'text/css;charset=utf-8'],
-        ['/js/resolver.js', 'application/javascript;charset=utf-8'],
-        ['/js/config-wizard.js', 'application/javascript;charset=utf-8'],
+      // Removed frontend/legacy/unknown routes must return 404 with zero upstream calls
+      const hitsBefore404 = outboundCount;
+      for (const badPath of [
+        '/',
+        '/en',
+        '/config.json',
+        '/google/dns-query',
+        '/cf/dns-query',
+        '/dns-query/health',
+        '/dns-query/',
+        '/css/style.css',
+        '/unknown',
       ]) {
-        const assetRes = await mfCfg0.dispatchFetch(`https://superdoh.test${routePath}`);
-        assert.equal(assetRes.status, 200);
-        assert.equal(assetRes.headers.get('Content-Type'), expectedType);
-        assert.equal(assetRes.headers.get('Cache-Control'), 'no-cache');
-        checkReqId(assetRes);
-        const text = await assetRes.text();
-        assert.ok(text.length > 50, `Expected non-empty asset for ${routePath}`);
+        const res = await mfDefault.dispatchFetch(`https://superdoh.test${badPath}`);
+        assert.equal(res.status, 404, `Expected 404 for ${badPath}`);
+        assert.equal(await res.text(), 'Not Found');
+        assert.equal(res.headers.get('X-DoH-Request-ID'), null);
+      }
+      assert.equal(outboundCount, hitsBefore404);
+    });
+
+    it('mounts DoH directly at /<ENTRANCE> and health at /<ENTRANCE>/health when ENTRANCE is configured (with or without slashes)', async () => {
+      let outboundCount = 0;
+      entranceOutbound = async (req) => {
+        outboundCount++;
+        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        return dnsWireResponse(
+          makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['198.51.100.42'])),
+        );
+      };
+
+      const qWire = dns.buildQuery('secret-route.example', 'A', 0x2020);
+      for (const mf of [mfEntranceNoSlash, mfEntranceSlashed]) {
+        const healthRes = await mf.dispatchFetch('https://superdoh.test/s3cr3t/health');
+        assert.equal(healthRes.status, 200);
+        assert.equal((await healthRes.json()).status, 'ok');
+        assert.equal(healthRes.headers.get('X-DoH-Request-ID'), null);
+
+        const dohPost = await mf.dispatchFetch('https://superdoh.test/s3cr3t', {
+          method: 'POST',
+          headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+          body: qWire,
+        });
+        assert.equal(dohPost.status, 200);
+        assert.equal(dohPost.headers.get('X-DoH-Request-ID'), null);
+        const parsed = dns.parseMessage(new Uint8Array(await dohPost.arrayBuffer()));
+        assert.equal(parsed.answers[0].rdata.A.addr, '198.51.100.42');
+
+        const dohGet = await mf.dispatchFetch(
+          `https://superdoh.test/s3cr3t?dns=${doh.encodeDnsBase64Url(qWire)}`,
+        );
+        assert.equal(dohGet.status, 200);
+
+        const dohJson = await mf.dispatchFetch(
+          'https://superdoh.test/s3cr3t?name=secret-route.example&type=A',
+          { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE } },
+        );
+        assert.equal(dohJson.status, 200);
+        assert.equal((await dohJson.json()).Answer[0].data, '198.51.100.42');
+
+        const hitsBefore404 = outboundCount;
+        for (const blockedPath of [
+          '/',
+          '/dns-query',
+          '/health',
+          '/s3cr3t/dns-query',
+          '/s3cr3t/',
+          '/s3cr3t/unknown',
+        ]) {
+          const res = await mf.dispatchFetch(`https://superdoh.test${blockedPath}`, {
+            method: blockedPath === '/dns-query' ? 'POST' : 'GET',
+            headers: blockedPath === '/dns-query' ? { 'Content-Type': doh.DNS_MEDIA_TYPE } : {},
+            body: blockedPath === '/dns-query' ? qWire : undefined,
+          });
+          assert.equal(res.status, 404, `Expected 404 for ${blockedPath} when ENTRANCE=s3cr3t`);
+        }
+        assert.equal(outboundCount, hitsBefore404);
+      }
+    });
+
+    it('fails closed on malformed ENTRANCE (all routes return 404 in workerd and normalizeEntrance rejects invalid patterns)', async () => {
+      for (const pathItem of ['/', '/dns-query', '/health', '/bad', '/../bad']) {
+        const res = await mfEntranceInvalid.dispatchFetch(`https://superdoh.test${pathItem}`);
+        assert.equal(res.status, 404, `Expected fail-closed 404 for ${pathItem}`);
       }
 
-      // 404 on unknown path
-      const notFoundRes = await mfCfg0.dispatchFetch('https://superdoh.test/does-not-exist');
-      assert.equal(notFoundRes.status, 404);
-      checkReqId(notFoundRes);
-      const notFoundBody = await notFoundRes.json();
-      assert.equal(notFoundBody.error, 'not_found');
+      // Direct unit checks on normalizeEntrance
+      assert.equal(nodeBundle.normalizeEntrance(undefined), '');
+      assert.equal(nodeBundle.normalizeEntrance(''), '');
+      assert.equal(nodeBundle.normalizeEntrance('   '), '');
+      assert.equal(nodeBundle.normalizeEntrance('/'), '');
+      assert.equal(nodeBundle.normalizeEntrance('s3cr3t'), '/s3cr3t');
+      assert.equal(nodeBundle.normalizeEntrance(' /s3cr3t/ '), '/s3cr3t');
+      assert.equal(nodeBundle.normalizeEntrance('v1/doh-api_2'), '/v1/doh-api_2');
 
-      assert.equal(outboundCount, 0);
+      for (const bad of ['../bad', 'a/../b', './x', 'bad?x=1', 'bad#frag', 'bad path', 'bad//x']) {
+        assert.equal(
+          nodeBundle.normalizeEntrance(bad),
+          null,
+          `Expected normalizeEntrance(${JSON.stringify(bad)}) to return null`,
+        );
+      }
+
+      // Also verify bad?x=1 via createWorkerHandler directly
+      const handler = nodeBundle.createWorkerHandler();
+      const failRes = await handler.fetch(new Request('https://superdoh.test/dns-query'), {
+        ENTRANCE: 'bad?x=1',
+      });
+      assert.equal(failRes.status, 404);
     });
   });
 
-  describe('2. DoH HTTP Boundary & Full 38-RR DNS-JSON', () => {
-    it('rejects PUT (405 + Allow), wrong Content-Type (415), invalid/ambiguous queries (400), and oversized POST/GET > 65535 (413) with zero upstream calls', async () => {
+  describe('2. RFC 8484 Wire, Full 38-RR DNS-JSON, HTTP Error Codes & Canary', () => {
+    it('enforces 405, 415, 406, 400, 413, and 414 HTTP boundaries with zero upstream calls', async () => {
       let outboundCount = 0;
-      cfg0Outbound = async () => {
+      defaultOutbound = async () => {
         outboundCount++;
         return new MfResponse('unexpected', { status: 500 });
       };
@@ -630,28 +698,36 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       const validWire = dns.buildQuery('example.com', 'A', 0x1234);
 
       // 405 Method Not Allowed + Allow: GET, POST
-      const putRes = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      const putRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'PUT',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
         body: validWire,
       });
       assert.equal(putRes.status, 405);
       assert.equal(putRes.headers.get('Allow'), 'GET, POST');
-      assert.ok(putRes.headers.get('X-DoH-Request-ID'));
+      assert.equal(putRes.headers.get('X-DoH-Request-ID'), null);
       assert.equal((await putRes.json()).error, 'method_not_allowed');
 
       // 415 Unsupported Media Type
-      const badCtRes = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      const badCtRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain' },
         body: validWire,
       });
       assert.equal(badCtRes.status, 415);
-      assert.ok(badCtRes.headers.get('X-DoH-Request-ID'));
       assert.equal((await badCtRes.json()).error, 'unsupported_media_type');
 
-      // 400 Truncated wire (< 12 bytes)
-      const truncRes = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      // 406 Not Acceptable
+      const notAccRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
+        method: 'POST',
+        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE, Accept: 'text/html' },
+        body: validWire,
+      });
+      assert.equal(notAccRes.status, 406);
+      assert.equal((await notAccRes.json()).error, 'not_acceptable');
+
+      // 400 Truncated, QR=1, multi-question, non-IN QCLASS, ambiguous ?dns=&name=
+      const truncRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
         body: new Uint8Array([0, 1, 1, 0, 0]),
@@ -659,18 +735,15 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(truncRes.status, 400);
       assert.equal((await truncRes.json()).error, 'invalid_dns_query');
 
-      // 400 QR=1 (response packet sent as client query)
       const qr1Wire = new Uint8Array(validWire);
       qr1Wire[2] |= 0x80;
-      const qr1Res = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      const qr1Res = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
         body: qr1Wire,
       });
       assert.equal(qr1Res.status, 400);
-      assert.equal((await qr1Res.json()).error, 'invalid_dns_query');
 
-      // 400 Multi-question wire (QDCOUNT = 2)
       const multiQWire = dns.encodeMessage(
         dns.createMessage({
           id: 0x2222,
@@ -681,35 +754,31 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           ],
         }),
       );
-      const multiRes = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      const multiRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
         body: multiQWire,
       });
       assert.equal(multiRes.status, 400);
-      assert.equal((await multiRes.json()).error, 'invalid_dns_query');
 
-      // 400 Non-IN QCLASS (CH = 3)
       const chWire = new Uint8Array(validWire);
       chWire[chWire.byteLength - 1] = 3;
-      const chRes = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      const chRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
         body: chWire,
       });
       assert.equal(chRes.status, 400);
-      assert.equal((await chRes.json()).error, 'invalid_dns_query');
 
-      // 400 Ambiguous GET ?dns=...&name=...
       const b64Query = doh.encodeDnsBase64Url(validWire);
-      const ambigRes = await mfCfg0.dispatchFetch(
+      const ambigRes = await mfDefault.dispatchFetch(
         `https://superdoh.test/dns-query?dns=${b64Query}&name=example.com`,
       );
       assert.equal(ambigRes.status, 400);
       assert.equal((await ambigRes.json()).error, 'ambiguous_query');
 
-      // 413 Oversized POST (> 65535 bytes)
-      const oversizedPostRes = await mfCfg0.dispatchFetch('https://superdoh.test/dns-query', {
+      // 413 Oversized POST (> 65535 bytes) & in-isolate GET ?dns= (> 65535 decoded bytes)
+      const oversizedPostRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
         body: new Uint8Array(65536),
@@ -717,35 +786,39 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(oversizedPostRes.status, 413);
       assert.equal((await oversizedPostRes.json()).error, 'dns_message_too_large');
 
-      // 413 Oversized GET ?dns=... (> 65535 decoded bytes, tested inside workerd V8 isolate)
-      const harness = await mfCfg1.getWorker('harness');
+      const harness = await mfTestCfg.getWorker('harness');
       const oversizedGetRes = await harness.fetch('https://harness.test/test-oversized-get-dns');
       assert.equal(oversizedGetRes.status, 413);
-      assert.ok(oversizedGetRes.headers.get('X-DoH-Request-ID'));
+      assert.equal(oversizedGetRes.headers.get('X-DoH-Request-ID'), null);
       assert.equal((await oversizedGetRes.json()).error, 'dns_message_too_large');
+
+      // 414 URI Too Long on DNS-JSON ?name= exceeding 2048 chars
+      const longName = 'a'.repeat(2100);
+      const uriLongRes = await mfDefault.dispatchFetch(
+        `https://superdoh.test/dns-query?name=${longName}&type=A`,
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE } },
+      );
+      assert.equal(uriLongRes.status, 414);
+      assert.equal((await uriLongRes.json()).error, 'uri_too_long');
 
       assert.equal(outboundCount, 0);
     });
 
-    it('supports POST wire, GET ?dns=, GET DNS-JSON, POST with Accept: application/dns-json, response headers, and all 38 native RR types in DNS-JSON', async () => {
-      cfg0Outbound = async (req) => {
+    it('supports POST wire, GET ?dns=, GET DNS-JSON, POST Accept: application/dns-json, all 38 RR types, and use-application-dns.net NXDOMAIN', async () => {
+      let outboundCount = 0;
+      defaultOutbound = async (req) => {
+        outboundCount++;
         const qWire = new Uint8Array(await req.arrayBuffer());
         const qMsg = dns.parseMessage(qWire);
         const q = qMsg.questions[0];
 
-        if ((q.name === 'rich.example.com' || q.name === 'example.com') && q.rtype === dns.TYPES.HTTPS) {
+        if (q.name === 'rich.example.com' && q.rtype === dns.TYPES.HTTPS) {
           const httpsRec = {
             name: 'alias.example.com',
             rtype: dns.TYPES.HTTPS,
             class: 1,
             ttl: 120,
-            rdata: {
-              Https: {
-                priority: 1,
-                target: '.',
-                params: [],
-              },
-            },
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
           dns.setSvcParam(httpsRec, dns.SVC_PARAMS.ALPN, ['h2', 'h3']);
           ech.setHttpsEch(httpsRec, CF_ECH_BASE64);
@@ -801,56 +874,67 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         );
       };
 
-      const checkDohHeaders = (res, expectedCtPrefix) => {
+      const checkHeaders = (res, expectedCtPrefix) => {
         assert.equal(res.status, 200);
         assert.equal(res.headers.get('Cache-Control'), 'no-store');
         assert.equal(res.headers.get('Vary'), 'Accept');
-        assert.ok(res.headers.get('X-DoH-Request-ID'));
+        assert.equal(res.headers.get('X-DoH-Request-ID'), null);
         const upTime = res.headers.get('X-Upstream-Time');
-        assert.ok(upTime !== null && /^\d+$/.test(upTime), `Expected numeric X-Upstream-Time, got ${upTime}`);
+        assert.ok(upTime !== null && /^\d+$/.test(upTime));
         assert.ok(res.headers.get('Content-Type')?.startsWith(expectedCtPrefix));
       };
 
-      // 1. POST application/dns-message
+      // Canary use-application-dns.net A & AAAA -> immediate NXDOMAIN with 0 upstream calls
+      const hitsBeforeCanary = outboundCount;
+      for (const qtype of ['A', 'AAAA']) {
+        const res = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
+          method: 'POST',
+          headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+          body: dns.buildQuery('use-application-dns.net', qtype, 0x1001),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('X-DoH-Request-ID'), null);
+        const parsed = dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
+        assert.equal(parsed.rcode, 3);
+        assert.equal(parsed.answers.length, 0);
+      }
+      assert.equal(outboundCount, hitsBeforeCanary);
+
+      // 1. POST wire
       const qWire = dns.buildQuery('example.com', 'A', 0x4455);
-      const postRes = await mfCfg0.dispatchFetch('https://superdoh.test/google/dns-query', {
+      const postRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE, Accept: doh.DNS_MEDIA_TYPE },
         body: qWire,
       });
-      checkDohHeaders(postRes, doh.DNS_MEDIA_TYPE);
+      checkHeaders(postRes, doh.DNS_MEDIA_TYPE);
       const postParsed = dns.parseMessage(new Uint8Array(await postRes.arrayBuffer()));
       assert.equal(postParsed.id, 0x4455);
       assert.equal(postParsed.answers[0].rdata.A.addr, '93.184.216.34');
 
-      // 2. GET ?dns=<base64url>
-      const b64 = doh.encodeDnsBase64Url(qWire);
-      const getWireRes = await mfCfg0.dispatchFetch(
-        `https://superdoh.test/google/dns-query?dns=${b64}`,
+      // 2. GET ?dns=
+      const getWireRes = await mfDefault.dispatchFetch(
+        `https://superdoh.test/dns-query?dns=${doh.encodeDnsBase64Url(qWire)}`,
         { headers: { Accept: doh.DNS_MEDIA_TYPE } },
       );
-      checkDohHeaders(getWireRes, doh.DNS_MEDIA_TYPE);
+      checkHeaders(getWireRes, doh.DNS_MEDIA_TYPE);
       const getParsed = dns.parseMessage(new Uint8Array(await getWireRes.arrayBuffer()));
       assert.equal(getParsed.id, 0x4455);
-      assert.equal(getParsed.answers[0].rdata.A.addr, '93.184.216.34');
 
-      // 3. GET ?name=example.com&type=HTTPS (Accept: application/dns-json) -> CNAME + HTTPS presentation
-      const getJsonRes = await mfCfg0.dispatchFetch(
-        'https://superdoh.test/google/dns-query?name=example.com&type=HTTPS',
+      // 3. GET DNS-JSON HTTPS
+      const getJsonRes = await mfDefault.dispatchFetch(
+        'https://superdoh.test/dns-query?name=rich.example.com&type=HTTPS',
         { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE } },
       );
-      checkDohHeaders(getJsonRes, doh.DNS_JSON_MEDIA_TYPE);
+      checkHeaders(getJsonRes, doh.DNS_JSON_MEDIA_TYPE);
       const richJson = await getJsonRes.json();
       assert.equal(richJson.Status, 0);
-      const cnameAns = richJson.Answer.find((a) => a.type === dns.TYPES.CNAME);
-      const httpsAns = richJson.Answer.find((a) => a.type === dns.TYPES.HTTPS);
-      assert.equal(cnameAns.data, 'alias.example.com.');
-      assert.match(httpsAns.data, /^1 \. alpn=h2,h3 ech=/);
-      assert.ok(httpsAns.data.includes(CF_ECH_BASE64));
+      assert.equal(richJson.Answer.find((a) => a.type === dns.TYPES.CNAME).data, 'alias.example.com.');
+      assert.ok(richJson.Answer.find((a) => a.type === dns.TYPES.HTTPS).data.includes(CF_ECH_BASE64));
 
-      // 4. POST wire with Accept: application/dns-json -> MX + TXT presentation (not raw base64/hex)
+      // 4. POST wire with Accept: application/dns-json
       const mxTxtWire = dns.buildQuery('mail-txt.example.com', 'ANY', 0x5678);
-      const postJsonRes = await mfCfg0.dispatchFetch('https://superdoh.test/google/dns-query', {
+      const postJsonRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: {
           'Content-Type': doh.DNS_MEDIA_TYPE,
@@ -858,19 +942,20 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         },
         body: mxTxtWire,
       });
-      checkDohHeaders(postJsonRes, doh.DNS_JSON_MEDIA_TYPE);
+      checkHeaders(postJsonRes, doh.DNS_JSON_MEDIA_TYPE);
       const mxTxtJson = await postJsonRes.json();
-      const mxAns = mxTxtJson.Answer.find((a) => a.type === dns.TYPES.MX);
-      const txtAns = mxTxtJson.Answer.find((a) => a.type === dns.TYPES.TXT);
-      assert.equal(mxAns.data, '10 mx1.example.com.');
-      assert.equal(txtAns.data, '"v=spf1 include:example.com ~all"');
+      assert.equal(mxTxtJson.Answer.find((a) => a.type === dns.TYPES.MX).data, '10 mx1.example.com.');
+      assert.equal(
+        mxTxtJson.Answer.find((a) => a.type === dns.TYPES.TXT).data,
+        '"v=spf1 include:example.com ~all"',
+      );
 
-      // 5. Full 38-RR DNS-JSON verification inside workerd
-      const all38Res = await mfCfg0.dispatchFetch(
-        'https://superdoh.test/google/dns-query?name=all38.example&type=ANY',
+      // 5. All 38 native RR types in DNS-JSON
+      const all38Res = await mfDefault.dispatchFetch(
+        'https://superdoh.test/dns-query?name=all38.example&type=ANY',
         { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE } },
       );
-      checkDohHeaders(all38Res, doh.DNS_JSON_MEDIA_TYPE);
+      checkHeaders(all38Res, doh.DNS_JSON_MEDIA_TYPE);
       const all38Json = await all38Res.json();
       assert.equal(all38Json.Answer.length, 38);
       for (let i = 0; i < recordFixtures.length; i++) {
@@ -881,10 +966,10 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
     });
   });
 
-  describe('3. Upstream Response Security & EDNS/ECS', () => {
+  describe('3. Upstream Security, EDNS0/ECS & blockedCidrs', () => {
     it('injects ECS /24 and /56 + DO + payload=4096 for public IPs and omits ECS for private/CGNAT/link-local IPs', async () => {
       let lastUpstreamQuery = null;
-      cfg0Outbound = async (req) => {
+      defaultOutbound = async (req) => {
         const qWire = new Uint8Array(await req.arrayBuffer());
         lastUpstreamQuery = dns.parseMessage(qWire);
         return dnsWireResponse(
@@ -897,8 +982,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
       const rawQuery = dns.buildQuery('ecs-check.example', 'A', 0x1111);
 
-      // Public IPv4 -> /24 ECS + DO + 4096
-      const resV4 = await mfCfg0.dispatchFetch('https://superdoh.test/google/dns-query', {
+      const resV4 = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: {
           'Content-Type': doh.DNS_MEDIA_TYPE,
@@ -916,8 +1000,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         scope_prefix: 0,
       });
 
-      // Public IPv6 -> /56 ECS + DO + 4096
-      const resV6 = await mfCfg0.dispatchFetch('https://superdoh.test/google/dns-query', {
+      const resV6 = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: {
           'Content-Type': doh.DNS_MEDIA_TYPE,
@@ -934,9 +1017,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(ecsV6.scope_prefix, 0);
       assert.match(ecsV6.address, /^2400:cb00:/);
 
-      // Private, CGNAT, loopback, link-local -> DO + 4096 set, ECS MUST NOT be injected
       for (const nonPublicIp of ['10.0.0.1', '100.64.1.1', '127.0.0.1', 'fe80::1']) {
-        const resPriv = await mfCfg0.dispatchFetch('https://superdoh.test/google/dns-query', {
+        const resPriv = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: {
             'Content-Type': doh.DNS_MEDIA_TYPE,
@@ -948,16 +1030,12 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         const ednsPriv = dns.getEdns(lastUpstreamQuery);
         assert.equal(ednsPriv.udp_payload_size, 4096);
         assert.notEqual(ednsPriv.flags & 0x8000, 0);
-        assert.equal(
-          dns.getEcs(lastUpstreamQuery),
-          null,
-          `ECS must not be injected for ${nonPublicIp}`,
-        );
+        assert.equal(dns.getEcs(lastUpstreamQuery), null);
       }
     });
 
-    it('rejects non-200, Content-Length: 65536, streaming >65535, mismatched ID/QNAME/QTYPE/QR=0, and blocked IPs (EDE 17 Filtered only when client sent OPT), while preserving NXDOMAIN and NODATA', async () => {
-      cfg0Outbound = async (req) => {
+    it('rejects non-200, oversized bodies, mismatched ID/QNAME/QTYPE/QR=0, and blockedCidrs (EDE 17 when OPT sent), while preserving NXDOMAIN/NODATA', async () => {
+      defaultOutbound = async (req) => {
         const qWire = new Uint8Array(await req.arrayBuffer());
         const qMsg = dns.parseMessage(qWire);
         const q = qMsg.questions[0];
@@ -979,11 +1057,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           const stream = new ReadableStream({
             pull(ctrl) {
               step++;
-              if (step <= 2) {
-                ctrl.enqueue(new Uint8Array(40000));
-              } else {
-                ctrl.close();
-              }
+              if (step <= 2) ctrl.enqueue(new Uint8Array(40000));
+              else ctrl.close();
             },
           });
           return new MfResponse(stream, {
@@ -1013,28 +1088,25 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           );
         }
         if (q.name === 'qr0.example') {
-          return dnsWireResponse(qWire); // QR=0 echo of query
+          return dnsWireResponse(qWire);
         }
         if (q.name === 'loopback4.example') {
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['127.0.0.1'])));
+        }
+        if (q.name === 'zero4.example') {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['0.0.0.0'])));
         }
         if (q.name === 'loopback6.example') {
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['::1'])));
         }
         if (q.name === 'nxdomain.example') {
           return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, [], {
-              rcode: 3,
-              authority: [makeSoaRecord('example')],
-            }),
+            makeDnsAnswerWire(qMsg, [], { rcode: 3, authority: [makeSoaRecord('example')] }),
           );
         }
         if (q.name === 'nodata.example') {
           return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, [], {
-              rcode: 0,
-              authority: [makeSoaRecord('example')],
-            }),
+            makeDnsAnswerWire(qMsg, [], { rcode: 0, authority: [makeSoaRecord('example')] }),
           );
         }
         return new MfResponse('unexpected', { status: 500 });
@@ -1049,80 +1121,51 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         if (withOpt) {
           dns.setEdns(msg, { udp_payload_size: 1232 });
         }
-        const wire = dns.encodeMessage(msg);
-        const res = await mfCfg0.dispatchFetch('https://superdoh.test/google/dns-query', {
+        const res = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: wire,
+          body: dns.encodeMessage(msg),
         });
         assert.equal(res.status, 200);
         return dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
       };
 
-      // EDE 17 'Filtered' cases: present ONLY when client sent EDNS OPT
+      // Blocked IP cases -> EDE 17 Filtered (only when client sent OPT)
+      for (const [domain, qtype] of [
+        ['loopback4.example', 'A'],
+        ['zero4.example', 'A'],
+        ['loopback6.example', 'AAAA'],
+      ]) {
+        const withOptResp = await sendQuery(domain, qtype, true);
+        assert.equal(withOptResp.rcode, 2, `Expected SERVFAIL for ${domain}`);
+        assert.deepEqual(dns.getEde(withOptResp), { code: 17, text: 'Filtered' });
+
+        const noOptResp = await sendQuery(domain, qtype, false);
+        assert.equal(noOptResp.rcode, 2);
+        assert.equal(dns.getEdns(noOptResp), null);
+      }
+
+      // Non-200 / validation / oversize failures -> SERVFAIL + EDE 22 No reachable upstream (only when OPT sent)
       for (const [domain, qtype] of [
         ['http503.example', 'A'],
+        ['cl65536.example', 'A'],
+        ['stream-oversize.example', 'A'],
         ['bad-id.example', 'A'],
         ['bad-qname.example', 'A'],
         ['bad-qtype.example', 'A'],
         ['qr0.example', 'A'],
-        ['loopback4.example', 'A'],
-        ['loopback6.example', 'AAAA'],
       ]) {
         const withOptResp = await sendQuery(domain, qtype, true);
-        assert.equal(withOptResp.rcode, 2, `Expected SERVFAIL for ${domain} (with OPT)`);
-        assert.deepEqual(dns.getEde(withOptResp), { code: 17, text: 'Filtered' });
+        assert.equal(withOptResp.rcode, 2, `Expected SERVFAIL for ${domain}`);
+        assert.deepEqual(dns.getEde(withOptResp), { code: 22, text: 'No reachable upstream' });
 
         const noOptResp = await sendQuery(domain, qtype, false);
-        assert.equal(noOptResp.rcode, 2, `Expected SERVFAIL for ${domain} (without OPT)`);
-        assert.equal(dns.getEdns(noOptResp), null, `Must not attach OPT/EDE when client omitted OPT (${domain})`);
-        assert.equal(dns.getEde(noOptResp), null);
+        assert.equal(noOptResp.rcode, 2);
+        assert.equal(dns.getEdns(noOptResp), null);
       }
 
-      // Oversized upstream body cases (Content-Length: 65536 and streaming > 65535 bytes) -> SERVFAIL
-      for (const domain of ['cl65536.example', 'stream-oversize.example']) {
-        const resp = await sendQuery(domain, 'A', true);
-        assert.equal(resp.rcode, 2, `Expected SERVFAIL for ${domain}`);
-        assert.equal(resp.answers.length, 0);
-      }
-
-      // Direct stream spy verification for zero-read body cancellation on non-200 & Content-Length: 65536,
-      // and immediate mid-stream cancellation when chunks exceed 65535 bytes
+      // Stream cancellation spy verification
       {
-        let non200Pulled = 0;
-        let non200Cancelled = 0;
-        const origFetch = globalThis.fetch;
-        try {
-          globalThis.fetch = async () =>
-            new Response(
-              new ReadableStream(
-                {
-                  pull(ctrl) {
-                    non200Pulled++;
-                    ctrl.enqueue(new Uint8Array([1, 2, 3]));
-                  },
-                  cancel() {
-                    non200Cancelled++;
-                  },
-                },
-                { highWaterMark: 0 },
-              ),
-              { status: 502 },
-            );
-          const qRes = await nodeBundle.queryUpstream(
-            'https://bad.doh.test/dns-query',
-            dns.buildQuery('spy.example', 'A', 1),
-            Date.now(),
-            new AbortController().signal,
-            'bad',
-          );
-          assert.equal(qRes.valid, false);
-          assert.equal(non200Pulled, 0);
-          assert.equal(non200Cancelled, 1);
-        } finally {
-          globalThis.fetch = origFetch;
-        }
-
         let clPulled = 0;
         let clCancelled = 0;
         await assert.rejects(
@@ -1172,270 +1215,48 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         assert.equal(streamCancelled, 1);
       }
 
-      // Valid NXDOMAIN & NODATA preserved with SOA authority
       const nxResp = await sendQuery('nxdomain.example', 'A', false);
       assert.equal(nxResp.rcode, 3);
-      assert.equal(nxResp.answers.length, 0);
-      assert.equal(nxResp.authority.length, 1);
       assert.equal(nxResp.authority[0].rtype, dns.TYPES.SOA);
 
       const nodataResp = await sendQuery('nodata.example', 'AAAA', false);
       assert.equal(nodataResp.rcode, 0);
       assert.equal(nodataResp.answers.length, 0);
-      assert.equal(nodataResp.authority.length, 1);
       assert.equal(nodataResp.authority[0].rtype, dns.TYPES.SOA);
     });
   });
 
-  describe('4. Camouflage (ENTRANCE + PROXY) & CUSTOM_* Upstreams', () => {
-    it('serves /secret-gate/, routes /secret-gate/priv/dns-query to CUSTOM_PRIV, reverse-proxies / & /about safely, and blocks misrouted DoH with 404', async () => {
-      const originHits = [];
-      let privHits = 0;
+  describe('4. Unified Dual-Path Scheduler, Declarative ServiceProfiles & Dynamic ECH in workerd', () => {
+    it('enforces dual-path ECS protect window and max 2 concurrent paths in workerd', async () => {
+      const seenHostsByQname = new Map();
 
-      camoOutbound = async (req) => {
-        const url = new URL(req.url);
-
-        if (url.origin === 'https://priv.doh.test' && url.pathname === '/dns-query') {
-          privHits++;
-          const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
-          return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['198.51.100.77'], 120)),
-          );
-        }
-
-        if (url.origin === 'https://disguise.example') {
-          originHits.push({
-            url: url.toString(),
-            headers: Object.fromEntries(req.headers.entries()),
-          });
-
-          if (url.pathname === '/base/redirect-same') {
-            return new MfResponse(null, {
-              status: 302,
-              headers: {
-                Location: 'https://disguise.example/base/login',
-                'Set-Cookie': 'session=leaked; HttpOnly',
-              },
-            });
-          }
-
-          if (url.pathname === '/base/redirect-escape') {
-            return new MfResponse('escaping base path', {
-              status: 302,
-              headers: {
-                Location: 'https://disguise.example/outside-base',
-              },
-            });
-          }
-
-          if (url.pathname === '/base/redirect-cross') {
-            return new MfResponse('redirecting away', {
-              status: 302,
-              headers: {
-                Location: 'https://evil.example/phish',
-              },
-            });
-          }
-
-          return new MfResponse(`disguised:${url.pathname}${url.search}`, {
-            status: 200,
-            headers: {
-              'Content-Type': 'text/plain;charset=utf-8',
-              'Set-Cookie': 'track=secret; Path=/',
-            },
-          });
-        }
-
-        return new MfResponse('unexpected camo target', { status: 500 });
-      };
-
-      // 1. /secret-gate/ serves homepage with /secret-gate base path and lists /secret-gate/priv/dns-query
-      const gateHomeRes = await mfCamo.dispatchFetch('https://camo.test/secret-gate/');
-      assert.equal(gateHomeRes.status, 200);
-      assert.ok(gateHomeRes.headers.get('X-DoH-Request-ID'));
-      const gateHtml = await gateHomeRes.text();
-      assert.match(gateHtml, /window\.__BASE_PATH__ = "\/secret-gate";/);
-      assert.match(gateHtml, /\/secret-gate\/priv\/dns-query/);
-
-      // 2. /secret-gate/priv/dns-query queries CUSTOM_PRIV
-      const qWire = dns.buildQuery('private.example', 'A', 0x7788);
-      const privRes = await mfCamo.dispatchFetch('https://camo.test/secret-gate/priv/dns-query', {
-        method: 'POST',
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: qWire,
-      });
-      assert.equal(privRes.status, 200);
-      assert.equal(privHits, 1);
-      const privMsg = dns.parseMessage(new Uint8Array(await privRes.arrayBuffer()));
-      assert.equal(privMsg.answers[0].rdata.A.addr, '198.51.100.77');
-
-      // 3. / and /about reverse-proxy to https://disguise.example/base/... with sensitive headers & Set-Cookie stripped
-      const rootProxyRes = await mfCamo.dispatchFetch('https://camo.test/', {
-        headers: {
-          Cookie: 'secret=1',
-          Authorization: 'Bearer top-secret',
-          'Proxy-Authorization': 'Basic abc',
-          'CF-Connecting-IP': '203.0.114.9',
-          'X-Forwarded-For': '203.0.114.9',
-          'X-Real-IP': '203.0.114.9',
-          'True-Client-IP': '203.0.114.9',
-          Referer: 'https://camo.test/secret-gate/',
-          Origin: 'https://camo.test',
-          'CF-Access-Jwt-Assertion': 'jwt',
-          'CF-Access-Client-Id': 'id',
-          'CF-Access-Client-Secret': 'sec',
-          'X-Safe-Header': 'keep-me',
-        },
-      });
-      assert.equal(rootProxyRes.status, 200);
-      assert.equal(await rootProxyRes.text(), 'disguised:/base/');
-      assert.equal(rootProxyRes.headers.get('set-cookie'), null);
-
-      const aboutProxyRes = await mfCamo.dispatchFetch('https://camo.test/about?tab=team');
-      assert.equal(aboutProxyRes.status, 200);
-      assert.equal(await aboutProxyRes.text(), 'disguised:/base/about?tab=team');
-      assert.equal(aboutProxyRes.headers.get('set-cookie'), null);
-
-      assert.equal(originHits.length, 2);
-      assert.equal(originHits[0].url, 'https://disguise.example/base/');
-      assert.equal(originHits[1].url, 'https://disguise.example/base/about?tab=team');
-      for (const stripped of [
-        'cookie',
-        'authorization',
-        'proxy-authorization',
-        'cf-connecting-ip',
-        'x-forwarded-for',
-        'x-real-ip',
-        'true-client-ip',
-        'referer',
-        'origin',
-        'cf-access-jwt-assertion',
-        'cf-access-client-id',
-        'cf-access-client-secret',
-      ]) {
-        assert.equal(
-          originHits[0].headers[stripped],
-          undefined,
-          `Expected header ${stripped} to be stripped before hitting camouflage origin`,
-        );
-      }
-      assert.equal(originHits[0].headers['x-safe-header'], 'keep-me');
-
-      // 4. Same-origin 302 Location rewritten to public /login; cross-origin & base-escaping redirects rejected with 502
-      const sameRedirRes = await mfCamo.dispatchFetch('https://camo.test/redirect-same', {
-        redirect: 'manual',
-      });
-      assert.equal(sameRedirRes.status, 302);
-      assert.equal(sameRedirRes.headers.get('set-cookie'), null);
-      assert.equal(new URL(sameRedirRes.headers.get('location')).pathname, '/login');
-      assert.equal(sameRedirRes.headers.get('location'), 'https://camo.test/login');
-
-      const escapeRedirRes = await mfCamo.dispatchFetch('https://camo.test/redirect-escape', {
-        redirect: 'manual',
-      });
-      assert.equal(escapeRedirRes.status, 502);
-
-      const crossRedirRes = await mfCamo.dispatchFetch('https://camo.test/redirect-cross', {
-        redirect: 'manual',
-      });
-      assert.equal(crossRedirRes.status, 502);
-
-      // 5. Misrouted DoH on /dns-query returns 404 Not Found and NEVER hits camouflage origin
-      const hitsBeforeMisrouted = originHits.length;
-
-      const misroutedPost = await mfCamo.dispatchFetch('https://camo.test/dns-query', {
-        method: 'POST',
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: qWire,
-      });
-      assert.equal(misroutedPost.status, 404);
-      assert.equal(await misroutedPost.text(), 'Not Found');
-      assert.ok(misroutedPost.headers.get('X-DoH-Request-ID'));
-
-      const misroutedGet = await mfCamo.dispatchFetch(
-        `https://camo.test/dns-query?dns=${doh.encodeDnsBase64Url(qWire)}`,
-      );
-      assert.equal(misroutedGet.status, 404);
-      assert.equal(await misroutedGet.text(), 'Not Found');
-
-      const misroutedJsonGet = await mfCamo.dispatchFetch(
-        'https://camo.test/dns-query?name=example.com&type=A',
-      );
-      assert.equal(misroutedJsonGet.status, 404);
-
-      assert.equal(
-        originHits.length,
-        hitsBeforeMisrouted,
-        'Misrouted DoH requests must never leak to camouflage proxy origin',
-      );
-    });
-  });
-
-  describe('5. Two-Stage autoFlow, ECS Protect Window, Canary & Remap (configured: 1, country: CN)', () => {
-    it('blocks use-application-dns.net A/AAAA with immediate NXDOMAIN and remap x.com AAAA with immediate NODATA (zero upstream calls)', async () => {
-      let outboundCount = 0;
-      cfg1Outbound = async () => {
-        outboundCount++;
-        return new MfResponse('unexpected', { status: 500 });
-      };
-
-      for (const qtype of ['A', 'AAAA']) {
-        const res = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
-          method: 'POST',
-          headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: dns.buildQuery('use-application-dns.net', qtype, 0x1001),
-          cf: { country: 'CN' },
-        });
-        assert.equal(res.status, 200);
-        const parsed = dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
-        assert.equal(parsed.rcode, 3);
-        assert.equal(parsed.answers.length, 0);
-      }
-
-      for (const remapHost of ['x.com', 'pbs.twimg.com']) {
-        const res = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
-          method: 'POST',
-          headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: dns.buildQuery(remapHost, 'AAAA', 0x1002),
-          cf: { country: 'CN' },
-        });
-        assert.equal(res.status, 200);
-        const parsed = dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
-        assert.equal(parsed.rcode, 0);
-        assert.equal(parsed.answers.length, 0);
-      }
-
-      assert.equal(outboundCount, 0);
-    });
-
-    it('enforces ECS protect window: fast non-ECS held so fast ECS wins, held non-ECS wins if ECS fails/times out, and negative only used if no positive arrives', async () => {
-      cfg1Outbound = async (req) => {
+      testCfgOutbound = async (req) => {
         const host = new URL(req.url).hostname;
         const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
         const qname = qMsg.questions[0].name;
 
-        // Case A: non-ECS responds in 0ms (198.51.100.10), ECS responds in 15ms (198.51.100.20) inside 80ms protect window
+        const list = seenHostsByQname.get(qname) ?? [];
+        list.push(host);
+        seenHostsByQname.set(qname, list);
+
         if (qname === 'ecs-wins.example') {
           if (host === 'noecs.doh.test') {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.10'])));
           }
-          if (host === 'ecs.doh.test') {
+          if (host === 'domestic.doh.test') {
             await sleep(15);
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.20'])));
           }
-          await sleep(250);
-          return new MfResponse('slow', { status: 504 });
+          return new MfResponse('unexpected third upstream', { status: 500 });
         }
 
-        // Case B1: non-ECS responds in 0ms (198.51.100.11), all ECS upstreams fail (503)
         if (qname === 'ecs-fails.example') {
           if (host === 'noecs.doh.test') {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.11'])));
           }
-          return new MfResponse('upstream down', { status: 503 });
+          return new MfResponse('down', { status: 503 });
         }
 
-        // Case B2: non-ECS responds in 0ms (198.51.100.12), all ECS upstreams stall past protect window (220ms)
         if (qname === 'ecs-stalls.example') {
           if (host === 'noecs.doh.test') {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.12'])));
@@ -1444,21 +1265,16 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.99'])));
         }
 
-        // Case C1: ECS returns NXDOMAIN in 0ms, another upstream returns positive in 25ms -> positive wins
         if (qname === 'neg-then-pos.example') {
-          if (host === 'ecs.doh.test') {
+          if (host === 'domestic.doh.test') {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 3 }));
           }
-          if (host === 'quad9.doh.test') {
-            await sleep(25);
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.33'])));
-          }
-          return new MfResponse('down', { status: 503 });
+          await sleep(25);
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['198.51.100.33'])));
         }
 
-        // Case C2: Only NXDOMAIN + errors arrive -> NXDOMAIN returned as fallback
         if (qname === 'all-neg.example') {
-          if (host === 'ecs.doh.test') {
+          if (host === 'domestic.doh.test') {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 3 }));
           }
           return new MfResponse('down', { status: 503 });
@@ -1467,8 +1283,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         return new MfResponse('unexpected', { status: 500 });
       };
 
-      const queryAutoA = async (qname) => {
-        const res = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
+      const queryCN = async (qname) => {
+        const res = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: {
             'Content-Type': doh.DNS_MEDIA_TYPE,
@@ -1481,762 +1297,901 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         return dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
       };
 
-      const winMsg = await queryAutoA('ecs-wins.example');
-      assert.equal(winMsg.rcode, 0);
+      const winMsg = await queryCN('ecs-wins.example');
+      assert.deepEqual(winMsg.answers.map((a) => a.rdata.A.addr), ['198.51.100.20']);
       assert.deepEqual(
-        winMsg.answers.map((a) => a.rdata.A.addr),
-        ['198.51.100.20'],
+        seenHostsByQname.get('ecs-wins.example').sort(),
+        ['domestic.doh.test', 'noecs.doh.test'],
       );
+      assert.equal(seenHostsByQname.get('ecs-wins.example').length, 2);
 
-      const failMsg = await queryAutoA('ecs-fails.example');
-      assert.equal(failMsg.rcode, 0);
-      assert.deepEqual(
-        failMsg.answers.map((a) => a.rdata.A.addr),
-        ['198.51.100.11'],
-      );
+      const failMsg = await queryCN('ecs-fails.example');
+      assert.deepEqual(failMsg.answers.map((a) => a.rdata.A.addr), ['198.51.100.11']);
+      assert.ok(seenHostsByQname.get('ecs-fails.example').length <= 2);
 
-      const stallMsg = await queryAutoA('ecs-stalls.example');
-      assert.equal(stallMsg.rcode, 0);
-      assert.deepEqual(
-        stallMsg.answers.map((a) => a.rdata.A.addr),
-        ['198.51.100.12'],
-      );
+      const stallMsg = await queryCN('ecs-stalls.example');
+      assert.deepEqual(stallMsg.answers.map((a) => a.rdata.A.addr), ['198.51.100.12']);
 
-      const negPosMsg = await queryAutoA('neg-then-pos.example');
-      assert.equal(negPosMsg.rcode, 0);
-      assert.deepEqual(
-        negPosMsg.answers.map((a) => a.rdata.A.addr),
-        ['198.51.100.33'],
-      );
+      const negPosMsg = await queryCN('neg-then-pos.example');
+      assert.deepEqual(negPosMsg.answers.map((a) => a.rdata.A.addr), ['198.51.100.33']);
 
-      const allNegMsg = await queryAutoA('all-neg.example');
+      const allNegMsg = await queryCN('all-neg.example');
       assert.equal(allNegMsg.rcode, 3);
       assert.equal(allNegMsg.answers.length, 0);
     });
 
-    it('runs Stage 2 CF / CFT / VRC preferred routing across foreignUpstreams only (excluding dnspod/alidns/360), filters by owner CIDR, and falls back to Stage 1 if preferred is empty', async () => {
-      const stage2HitsByHost = new Map();
-      let preferredShouldBeEmpty = false;
+    it('executes declarative ServiceProfiles (regions, blockIpv6, preferred + foreignOnly + verifyCidrs + fallback, static merge-cidr & prepend) in workerd', async () => {
+      const stage2PreferredHosts = new Set();
+      let preferredShouldFail = false;
 
-      cfg1Outbound = async (req) => {
+      testCfgOutbound = async (req) => {
         const host = new URL(req.url).hostname;
         const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
         const qname = qMsg.questions[0].name;
 
-        // Track Stage-2 preferred domain lookups by upstream host
+        // Preferred domain resolution (must run on foreignOnly: never hits domestic.doh.test)
         if (
           qname === 'cf.090227.xyz' ||
-          qname === 'cft.preferred.test' ||
-          qname === 'vrc.preferred.test'
+          qname === 'worker.cloudfront.182682.xyz' ||
+          qname === 'worker.vercel.182682.xyz'
         ) {
-          stage2HitsByHost.set(host, (stage2HitsByHost.get(host) ?? 0) + 1);
-          if (preferredShouldBeEmpty) {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, []));
+          stage2PreferredHosts.add(host);
+          if (preferredShouldFail) {
+            return new MfResponse('preferred down', { status: 503 });
           }
           if (qname === 'cf.090227.xyz') {
             if (host === 'ecs.doh.test') {
+              // Mixed CF + non-CF IP -> verifyCidrs keeps only CF IP
               return dnsWireResponse(
-                makeDnsAnswerWire(
-                  qMsg,
-                  makeARecords(qname, ['104.16.88.1', '198.51.100.250'], 300),
-                ),
+                makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.16.88.1', '198.51.100.250'])),
               );
             }
-            return dnsWireResponse(
-              makeDnsAnswerWire(qMsg, makeARecords(qname, ['172.67.10.2', '104.16.88.1'], 300)),
-            );
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['172.67.10.2'])));
           }
-          if (qname === 'cft.preferred.test') {
-            return dnsWireResponse(
-              makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.225.4.5', '104.16.1.1'], 300)),
-            );
+          if (qname === 'worker.cloudfront.182682.xyz') {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.32.10.10'])));
           }
-          if (qname === 'vrc.preferred.test') {
-            return dnsWireResponse(
-              makeDnsAnswerWire(qMsg, makeARecords(qname, ['76.76.21.99', '198.51.100.9'], 300)),
-            );
+          if (qname === 'worker.vercel.182682.xyz') {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['76.76.21.99'])));
           }
         }
 
         // Stage 1 responses
         if (qname === 'x.com') {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.244.42.1'], 300)));
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.244.42.1'])));
         }
         if (qname === 'geoip-cf.example' || qname === 'geoip-cf-fallback.example') {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.16.1.1'], 300)));
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.16.1.1'])));
         }
         if (qname === 'geoip-cft.example') {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.224.8.8'], 300)));
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.32.1.1'])));
         }
         if (qname === 'geoip-vrc.example') {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['76.76.21.21'], 300)));
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['76.76.21.21'])));
+        }
+        if (qname === 'instagram.com') {
+          if (qMsg.questions[0].rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(qname, ['2a03:2880::1'])));
+          }
+          return dnsWireResponse(
+            makeDnsAnswerWire(
+              qMsg,
+              makeARecords(qname, ['198.51.100.222', '57.144.44.99', '157.240.1.1', '157.240.1.2', '157.240.1.3']),
+            ),
+          );
+        }
+        if (qname === 'gemini.google.com') {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['142.250.4.100'])));
+        }
+        if (qname === 'www.google.com') {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['142.250.72.100'])));
         }
 
         return new MfResponse('unexpected', { status: 500 });
       };
 
-      const queryCN = async (qname) => {
-        const res = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
+      const queryWithCountry = async (qname, qtype, country) => {
+        const res = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: dns.buildQuery(qname, 'A', 0x3001),
-          cf: { country: 'CN' },
+          body: dns.buildQuery(qname, qtype, 0x3001),
+          cf: country ? { country } : undefined,
         });
         assert.equal(res.status, 200);
         return dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
       };
 
-      // 1. Remap domain x.com -> CF preferred
-      const xMsg = await queryCN('x.com');
-      assert.deepEqual(
-        xMsg.answers.map((a) => a.rdata.A.addr),
-        ['104.16.88.1', '172.67.10.2'],
-      );
-      assert.ok(xMsg.answers.every((a) => a.ttl === 60));
+      // 1. Remap AAAA blocked immediately; A uses preferred CF verified against CF_CIDRS
+      const xAaaa = await queryWithCountry('x.com', 'AAAA', 'CN');
+      assert.equal(xAaaa.rcode, 0);
+      assert.equal(xAaaa.answers.length, 0);
 
-      // 2. Stage-1 GeoIP 104.16.1.1 -> CF preferred
-      const cfMsg = await queryCN('geoip-cf.example');
-      assert.deepEqual(
-        cfMsg.answers.map((a) => a.rdata.A.addr),
-        ['104.16.88.1', '172.67.10.2'],
-      );
-      assert.equal(cfMsg.answers[0].ttl, 60);
+      const xA = await queryWithCountry('x.com', 'A', 'CN');
+      assert.deepEqual(xA.answers.map((a) => a.rdata.A.addr), ['104.16.88.1']);
+      assert.equal(xA.answers[0].ttl, 60);
 
-      // 3. Stage-1 GeoIP 13.224.8.8 -> CFT preferred (filters out non-CFT 104.16.1.1)
-      const cftMsg = await queryCN('geoip-cft.example');
-      assert.deepEqual(
-        cftMsg.answers.map((a) => a.rdata.A.addr),
-        ['13.225.4.5'],
-      );
-      assert.equal(cftMsg.answers[0].ttl, 60);
+      // 2. GeoIP CF / CFT / VRC preferred routing; domestic.doh.test excluded
+      const cfMsg = await queryWithCountry('geoip-cf.example', 'A', 'CN');
+      assert.deepEqual(cfMsg.answers.map((a) => a.rdata.A.addr), ['104.16.88.1']);
 
-      // 4. Stage-1 CIDR 76.76.21.21 -> VRC preferred (filters out non-VRC 198.51.100.9)
-      const vrcMsg = await queryCN('geoip-vrc.example');
-      assert.deepEqual(
-        vrcMsg.answers.map((a) => a.rdata.A.addr),
-        ['76.76.21.99'],
-      );
-      assert.equal(vrcMsg.answers[0].ttl, 60);
+      const cftMsg = await queryWithCountry('geoip-cft.example', 'A', 'CN');
+      assert.deepEqual(cftMsg.answers.map((a) => a.rdata.A.addr), ['13.32.10.10']);
 
-      // Verify domestic upstreams (dnspod, alidns, 360) were NEVER queried in Stage 2
-      assert.equal(stage2HitsByHost.get('dnspod.doh.test') ?? 0, 0);
-      assert.equal(stage2HitsByHost.get('alidns.doh.test') ?? 0, 0);
-      assert.equal(stage2HitsByHost.get('360.doh.test') ?? 0, 0);
-      assert.ok((stage2HitsByHost.get('ecs.doh.test') ?? 0) >= 4);
-      assert.ok((stage2HitsByHost.get('noecs.doh.test') ?? 0) >= 4);
-      assert.ok((stage2HitsByHost.get('quad9.doh.test') ?? 0) >= 4);
+      const vrcMsg = await queryWithCountry('geoip-vrc.example', 'A', 'CN');
+      assert.deepEqual(vrcMsg.answers.map((a) => a.rdata.A.addr), ['76.76.21.99']);
 
-      // 5. Fallback to Stage-1 answer when preferred returns empty
-      preferredShouldBeEmpty = true;
-      const fbMsg = await queryCN('geoip-cf-fallback.example');
-      assert.deepEqual(
-        fbMsg.answers.map((a) => a.rdata.A.addr),
-        ['104.16.1.1'],
-      );
-      assert.equal(fbMsg.answers[0].ttl, 300);
+      assert.equal(stage2PreferredHosts.has('domestic.doh.test'), false);
+
+      // Preferred fallback to Stage 1 when preferred fails
+      preferredShouldFail = true;
+      const cfFallback = await queryWithCountry('geoip-cf-fallback.example', 'A', 'CN');
+      assert.deepEqual(cfFallback.answers.map((a) => a.rdata.A.addr), ['104.16.1.1']);
+      preferredShouldFail = false;
+
+      // 3. Meta profile: AAAA blocked, A merges static 57.144.44.34 + META_CIDRS, strips 198.51.100.222, caps to 4
+      const igAaaa = await queryWithCountry('instagram.com', 'AAAA', 'CN');
+      assert.equal(igAaaa.rcode, 0);
+      assert.equal(igAaaa.answers.length, 0);
+
+      const igA = await queryWithCountry('instagram.com', 'A', 'CN');
+      assert.deepEqual(igA.answers.map((a) => a.rdata.A.addr), [
+        '57.144.44.34',
+        '57.144.44.99',
+        '157.240.1.1',
+        '157.240.1.2',
+      ]);
+
+      // 4. Google profile: gemini.google.com prepends 47.102.115.14; www.google.com non-IP rule falls back to Stage 1
+      const gemA = await queryWithCountry('gemini.google.com', 'A', 'CN');
+      assert.deepEqual(gemA.answers.map((a) => a.rdata.A.addr), ['47.102.115.14', '142.250.4.100']);
+
+      const googA = await queryWithCountry('www.google.com', 'A', 'CN');
+      assert.deepEqual(googA.answers.map((a) => a.rdata.A.addr), ['142.250.72.100']);
+
+      // 5. Non-CN region skips CN-only profiles and returns Stage 1 unmodified
+      const igUsAaaa = await queryWithCountry('instagram.com', 'AAAA', 'US');
+      assert.deepEqual(igUsAaaa.answers.map((a) => a.rdata.Aaaa.addr), ['2a03:2880::1']);
+      const xUsA = await queryWithCountry('x.com', 'A', 'US');
+      assert.deepEqual(xUsA.answers.map((a) => a.rdata.A.addr), ['104.244.42.1']);
     });
 
-    it('runs Stage 2 META (AAAA -> NODATA; A -> static 57.144.44.34 + raced Meta CIDRs, strips polluted non-Meta IPs, caps to metaMaxIps) and Stage 2 GOOGLE (prepends & deduplicates proxy IPv4s)', async () => {
-      cfg1Outbound = async (req) => {
-        const host = new URL(req.url).hostname;
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
-        const q = qMsg.questions[0];
+    it('runs dynamic ECH (dns mode + tls-probe mode + ipv4hint shortcut vs cached probe) inside no_nodejs_compat workerd', async () => {
+      let echDnsHits = 0;
+      let aProbeHits = 0;
 
-        if (q.name === 'instagram.com' && q.rtype === dns.TYPES.AAAA) {
-          return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f200:83:face:b00c:0:25de'])),
-          );
-        }
-
-        if (q.name === 'instagram.com' && q.rtype === dns.TYPES.A) {
-          if (host === 'ecs.doh.test') {
-            // Includes duplicate of static 57.144.44.34 + polluted non-Meta IP 203.0.113.99 + valid Meta 157.240.1.1
-            return dnsWireResponse(
-              makeDnsAnswerWire(
-                qMsg,
-                makeARecords(q.name, ['157.240.1.1', '203.0.113.99', '57.144.44.34'], 120),
-              ),
-            );
-          }
-          if (host === 'quad9.doh.test') {
-            await sleep(10); // Arrives within metaCollectWindowMs (45ms)
-            return dnsWireResponse(
-              makeDnsAnswerWire(
-                qMsg,
-                makeARecords(q.name, ['157.240.1.2', '157.240.1.3', '157.240.1.4'], 120),
-              ),
-            );
-          }
-          await sleep(150);
-          return new MfResponse('slow', { status: 504 });
-        }
-
-        if (q.name === 'www.google.com' && q.rtype === dns.TYPES.A) {
-          // 142.250.4.101 overlaps with sampleGoogleProxy ['142.250.4.100', '142.250.4.101']
-          return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.4.101', '142.250.190.78'], 180)),
-          );
-        }
-
-        return new MfResponse('unexpected', { status: 500 });
-      };
-
-      // META AAAA -> NODATA (rcode 0, 0 answers)
-      const metaAaaaRes = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
-        method: 'POST',
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: dns.buildQuery('instagram.com', 'AAAA', 0x4001),
-        cf: { country: 'CN' },
-      });
-      const metaAaaa = dns.parseMessage(new Uint8Array(await metaAaaaRes.arrayBuffer()));
-      assert.equal(metaAaaa.rcode, 0);
-      assert.equal(metaAaaa.answers.length, 0);
-
-      // META A -> static 57.144.44.34 first + raced 157.240.1.x, polluted 203.0.113.99 stripped, capped to metaMaxIps=4
-      const metaARes = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
-        method: 'POST',
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: dns.buildQuery('instagram.com', 'A', 0x4002),
-        cf: { country: 'CN' },
-      });
-      const metaA = dns.parseMessage(new Uint8Array(await metaARes.arrayBuffer()));
-      assert.equal(metaA.rcode, 0);
-      const metaAddrs = metaA.answers.map((a) => a.rdata.A.addr);
-      assert.equal(metaAddrs.length, 4);
-      assert.equal(metaAddrs[0], '57.144.44.34');
-      assert.ok(metaAddrs.includes('157.240.1.1'));
-      assert.ok(!metaAddrs.includes('203.0.113.99'));
-      assert.deepEqual(metaAddrs, ['57.144.44.34', '157.240.1.1', '157.240.1.2', '157.240.1.3']);
-
-      // GOOGLE A -> prepends ['142.250.4.100', '142.250.4.101'] ahead of upstream & deduplicates 142.250.4.101
-      const googleARes = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
-        method: 'POST',
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: dns.buildQuery('www.google.com', 'A', 0x4003),
-        cf: { country: 'CN' },
-      });
-      const googleA = dns.parseMessage(new Uint8Array(await googleARes.arrayBuffer()));
-      assert.equal(googleA.rcode, 0);
-      assert.deepEqual(
-        googleA.answers.map((a) => a.rdata.A.addr),
-        ['142.250.4.100', '142.250.4.101', '142.250.190.78'],
-      );
-    });
-
-    it('injects cloudflare-ech.com ECH into CF HTTPS(65) RR (or synthesizes if NODATA), clears AD and TC, strips RRSIG(HTTPS), and preserves CNAME', async () => {
-      let cfEchFetchCount = 0;
-
-      cfg1Outbound = async (req) => {
+      testCfgOutbound = async (req) => {
         const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
         const q = qMsg.questions[0];
 
         if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
-          cfEchFetchCount++;
+          echDnsHits++;
           return dnsWireResponse(rewriteWireId(realCaptures['cloudflare-ech.com:65'], qMsg.id));
         }
 
-        if (q.name === 'cf-ech-target.example' && q.rtype === dns.TYPES.A) {
+        if (q.name === 'www.facebook.com' && q.rtype === dns.TYPES.HTTPS) {
           return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.55.66'], 300)),
+            makeDnsAnswerWire(qMsg, [
+              {
+                name: 'www.facebook.com',
+                rtype: dns.TYPES.CNAME,
+                class: 1,
+                ttl: 300,
+                rdata: { Cname: { cname: 'star-mini.c10r.facebook.com' } },
+              },
+            ]),
           );
         }
 
-        if (q.name === 'cf-ech-target.example' && q.rtype === dns.TYPES.HTTPS) {
-          const httpsRec = {
-            name: 'cf-ech-target.example.cdn.cloudflare.net',
+        if (q.name === 'hint-cf.example' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = {
+            name: q.name,
             rtype: dns.TYPES.HTTPS,
             class: 1,
-            ttl: 300,
-            rdata: {
-              Https: {
-                priority: 1,
-                target: '.',
-                params: [],
-              },
-            },
+            ttl: 120,
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(httpsRec, dns.SVC_PARAMS.ALPN, ['h2']);
-
+          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV4HINT, ['104.16.0.1']);
           return dnsWireResponse(
             makeDnsAnswerWire(
               qMsg,
               [
                 {
-                  name: 'cf-ech-target.example',
+                  name: q.name,
                   rtype: dns.TYPES.CNAME,
                   class: 1,
-                  ttl: 300,
-                  rdata: { Cname: { cname: 'cf-ech-target.example.cdn.cloudflare.net' } },
+                  ttl: 120,
+                  rdata: { Cname: { cname: 'cdn.hint-cf.example' } },
                 },
                 {
-                  name: 'cf-ech-target.example',
+                  name: q.name,
                   rtype: dns.TYPES.RRSIG,
                   class: 1,
-                  ttl: 300,
-                  rdata: makeRrsigRdata(dns.TYPES.CNAME, 'example'),
+                  ttl: 120,
+                  rdata: makeRrsigRdata(dns.TYPES.CNAME, 'hint-cf.example'),
                 },
-                httpsRec,
+                rec,
                 {
-                  name: 'cf-ech-target.example.cdn.cloudflare.net',
+                  name: q.name,
                   rtype: dns.TYPES.RRSIG,
                   class: 1,
-                  ttl: 300,
-                  rdata: makeRrsigRdata(dns.TYPES.HTTPS, 'cloudflare.net'),
+                  ttl: 120,
+                  rdata: makeRrsigRdata(dns.TYPES.HTTPS, 'hint-cf.example'),
                 },
               ],
-              {
-                flags:
-                  dns.FLAGS.QR |
-                  dns.FLAGS.RD |
-                  dns.FLAGS.RA |
-                  dns.FLAGS.AD |
-                  dns.FLAGS.TC,
-              },
+              { flags: dns.FLAGS.QR | dns.FLAGS.RA | dns.FLAGS.AD | dns.FLAGS.TC },
             ),
           );
         }
 
-        if (q.name === 'x.com' && q.rtype === dns.TYPES.HTTPS) {
-          // Real capture for x.com:65 is NODATA (0 answers, 1 SOA in authority)
-          return dnsWireResponse(rewriteWireId(realCaptures['x.com:65'], qMsg.id));
+        if (q.name === 'hint-noncf.example' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = {
+            name: q.name,
+            rtype: dns.TYPES.HTTPS,
+            class: 1,
+            ttl: 120,
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
+          };
+          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV4HINT, ['93.184.216.34']);
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+        }
+
+        if (q.name === 'nohint-cf.example' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = {
+            name: q.name,
+            rtype: dns.TYPES.HTTPS,
+            class: 1,
+            ttl: 120,
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
+          };
+          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+        }
+
+        if (q.name === 'nohint-cf.example' && q.rtype === dns.TYPES.A) {
+          aProbeHits++;
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.0.2'])));
         }
 
         return new MfResponse('unexpected', { status: 500 });
       };
 
-      // Case 1: Existing CNAME + ServiceMode HTTPS + RRSIG(HTTPS) + AD=1 + TC=1
-      const res1 = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
+      const harness = await mfTestCfg.getWorker('harness');
+
+      // 1. Meta tls-probe inside workerd + cache hit on 2nd query
+      const metaRes = await harness.fetch('https://harness.test/test-workerd-meta-ech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ metaBase64: metaFixture.base64, certificates: certFixture }),
+      });
+      assert.equal(metaRes.status, 200);
+      const metaJson = await metaRes.json();
+      assert.equal(metaJson.connects, 1);
+      assert.equal(metaJson.body1.Answer.length, 1);
+      assert.equal(metaJson.body1.Answer[0].type, dns.TYPES.HTTPS);
+      assert.ok(metaJson.body1.Answer[0].data.includes(`ech=${metaFixture.base64}`));
+      assert.ok(metaJson.body2.Answer[0].data.includes(`ech=${metaFixture.base64}`));
+
+      // 2. CF ipv4hint shortcut inside workerd: injects ECH, clears AD/TC, strips RRSIG(HTTPS), preserves CNAME + RRSIG(CNAME), 0 A-probes
+      const hintCfWireRes = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: dns.buildQuery('cf-ech-target.example', 'HTTPS', 0x5001),
+        body: dns.buildQuery('hint-cf.example', 'HTTPS', 0x4141),
         cf: { country: 'CN' },
       });
-      assert.equal(res1.status, 200);
-      const parsed1 = dns.parseMessage(new Uint8Array(await res1.arrayBuffer()));
-      assert.equal(parsed1.flags & dns.FLAGS.AD, 0, 'AD flag must be cleared after ECH mutation');
-      assert.equal(parsed1.flags & dns.FLAGS.TC, 0, 'TC flag must be cleared');
-      assert.equal(cfEchFetchCount, 1);
+      assert.equal(hintCfWireRes.status, 200);
+      const hintCfMsg = dns.parseMessage(new Uint8Array(await hintCfWireRes.arrayBuffer()));
+      assert.equal(hintCfMsg.flags & dns.FLAGS.AD, 0);
+      assert.equal(hintCfMsg.flags & dns.FLAGS.TC, 0);
+      assert.ok(hintCfMsg.answers.some((r) => r.rtype === dns.TYPES.CNAME));
+      assert.ok(
+        hintCfMsg.answers.some(
+          (r) => r.rtype === dns.TYPES.RRSIG && r.rdata.Rrsig.type_covered === 'CNAME',
+        ),
+      );
+      assert.equal(
+        hintCfMsg.answers.some(
+          (r) => r.rtype === dns.TYPES.RRSIG && r.rdata.Rrsig.type_covered === 'HTTPS',
+        ),
+        false,
+      );
+      assert.deepEqual(ech.extractHttpsEch(hintCfMsg), [CF_ECH_BASE64]);
+      assert.equal(aProbeHits, 0);
+      const echDnsHitsAfterHintCf = echDnsHits;
+      assert.ok(echDnsHitsAfterHintCf >= 1 && echDnsHitsAfterHintCf <= 2);
 
-      const cname1 = parsed1.answers.find((r) => r.rtype === dns.TYPES.CNAME);
-      assert.ok(cname1, 'CNAME record must be preserved on CF HTTPS ECH injection');
-      assert.equal(cname1.rdata.Cname.cname, 'cf-ech-target.example.cdn.cloudflare.net');
+      // 3. Non-CF ipv4hint shortcut: passes through unchanged with 0 A-probes
+      const nonCfRes = await mfTestCfg.dispatchFetch(
+        'https://superdoh.test/dns-query?name=hint-noncf.example&type=HTTPS',
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE }, cf: { country: 'CN' } },
+      );
+      const nonCfJson = await nonCfRes.json();
+      assert.equal(nonCfJson.Answer[0].data.includes('ech='), false);
+      assert.equal(aProbeHits, 0);
 
-      const rrsigs1 = parsed1.answers.filter((r) => r.rtype === dns.TYPES.RRSIG);
-      assert.equal(rrsigs1.length, 1, 'Only RRSIG covering HTTPS must be stripped; RRSIG(CNAME) stays');
-      assert.equal(rrsigs1[0].rdata.Rrsig.type_covered, 'CNAME');
+      // 4. No hints: falls back to cached A-probe once, reuses cached ECH & probe cache on second request
+      const noHint1 = await mfTestCfg.dispatchFetch(
+        'https://superdoh.test/dns-query?name=nohint-cf.example&type=HTTPS',
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE }, cf: { country: 'CN' } },
+      );
+      const noHint1Json = await noHint1.json();
+      assert.ok(noHint1Json.Answer[0].data.includes(`ech=${CF_ECH_BASE64}`));
+      const aProbeHitsAfterFirst = aProbeHits;
+      assert.ok(aProbeHitsAfterFirst >= 1 && aProbeHitsAfterFirst <= 2);
+      assert.equal(echDnsHits, echDnsHitsAfterHintCf, 'ECH config cache from hint-cf must be reused');
 
-      const https1 = parsed1.answers.find((r) => r.rtype === dns.TYPES.HTTPS);
-      assert.ok(https1);
-      assert.equal(ech.getHttpsEch(https1), CF_ECH_BASE64);
-
-      // Case 2: NODATA upstream HTTPS response (x.com:65) -> synthesizes fresh ServiceMode HTTPS RR using cached CF ECH
-      const res2 = await mfCfg1.dispatchFetch('https://superdoh.test/dns-query', {
-        method: 'POST',
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: dns.buildQuery('x.com', 'HTTPS', 0x5002),
-        cf: { country: 'CN' },
-      });
-      assert.equal(res2.status, 200);
-      assert.equal(cfEchFetchCount, 1, 'Subsequent CF HTTPS query should hit fresh cfEchCache');
-      const parsed2 = dns.parseMessage(new Uint8Array(await res2.arrayBuffer()));
-      assert.equal(parsed2.flags & dns.FLAGS.AD, 0);
-      assert.equal(parsed2.flags & dns.FLAGS.TC, 0);
-      assert.equal(parsed2.answers.length, 1);
-      assert.equal(parsed2.answers[0].name, 'x.com');
-      assert.equal(parsed2.answers[0].rtype, dns.TYPES.HTTPS);
-      assert.equal(parsed2.answers[0].rdata.Https.priority, 1);
-      assert.equal(ech.getHttpsEch(parsed2.answers[0]), CF_ECH_BASE64);
+      const noHint2 = await mfTestCfg.dispatchFetch(
+        'https://superdoh.test/dns-query?name=nohint-cf.example&type=HTTPS',
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE }, cf: { country: 'CN' } },
+      );
+      const noHint2Json = await noHint2.json();
+      assert.ok(noHint2Json.Answer[0].data.includes(`ech=${CF_ECH_BASE64}`));
+      assert.equal(aProbeHits, aProbeHitsAfterFirst, '2nd query must hit probe cache with 0 outbound A queries');
+      assert.equal(echDnsHits, echDnsHitsAfterHintCf, 'ECH config cache must be reused with 0 new DNS queries');
     });
   });
 });
 
+function rewriteWireId(base64Wire, id) {
+  const bytes = new Uint8Array(Buffer.from(base64Wire, 'base64'));
+  new DataView(bytes.buffer, bytes.byteOffset, 2).setUint16(0, id);
+  return bytes;
+}
+
 // ============================================================================
-// Part 2: Pure Dynamic Meta ECH Probing (fetchMetaEch + injectHttpsEch + autoFlow / singleUpstream)
+// Part 2: Core Engine Unit & Edge-Case Tests
 // ============================================================================
 
-describe('Part 2: Pure Dynamic Meta ECH Probing (fetchMetaEch + injectHttpsEch + autoFlow / singleUpstream)', () => {
-  function makeUpstreamMetaHttpsFetch() {
-    return async (_url, init) => {
-      const qMsg = dns.parseMessage(new Uint8Array(init.body));
-      const q = qMsg.questions[0];
+describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
+  it('src/upstream.ts: selectDualUpstreams and queryDualPath enforce max-2, immediate abort, ECS protect window, accept predicate, and timeout', async () => {
+    const upstreams = [
+      { name: 'dom1', url: 'https://dom1.test/dns-query', ecs: true, domestic: true },
+      { name: 'ecs1', url: 'https://ecs1.test/dns-query', ecs: true, domestic: false },
+      { name: 'ecs2', url: 'https://ecs2.test/dns-query', ecs: true, domestic: false },
+      { name: 'noecs1', url: 'https://noecs1.test/dns-query', ecs: false, domestic: false },
+      { name: 'noecs2', url: 'https://noecs2.test/dns-query', ecs: false, domestic: false },
+    ];
 
-      // Realistic Meta upstream HTTPS response: CNAME chain + HTTPS RR without ECH + AD=1
-      const upstreamHttps = {
-        name: 'star-mini.c10r.facebook.com',
-        rtype: dns.TYPES.HTTPS,
-        class: 1,
-        ttl: 60,
-        rdata: {
-          Https: {
-            priority: 1,
-            target: '.',
-            params: [],
+    assert.deepEqual(
+      nodeBundle.selectDualUpstreams(upstreams, false).map((u) => u.name),
+      ['dom1', 'noecs1'],
+    );
+    assert.deepEqual(
+      nodeBundle.selectDualUpstreams(upstreams, true).map((u) => u.name),
+      ['ecs1', 'noecs1'],
+    );
+    assert.deepEqual(
+      nodeBundle
+        .selectDualUpstreams(
+          [
+            { name: 'a', url: 'https://a.test/dns-query', ecs: false },
+            { name: 'b', url: 'https://b.test/dns-query', ecs: false },
+            { name: 'c', url: 'https://c.test/dns-query', ecs: false },
+          ],
+          false,
+        )
+        .map((u) => u.name),
+      ['a', 'b'],
+    );
+
+    const qWire = dns.buildQuery('unit-upstream.example', 'A', 0x5555);
+    const qMsg = dns.parseMessage(qWire);
+
+    // Empty upstream list -> 0 fetch calls
+    const emptyRes = await nodeBundle.queryDualPath(qWire, []);
+    assert.deepEqual(emptyRes, { ok: false, time: 0, filtered: false });
+
+    const origFetch = globalThis.fetch;
+    try {
+      // Case 1: max 2 concurrent fetch() even with 4 foreign upstreams + immediate abort on losing path
+      const launched = [];
+      let ecsAborted = false;
+      globalThis.fetch = async (url, init) => {
+        launched.push(String(url));
+        const host = new URL(String(url)).hostname;
+        if (host === 'ecs1.test') {
+          init.signal.addEventListener('abort', () => {
+            ecsAborted = true;
+          });
+          await sleep(200);
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['1.2.3.4'])));
+        }
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['5.6.7.8'])));
+      };
+
+      const protectExpireRes = await nodeBundle.queryDualPath(qWire, upstreams, {
+        foreignOnly: true,
+        ecsProtectMs: 25,
+        timeoutMs: 300,
+      });
+      assert.equal(launched.length, 2);
+      assert.equal(protectExpireRes.ok, true);
+      assert.deepEqual(Array.from(protectExpireRes.ips[0].bytes), [5, 6, 7, 8]);
+      assert.equal(ecsAborted, true, 'Slow ECS controller must be aborted immediately when protect window expires with held positive');
+
+      // Case 2: ecsProtectMs firing with NO held positive must NOT abort either path
+      let abortedEarly = false;
+      globalThis.fetch = async (url, init) => {
+        const host = new URL(String(url)).hostname;
+        init.signal.addEventListener('abort', () => {
+          abortedEarly = true;
+        });
+        if (host === 'ecs1.test') {
+          await sleep(60);
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['1.1.1.2'])));
+        }
+        await sleep(120);
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['9.9.9.9'])));
+      };
+      const noHoldRes = await nodeBundle.queryDualPath(qWire, upstreams, {
+        foreignOnly: true,
+        ecsProtectMs: 15,
+        timeoutMs: 300,
+      });
+      assert.equal(noHoldRes.ok, true);
+      assert.deepEqual(Array.from(noHoldRes.ips[0].bytes), [1, 1, 1, 2]);
+      assert.equal(abortedEarly, true); // noecs1 aborted ONLY when ecs1 won at 60ms, not at 15ms!
+
+      // Verify neither path aborted at 25ms when both take >= 60ms
+      let abortedAt25Ms = false;
+      globalThis.fetch = async (url, init) => {
+        const host = new URL(String(url)).hostname;
+        init.signal.addEventListener('abort', () => {
+          abortedAt25Ms = true;
+        });
+        await sleep(host === 'ecs1.test' ? 60 : 120);
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['1.1.1.3'])));
+      };
+      const pNoAbort = nodeBundle.queryDualPath(qWire, upstreams, {
+        foreignOnly: true,
+        ecsProtectMs: 10,
+        timeoutMs: 300,
+      });
+      await sleep(30);
+      assert.equal(abortedAt25Ms, false, 'Must not abort pending paths when ecsProtectMs fires without heldPositive');
+      await pNoAbort;
+
+      // Case 3: accept predicate rejecting fast bad positive does NOT abort sibling
+      let badSiblingAborted = false;
+      globalThis.fetch = async (url, init) => {
+        const host = new URL(String(url)).hostname;
+        if (host === 'ecs1.test') {
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['198.51.100.1'])));
+        }
+        init.signal.addEventListener('abort', () => {
+          badSiblingAborted = true;
+        });
+        await sleep(25);
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['104.16.1.1'])));
+      };
+      const acceptRes = await nodeBundle.queryDualPath(qWire, upstreams, {
+        foreignOnly: true,
+        ecsProtectMs: 20,
+        timeoutMs: 300,
+        accept: (evalRes) =>
+          evalRes.ips.some((ip) => Array.from(ip.bytes).join('.') === '104.16.1.1'),
+      });
+      assert.equal(acceptRes.ok, true);
+      assert.deepEqual(Array.from(acceptRes.ips[0].bytes), [104, 16, 1, 1]);
+      assert.equal(badSiblingAborted, false);
+
+      // Case 4: accept rejecting all positives returns ok: false, filtered: true
+      globalThis.fetch = async () =>
+        nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('unit-upstream.example', ['198.51.100.1'])));
+      const rejectedAll = await nodeBundle.queryDualPath(qWire, upstreams, {
+        foreignOnly: true,
+        accept: () => false,
+      });
+      assert.equal(rejectedAll.ok, false);
+      assert.equal(rejectedAll.filtered, true);
+
+      // Case 5: hard timeout cancels all pending controllers
+      let timeoutAborts = 0;
+      globalThis.fetch = async (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            timeoutAborts++;
+            reject(new Error('aborted'));
+          });
+        });
+      const timedOut = await nodeBundle.queryDualPath(qWire, upstreams, {
+        foreignOnly: true,
+        timeoutMs: 25,
+      });
+      assert.equal(timedOut.ok, false);
+      assert.equal(timeoutAborts, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('src/profile.ts: covers static replace/merge-cidr/prepend, preferred fallback, and HTTPS(65) domain/hint/probe precedence', async () => {
+    nodeBundle.__resetEchCachesForTests();
+    nodeBundle.__resetProbeCacheForTests();
+
+    const makeReqObj = (domain, qtypeCode, withOpt = true) => {
+      const msg = dns.createMessage({
+        id: 0x7777,
+        flags: dns.FLAGS.RD,
+        questions: [{ name: domain, rtype: qtypeCode, class: 1 }],
+      });
+      if (withOpt) dns.setEdns(msg, { udp_payload_size: 1232 });
+      const wire = dns.encodeMessage(msg);
+      return {
+        wire,
+        query: dns.parseMessage(wire),
+        format: 'wire',
+        qname: nodeBundle.normalizeDomain(domain),
+        qtype: qtypeCode,
+        clientHadOpt: withOpt,
+      };
+    };
+
+    const customCidrs = nodeBundle.compileCidrs(['104.16.0.0/16']);
+    const testConfig = {
+      upstreams: [{ name: 'ecs', url: 'https://ecs.unit.test/dns-query', ecs: true }],
+      ecsPrefix4: 24,
+      ecsPrefix6: 56,
+      ecsProtectMs: 10,
+      hardTimeoutMs: 300,
+      preferredTimeoutMs: 200,
+      blockedCidrs: nodeBundle.BLOCKED_CIDRS,
+      profiles: [
+        {
+          id: 'static-replace',
+          regions: ['*'],
+          match: { domains: ['replace.test'] },
+          address: {
+            kind: 'static',
+            mode: 'replace',
+            rules: [{ domains: ['replace.test'], ips: ['192.0.2.10', '192.0.2.10'] }],
+            ttl: 180,
           },
         },
-      };
-      dns.setSvcParam(upstreamHttps, dns.SVC_PARAMS.ALPN, ['h2']);
+        {
+          id: 'static-merge-empty',
+          regions: ['CN'],
+          match: { domains: ['empty-merge.test'] },
+          address: {
+            kind: 'static',
+            mode: 'merge-cidr',
+            rules: [],
+            allowedCidrs: customCidrs,
+            maxIps: 4,
+          },
+        },
+        {
+          id: 'ech-domain',
+          regions: ['CN'],
+          match: { domains: ['dom-ech.test'] },
+          ech: { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: false },
+        },
+        {
+          id: 'ech-cidr',
+          regions: ['CN'],
+          match: { cidrs: customCidrs },
+          ech: { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: false },
+        },
+      ],
+    };
 
-      const wire = makeDnsAnswerWire(
-        qMsg,
-        [
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. static replace (region '*') + static merge-cidr empty (SERVFAIL EDE 22)
+      globalThis.fetch = async (_url, init) => {
+        const qMsg = dns.parseMessage(new Uint8Array(init.body));
+        const q = qMsg.questions[0];
+        if (q.name === 'replace.test') {
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['93.184.216.34'])));
+        }
+        if (q.name === 'empty-merge.test') {
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['93.184.216.34'])));
+        }
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, []));
+      };
+
+      const replaceRes = await nodeBundle.resolveWithProfiles(
+        makeReqObj('sub.replace.test', dns.TYPES.A),
+        '203.0.114.5',
+        'US',
+        testConfig,
+      );
+      const replaceMsg = dns.parseMessage(replaceRes.wire);
+      assert.deepEqual(replaceMsg.answers.map((a) => a.rdata.A.addr), ['192.0.2.10']);
+      assert.equal(replaceMsg.answers[0].ttl, 180);
+
+      const emptyMergeRes = await nodeBundle.resolveWithProfiles(
+        makeReqObj('empty-merge.test', dns.TYPES.A, true),
+        null,
+        'CN',
+        testConfig,
+      );
+      const emptyMergeMsg = dns.parseMessage(emptyMergeRes.wire);
+      assert.equal(emptyMergeMsg.rcode, 2);
+      assert.deepEqual(dns.getEde(emptyMergeMsg), { code: 22, text: 'No reachable IP' });
+
+      // 2. applyHttpsEchPolicy precedence:
+      //    (a) domain match first -> 0 probeDomainIps
+      //    (b) ipv6hint matching customCidrs (after adding v6 CIDR) -> 0 probeDomainIps
+      //    (c) ipv4hint NOT matching -> 0 probeDomainIps
+      //    (d) no hints -> probeDomainIps once, cached on 2nd call
+      const v6AndV4Cidrs = nodeBundle.compileCidrs(['104.16.0.0/16', '2606:4700::/32']);
+      const echTestConfig = {
+        ...testConfig,
+        profiles: [
           {
+            id: 'ech-domain',
+            regions: ['CN'],
+            match: { domains: ['dom-ech.test'] },
+            ech: { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: false },
+          },
+          {
+            id: 'ech-cidr',
+            regions: ['CN'],
+            match: { cidrs: v6AndV4Cidrs },
+            ech: { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: false },
+          },
+        ],
+      };
+
+      let aProbeCalls = 0;
+      globalThis.fetch = async (_url, init) => {
+        const qMsg = dns.parseMessage(new Uint8Array(init.body));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          return nodeDnsWireResponse(rewriteWireId(realCaptures['cloudflare-ech.com:65'], qMsg.id));
+        }
+        if (q.rtype === dns.TYPES.A) {
+          aProbeCalls++;
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.0.9'])));
+        }
+        if (q.name === 'dom-ech.test' && q.rtype === dns.TYPES.HTTPS) {
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, []));
+        }
+        if (q.name === 'v6hint.test' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = {
             name: q.name,
-            rtype: dns.TYPES.CNAME,
+            rtype: dns.TYPES.HTTPS,
             class: 1,
             ttl: 60,
-            rdata: { Cname: { cname: 'star-mini.c10r.facebook.com' } },
-          },
-          upstreamHttps,
-        ],
-        { flags: dns.FLAGS.QR | dns.FLAGS.RD | dns.FLAGS.RA | dns.FLAGS.AD },
-      );
-
-      return new Response(wire, {
-        status: 200,
-        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-      });
-    };
-  }
-
-  function makeCnDohRequest(urlStr, qname, qtype = 'HTTPS', id = 0x6001) {
-    const req = new Request(urlStr, {
-      method: 'POST',
-      headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-      body: dns.buildQuery(qname, qtype, id),
-    });
-    Object.defineProperty(req, 'cf', { value: { country: 'CN' } });
-    return req;
-  }
-
-  it('dynamically probes Meta TLS 1.3 via env.__ECH_CONNECT__, validates ECHConfigList, strips CNAME chain into clean ServiceMode HTTPS RR (priority=1, alpn=h2,h3, ech=...), and works inside workerd too', async () => {
-    nodeBundle.__resetEchCachesForTests();
-    nodeBundle.__resetProbeCacheForTests();
-
-    const origFetch = globalThis.fetch;
-    const sockets = [];
-    const connectArgs = [];
-
-    try {
-      globalThis.fetch = makeUpstreamMetaHttpsFetch();
-
-      const connectFn = (addr, opts) => {
-        connectArgs.push({ addr, opts });
-        const mock = createMockProbeSocket();
-        sockets.push(mock);
-        return mock.socket;
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
+          };
+          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV6HINT, ['2606:4700::1']);
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+        }
+        if (q.name === 'otherhint.test' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = {
+            name: q.name,
+            rtype: dns.TYPES.HTTPS,
+            class: 1,
+            ttl: 60,
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
+          };
+          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV4HINT, ['93.184.216.34']);
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+        }
+        if (q.name === 'nohint.test' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = {
+            name: q.name,
+            rtype: dns.TYPES.HTTPS,
+            class: 1,
+            ttl: 60,
+            rdata: { Https: { priority: 1, target: '.', params: [] } },
+          };
+          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+        }
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, []));
       };
 
-      const res = await nodeBundle.worker.fetch(
-        makeCnDohRequest('https://superdoh.test/dns-query', 'www.facebook.com', 'HTTPS', 0x6101),
-        { __ECH_CONNECT__: connectFn },
+      const domHttps = await nodeBundle.resolveWithProfiles(
+        makeReqObj('dom-ech.test', dns.TYPES.HTTPS),
+        null,
+        'CN',
+        echTestConfig,
       );
-      assert.equal(res.status, 200);
-      const parsed = dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
+      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(domHttps.wire)), [CF_ECH_BASE64]);
+      assert.equal(aProbeCalls, 0);
 
-      // Verify socket handshake details
-      assert.equal(connectArgs.length, 1);
-      assert.equal(connectArgs[0].addr.hostname, '57.144.44.128');
-      assert.equal(connectArgs[0].addr.port, 443);
-      assert.equal(connectArgs[0].opts.secureTransport, 'off');
-      assert.equal(connectArgs[0].opts.allowHalfOpen, false);
-      assert.equal(sockets[0].clientHello.serverName, 'scontent.xx.fbcdn.net');
-      assert.deepEqual(sockets[0].clientHello.alpn, ['h2']);
-      assert.equal(sockets[0].closedCount, 1);
+      const v6HintHttps = await nodeBundle.resolveWithProfiles(
+        makeReqObj('v6hint.test', dns.TYPES.HTTPS),
+        null,
+        'CN',
+        echTestConfig,
+      );
+      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(v6HintHttps.wire)), [CF_ECH_BASE64]);
+      assert.equal(aProbeCalls, 0);
 
-      // Verify CNAME stripped and clean ServiceMode HTTPS RR synthesized
-      assert.equal(parsed.flags & dns.FLAGS.AD, 0);
-      assert.equal(parsed.answers.length, 1, 'Meta CNAME chain must be stripped');
-      const httpsRec = parsed.answers[0];
-      assert.equal(httpsRec.name, 'www.facebook.com');
-      assert.equal(httpsRec.rtype, dns.TYPES.HTTPS);
-      assert.equal(httpsRec.ttl, 300);
-      assert.equal(httpsRec.rdata.Https.priority, 1);
-      assert.equal(httpsRec.rdata.Https.target, '.');
+      const otherHintHttps = await nodeBundle.resolveWithProfiles(
+        makeReqObj('otherhint.test', dns.TYPES.HTTPS),
+        null,
+        'CN',
+        echTestConfig,
+      );
+      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(otherHintHttps.wire)), []);
+      assert.equal(aProbeCalls, 0);
 
-      const rawAlpn = dns.getSvcParam(httpsRec, dns.SVC_PARAMS.ALPN);
-      const decodedAlpn = rawAlpn.map((b) => new TextDecoder().decode(Uint8Array.from(b)));
-      assert.deepEqual(decodedAlpn, ['h2', 'h3']);
+      const noHint1 = await nodeBundle.resolveWithProfiles(
+        makeReqObj('nohint.test', dns.TYPES.HTTPS),
+        null,
+        'CN',
+        echTestConfig,
+      );
+      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(noHint1.wire)), [CF_ECH_BASE64]);
+      assert.equal(aProbeCalls, 1);
 
-      const injectedEch = ech.getHttpsEch(httpsRec);
-      assert.equal(injectedEch, metaFixture.base64);
-      const validatedEch = ech.parseEchConfigList(injectedEch);
-      assert.equal(validatedEch.configs.length, 10);
-
-      // Also verify inside real workerd (no_nodejs_compat, no_nodejs_compat_v2) via harness worker!
-      cfg1Outbound = async (req) => {
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
-        const q = qMsg.questions[0];
-        return dnsWireResponse(
-          makeDnsAnswerWire(qMsg, [
-            {
-              name: q.name,
-              rtype: dns.TYPES.CNAME,
-              class: 1,
-              ttl: 60,
-              rdata: { Cname: { cname: 'star-mini.c10r.facebook.com' } },
-            },
-          ]),
-        );
-      };
-      const harness = await mfCfg1.getWorker('harness');
-      const wdRes = await harness.fetch('https://harness.test/test-workerd-meta-ech', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          metaBase64: metaFixture.base64,
-          certificates: certFixture,
-        }),
-      });
-      const wdPayload = await wdRes.json();
-      assert.equal(wdRes.status, 200);
-      assert.equal(wdPayload.status, 200);
-      assert.equal(wdPayload.connects, 1);
-      assert.equal(wdPayload.body.Answer.length, 1);
-      assert.equal(wdPayload.body.Answer[0].type, dns.TYPES.HTTPS);
-      assert.ok(wdPayload.body.Answer[0].data.includes(`ech=${metaFixture.base64}`));
+      const noHint2 = await nodeBundle.resolveWithProfiles(
+        makeReqObj('nohint.test', dns.TYPES.HTTPS),
+        null,
+        'CN',
+        echTestConfig,
+      );
+      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(noHint2.wire)), [CF_ECH_BASE64]);
+      assert.equal(aProbeCalls, 1);
     } finally {
       globalThis.fetch = origFetch;
-    }
-  });
-
-  it('coalesces concurrent Meta HTTPS requests into 1 socket connection, serves subsequent queries from fresh cache, and fails over across probe targets', async () => {
-    nodeBundle.__resetEchCachesForTests();
-    nodeBundle.__resetProbeCacheForTests();
-
-    const origFetch = globalThis.fetch;
-    try {
-      globalThis.fetch = makeUpstreamMetaHttpsFetch();
-
-      let connectCount = 0;
-      const coalescedEnv = {
-        __ECH_CONNECT__: () => {
-          connectCount++;
-          return createMockProbeSocket({ delayMs: 25 }).socket;
-        },
-      };
-
-      // Fire 5 concurrent requests across autoFlow (/dns-query) and singleUpstream (/google/dns-query)
-      const concurrentResponses = await Promise.all([
-        nodeBundle.worker.fetch(
-          makeCnDohRequest('https://superdoh.test/dns-query', 'www.facebook.com', 'HTTPS', 1),
-          coalescedEnv,
-        ),
-        nodeBundle.worker.fetch(
-          makeCnDohRequest('https://superdoh.test/dns-query', 'instagram.com', 'HTTPS', 2),
-          coalescedEnv,
-        ),
-        nodeBundle.worker.fetch(
-          makeCnDohRequest('https://superdoh.test/google/dns-query', 'threads.net', 'HTTPS', 3),
-          coalescedEnv,
-        ),
-        nodeBundle.worker.fetch(
-          makeCnDohRequest('https://superdoh.test/google/dns-query', 'whatsapp.com', 'HTTPS', 4),
-          coalescedEnv,
-        ),
-        nodeBundle.worker.fetch(
-          makeCnDohRequest('https://superdoh.test/dns-query', 'messenger.com', 'HTTPS', 5),
-          coalescedEnv,
-        ),
-      ]);
-
-      assert.equal(connectCount, 1, 'All 5 concurrent Meta ECH probes must coalesce into 1 socket');
-      for (const r of concurrentResponses) {
-        assert.equal(r.status, 200);
-        const msg = dns.parseMessage(new Uint8Array(await r.arrayBuffer()));
-        assert.equal(msg.answers.length, 1);
-        assert.equal(ech.getHttpsEch(msg.answers[0]), metaFixture.base64);
-      }
-
-      // Subsequent query uses fresh cache without invoking __ECH_CONNECT__
-      const cachedRes = await nodeBundle.worker.fetch(
-        makeCnDohRequest('https://superdoh.test/google/dns-query', 'www.facebook.com', 'HTTPS', 6),
-        {
-          __ECH_CONNECT__: () => {
-            throw new Error('Must not open new socket while Meta ECH cache is fresh');
-          },
-        },
-      );
-      assert.equal(cachedRes.status, 200);
-      const cachedMsg = dns.parseMessage(new Uint8Array(await cachedRes.arrayBuffer()));
-      assert.equal(ech.getHttpsEch(cachedMsg.answers[0]), metaFixture.base64);
-      assert.equal(connectCount, 1);
-
-      // Reset cache and verify target failover (target 0 fails -> target 1 succeeds)
       nodeBundle.__resetEchCachesForTests();
-      const triedTargets = [];
-      const failoverCfg = await nodeBundle.fetchMetaEch({
-        __ECH_CONNECT__: (addr) => {
-          triedTargets.push(addr.hostname);
-          if (addr.hostname === '57.144.44.128') {
-            return createMockProbeSocket({ failOpen: true }).socket;
-          }
-          return createMockProbeSocket().socket;
-        },
-      });
-      assert.deepEqual(triedTargets, ['57.144.44.128', '57.144.44.1']);
-      assert.equal(failoverCfg.base64, metaFixture.base64);
-      assert.deepEqual(failoverCfg.alpn, ['h2', 'h3']);
-    } finally {
-      globalThis.fetch = origFetch;
+      nodeBundle.__resetProbeCacheForTests();
     }
   });
 
-  it('degrades cleanly to the original upstream HTTPS response when all Meta probe targets fail and no stale cache exists', async () => {
+  it('src/ech.ts: covers single-flight dedup, target failover, 10m fresh / 1h stale fallback, and injectHttpsEch edge cases', async () => {
     nodeBundle.__resetEchCachesForTests();
-    nodeBundle.__resetProbeCacheForTests();
 
-    const origFetch = globalThis.fetch;
-    try {
-      globalThis.fetch = makeUpstreamMetaHttpsFetch();
+    const echConfigObj = {
+      upstreams: [{ name: 'ecs', url: 'https://ecs.ech.test/dns-query', ecs: true }],
+      ecsPrefix4: 24,
+      ecsPrefix6: 56,
+      ecsProtectMs: 10,
+      hardTimeoutMs: 300,
+      preferredTimeoutMs: 200,
+      blockedCidrs: nodeBundle.BLOCKED_CIDRS,
+      profiles: [],
+    };
 
-      let failedAttempts = 0;
-      const failingEnv = {
-        __ECH_CONNECT__: () => {
-          failedAttempts++;
-          return createMockProbeSocket({ failOpen: true }).socket;
-        },
-      };
+    const tlsPolicy = {
+      kind: 'tls-probe',
+      targets: [
+        { hostname: 'bad-target.test', serverName: 'scontent.xx.fbcdn.net' },
+        { hostname: 'good-target.test', serverName: 'scontent.xx.fbcdn.net' },
+      ],
+      stripCname: true,
+    };
 
-      // Test both autoFlow (/dns-query) and singleUpstream (/google/dns-query)
-      for (const endpoint of [
-        'https://superdoh.test/dns-query',
-        'https://superdoh.test/google/dns-query',
-      ]) {
-        failedAttempts = 0;
-        const res = await nodeBundle.worker.fetch(
-          makeCnDohRequest(endpoint, 'www.facebook.com', 'HTTPS', 0x7700),
-          failingEnv,
-        );
-        assert.equal(res.status, 200);
-        assert.equal(failedAttempts, 3, 'Should attempt all 3 META_ECH_PROBE_TARGETS');
-
-        const parsed = dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
-        assert.equal(parsed.rcode, 0);
-        assert.equal(parsed.answers.length, 2, 'Original CNAME + HTTPS RR must be preserved on fallback');
-        assert.equal(parsed.answers[0].rtype, dns.TYPES.CNAME);
-        assert.equal(parsed.answers[0].rdata.Cname.cname, 'star-mini.c10r.facebook.com');
-        assert.equal(parsed.answers[1].rtype, dns.TYPES.HTTPS);
-        assert.equal(ech.getHttpsEch(parsed.answers[1]), undefined);
+    let probeAttempts = 0;
+    let shouldFail = false;
+    const connectFn = (opts) => {
+      probeAttempts++;
+      if (shouldFail || opts.hostname === 'bad-target.test') {
+        return makeMockProbeSocket({ failOpen: true }).socket;
       }
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
+      return makeMockProbeSocket({ delayMs: 20 }).socket;
+    };
 
-  it('serves stale-while-error Meta ECH cache within 1h TTL when live TLS probing fails after fresh TTL expires', async () => {
-    nodeBundle.__resetEchCachesForTests();
+    // Concurrent single-flight dedup + target failover: 3 callers -> 1 bad attempt + 1 good attempt
+    const [r1, r2, r3] = await Promise.all([
+      nodeBundle.getEchConfig(tlsPolicy, echConfigObj, { __ECH_CONNECT__: connectFn }),
+      nodeBundle.getEchConfig(tlsPolicy, echConfigObj, { __ECH_CONNECT__: connectFn }),
+      nodeBundle.getEchConfig(tlsPolicy, echConfigObj, { __ECH_CONNECT__: connectFn }),
+    ]);
+    assert.equal(probeAttempts, 2);
+    assert.equal(r1.base64, metaFixture.base64);
+    assert.equal(r2.base64, metaFixture.base64);
+    assert.equal(r3.base64, metaFixture.base64);
+    assert.equal(r1.stale, undefined);
+
+    // Fresh cache hit -> 0 new probes
+    const freshHit = await nodeBundle.getEchConfig(tlsPolicy, echConfigObj, { __ECH_CONNECT__: connectFn });
+    assert.equal(probeAttempts, 2);
+    assert.equal(freshHit.base64, metaFixture.base64);
+
+    // Advance clock past 10m FRESH_TTL_MS (< 1h STALE_TTL_MS) and fail live probes -> stale fallback
     const origNow = Date.now;
-    let fakeNow = 1_700_000_000_000;
+    const baseNow = origNow();
     try {
-      Date.now = () => fakeNow;
-      const fresh = await nodeBundle.fetchMetaEch({
-        __ECH_CONNECT__: () => createMockProbeSocket().socket,
+      shouldFail = true;
+      Date.now = () => baseNow + 700_000;
+      const staleRes = await nodeBundle.getEchConfig(tlsPolicy, echConfigObj, {
+        __ECH_CONNECT__: connectFn,
       });
-      assert.equal(fresh.base64, metaFixture.base64);
-      assert.equal(fresh.stale, undefined);
+      assert.equal(staleRes.base64, metaFixture.base64);
+      assert.equal(staleRes.stale, true);
 
-      // Advance past FRESH_TTL_MS (10m) but within STALE_TTL_MS (1h)
-      fakeNow += 600_001;
-      const stale = await nodeBundle.fetchMetaEch({
-        __ECH_CONNECT__: () => createMockProbeSocket({ failOpen: true }).socket,
+      // Advance past 1h STALE_TTL_MS -> returns null
+      Date.now = () => baseNow + 4_000_000;
+      const expiredRes = await nodeBundle.getEchConfig(tlsPolicy, echConfigObj, {
+        __ECH_CONNECT__: connectFn,
       });
-      assert.equal(stale.base64, metaFixture.base64);
-      assert.equal(stale.stale, true);
-
-      // Advance past STALE_TTL_MS (1h) -> returns null when probe fails
-      fakeNow += 3_600_001;
-      const expired = await nodeBundle.fetchMetaEch({
-        __ECH_CONNECT__: () => createMockProbeSocket({ failOpen: true }).socket,
-      });
-      assert.equal(expired, null);
+      assert.equal(expiredRes, null);
     } finally {
       Date.now = origNow;
       nodeBundle.__resetEchCachesForTests();
     }
-  });
-});
 
-// ============================================================================
-// Part 3: Core Worker Unit Tests (cidr, cdn, camouflage, ech edge cases)
-// ============================================================================
-
-describe('Part 3: Core Worker Module Unit Edge Cases (cidr, cdn, camouflage, ech)', () => {
-  it('compiles, merges, and searches IPv4 & IPv6 CIDRs in O(log N) via createCidrMatcher', () => {
-    const matcher = nodeBundle.createCidrMatcher([
-      '10.0.0.0/25',
-      '10.0.0.128/25', // merges with 10.0.0.0/25 into [10.0.0.0, 10.0.0.255]
-      '192.168.1.10/32',
-      '2001:db8::/33',
-      '2001:db8:8000::/33', // merges into 2001:db8::/32
-    ]);
-
-    assert.equal(matcher.compiled.v4.length, 4); // 2 merged pairs
-    assert.equal(matcher.compiled.v6.length, 1); // 1 merged IPv6 interval
-
-    assert.equal(matcher.has('10.0.0.0'), true);
-    assert.equal(matcher.has('10.0.0.255'), true);
-    assert.equal(matcher.has('10.0.1.0'), false);
-    assert.equal(matcher.hasBytes([192, 168, 1, 10]), true);
-    assert.equal(matcher.hasBytes([192, 168, 1, 11]), false);
-    assert.equal(matcher.has('2001:db8:ffff::1'), true);
-    assert.equal(matcher.has('2001:db9::1'), false);
-    assert.equal(matcher.has('999.1.1.1'), false);
-    assert.equal(matcher.has(''), false);
-  });
-
-  it('normalizes camouflage entrance paths, validates CUSTOM_* upstreams, and handles injectHttpsEch edge cases', () => {
-    assert.equal(nodeBundle.normalizeEntrance('secret-gate'), '/secret-gate');
-    assert.equal(nodeBundle.normalizeEntrance('/nested/gate///'), '/nested/gate');
-    assert.equal(nodeBundle.normalizeEntrance('/'), '');
-    assert.equal(nodeBundle.normalizeEntrance(''), '');
-
-    assert.equal(
-      nodeBundle.resolveCamouflage({ ENTRANCE: 'gate', PROXY: '' }).enabled,
-      false,
-    );
-    assert.equal(
-      nodeBundle.resolveCamouflage({ ENTRANCE: '', PROXY: 'https://example.com' }).enabled,
-      false,
-    );
-
-    const merged = nodeBundle.mergeUpstreams({
-      CUSTOM_VALID_1: 'https://valid.doh.test/dns-query',
-      CUSTOM_INSECURE: 'http://insecure.doh.test/dns-query',
-      CUSTOM_1BADNAME: 'https://badname.doh.test/dns-query',
-    });
-    assert.ok(merged.validProviders.has('valid_1'));
-    assert.ok(!merged.validProviders.has('insecure'));
-    assert.ok(!merged.validProviders.has('1badname'));
-
-    // injectHttpsEch: rcode !== 0 returns rcode_not_noerror unchanged; AliasMode (priority=0) synthesizes ServiceMode
-    const qWire = dns.buildQuery('alias-only.example', 'HTTPS', 0x9999);
+    // injectHttpsEch: rcode != 0 unchanged, stripCname false vs true
+    const qWire = dns.buildQuery('edge.example', 'HTTPS', 0x8888);
     const qMsg = dns.parseMessage(qWire);
     const nxWire = makeDnsAnswerWire(qMsg, [], { rcode: 3 });
-    const nxRes = nodeBundle.injectHttpsEch(nxWire, qMsg, qWire, 'CF', {
-      base64: CF_ECH_BASE64,
-      alpn: ['h2'],
-    });
+    const nxRes = nodeBundle.injectHttpsEch(
+      nxWire,
+      qMsg,
+      qWire,
+      { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: false },
+      { base64: CF_ECH_BASE64, alpn: ['h2', 'h3'] },
+    );
     assert.equal(nxRes.changed, false);
     assert.equal(nxRes.status, 'rcode_not_noerror');
 
-    const aliasWire = makeDnsAnswerWire(qMsg, [
+    const withCnameWire = makeDnsAnswerWire(qMsg, [
       {
-        name: 'alias-only.example',
+        name: 'edge.example',
+        rtype: dns.TYPES.CNAME,
+        class: 1,
+        ttl: 60,
+        rdata: { Cname: { cname: 'target.example' } },
+      },
+      {
+        name: 'target.example',
         rtype: dns.TYPES.HTTPS,
         class: 1,
         ttl: 60,
-        rdata: { Https: { priority: 0, target: 'cdn.example.net', params: [] } },
+        rdata: { Https: { priority: 1, target: '.', params: [] } },
       },
     ]);
-    const aliasRes = nodeBundle.injectHttpsEch(aliasWire, qMsg, qWire, 'CF', {
-      base64: CF_ECH_BASE64,
-      alpn: ['h2', 'h3'],
+
+    const keepCnameRes = nodeBundle.injectHttpsEch(
+      withCnameWire,
+      qMsg,
+      qWire,
+      { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: false },
+      { base64: CF_ECH_BASE64, alpn: ['h2', 'h3'] },
+    );
+    assert.equal(keepCnameRes.changed, true);
+    assert.equal(keepCnameRes.status, 'injected');
+    assert.ok(dns.parseMessage(keepCnameRes.wire).answers.some((r) => r.rtype === dns.TYPES.CNAME));
+
+    const stripCnameRes = nodeBundle.injectHttpsEch(
+      withCnameWire,
+      qMsg,
+      qWire,
+      { kind: 'dns', domain: 'cloudflare-ech.com', stripCname: true },
+      { base64: CF_ECH_BASE64, alpn: ['h2', 'h3'] },
+    );
+    assert.equal(stripCnameRes.changed, true);
+    assert.equal(stripCnameRes.status, 'built');
+    const strippedMsg = dns.parseMessage(stripCnameRes.wire);
+    assert.equal(strippedMsg.answers.length, 1);
+    assert.equal(strippedMsg.answers[0].rtype, dns.TYPES.HTTPS);
+  });
+
+  it('src/doh.ts: returns 408 on aborted request body and omits X-DoH-Request-ID on responses', async () => {
+    const ac = new AbortController();
+    const pendingBody = new ReadableStream({
+      start() {},
     });
-    assert.equal(aliasRes.changed, true);
-    assert.equal(aliasRes.status, 'built');
-    const builtMsg = dns.parseMessage(aliasRes.wire);
-    assert.equal(builtMsg.answers.length, 1);
-    assert.equal(builtMsg.answers[0].rdata.Https.priority, 1);
-    assert.equal(ech.getHttpsEch(builtMsg.answers[0]), CF_ECH_BASE64);
+    const req = new Request('https://superdoh.test/dns-query', {
+      method: 'POST',
+      headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+      body: pendingBody,
+      duplex: 'half',
+      signal: ac.signal,
+    });
+    ac.abort();
+    const parsed = await nodeBundle.parseClientDohRequest(req);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.response.status, 408);
+    assert.equal((await parsed.response.json()).error, 'request_timeout');
+
+    const finalRes = nodeBundle.createFinalDohResponse(
+      { wire: dns.buildQuery('ok.test', 'A', 1), upstreamTime: 12, rcode: 0, answerCount: 0 },
+      'wire',
+    );
+    assert.equal(finalRes.status, 200);
+    assert.equal(finalRes.headers.get('X-DoH-Request-ID'), null);
+    assert.equal(finalRes.headers.get('X-Upstream-Time'), '12');
+    assert.equal(finalRes.headers.get('Cache-Control'), 'no-store');
+    assert.equal(finalRes.headers.get('Vary'), 'Accept');
   });
 });

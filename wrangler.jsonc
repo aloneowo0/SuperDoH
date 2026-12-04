@@ -3,8 +3,9 @@
   "name": "super-doh",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-19",
+  "compatibility_flags": ["no_nodejs_compat", "no_nodejs_compat_v2"],
   "build": {
-    "command": "npm run build"
+    "command": "npm run build:packages"
   },
   "observability": {
     "enabled": true,

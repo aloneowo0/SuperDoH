@@ -1,27 +1,12 @@
 /**
- * High-performance lazy CIDR matcher for IPv4 and IPv6 ranges.
- * Defers interval compilation until the first lookup so cold starts incur 0 ms cost.
+ * Compact precompiled CIDR interval compiler and binary-search matcher for IPv4 and IPv6.
  */
 
+import type { CompiledCidrs, Ipv6Interval } from './types.js';
+
+export type { CompiledCidrs, Ipv6Interval } from './types.js';
+
 const MAX_IPV6 = (1n << 128n) - 1n;
-
-export interface Ipv6Range {
-  readonly start: bigint;
-  readonly end: bigint;
-}
-
-export interface CompiledCidrs {
-  /** Sorted, merged disjoint `[start, end]` uint32 pairs (`v4[2*i] = start`, `v4[2*i + 1] = end`). */
-  readonly v4: Uint32Array;
-  /** Sorted, merged disjoint `[start, end]` 128-bit bigint intervals. */
-  readonly v6: readonly Ipv6Range[];
-}
-
-export interface CidrMatcher {
-  has(ip: string): boolean;
-  hasBytes(bytes: readonly number[] | Uint8Array): boolean;
-  readonly compiled: CompiledCidrs;
-}
 
 /** Convert 4 raw IPv4 network-order bytes into an unsigned 32-bit integer. */
 export function ipv4BytesToUint32(bytes: readonly number[] | Uint8Array): number {
@@ -271,7 +256,7 @@ export function compileCidrs(cidrList: readonly string[]): CompiledCidrs {
     }
   }
 
-  let v6: Ipv6Range[];
+  let v6: Ipv6Interval[];
   if (rawV6.length === 0) {
     v6 = [];
   } else {
@@ -286,27 +271,30 @@ export function compileCidrs(cidrList: readonly string[]): CompiledCidrs {
       if (next.start <= curEnd + 1n) {
         if (next.end > curEnd) curEnd = next.end;
       } else {
-        v6.push({ start: curStart, end: curEnd });
+        v6.push([curStart, curEnd]);
         curStart = next.start;
         curEnd = next.end;
       }
     }
-    v6.push({ start: curStart, end: curEnd });
+    v6.push([curStart, curEnd]);
   }
 
   return { v4, v6 };
 }
 
-function searchIpv4(v4: Uint32Array, ipNum: number): boolean {
+/** Binary search an unsigned 32-bit IPv4 integer over sorted disjoint `[start, end]` pairs. */
+export function matchIpv4Uint32(ipNum: number, v4: Uint32Array): boolean {
+  if (v4.length < 2) return false;
+  const target = ipNum >>> 0;
   let lo = 0;
   let hi = (v4.length >>> 1) - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const base = mid << 1;
     const start = v4[base]!;
-    if (ipNum < start) {
+    if (target < start) {
       hi = mid - 1;
-    } else if (ipNum > v4[base + 1]!) {
+    } else if (target > v4[base + 1]!) {
       lo = mid + 1;
     } else {
       return true;
@@ -315,15 +303,17 @@ function searchIpv4(v4: Uint32Array, ipNum: number): boolean {
   return false;
 }
 
-function searchIpv6(v6: readonly Ipv6Range[], ipBn: bigint): boolean {
+/** Binary search a 128-bit unsigned IPv6 bigint over sorted disjoint `[start, end]` intervals. */
+export function matchIpv6BigInt(ipBn: bigint, v6: readonly Ipv6Interval[]): boolean {
+  if (v6.length === 0) return false;
   let lo = 0;
   let hi = v6.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const range = v6[mid]!;
-    if (ipBn < range.start) {
+    if (ipBn < range[0]) {
       hi = mid - 1;
-    } else if (ipBn > range.end) {
+    } else if (ipBn > range[1]) {
       lo = mid + 1;
     } else {
       return true;
@@ -338,11 +328,11 @@ export function matchCompiledIp(ip: string, compiled: CompiledCidrs): boolean {
   if (ip.indexOf(':') !== -1) {
     if (compiled.v6.length === 0) return false;
     const ipBn = parseIpv6ToBigInt(ip);
-    return ipBn !== null && searchIpv6(compiled.v6, ipBn);
+    return ipBn !== null && matchIpv6BigInt(ipBn, compiled.v6);
   }
   if (compiled.v4.length === 0) return false;
   const ipNum = parseIpv4ToUint32(ip);
-  return ipNum !== null && searchIpv4(compiled.v4, ipNum);
+  return ipNum !== null && matchIpv4Uint32(ipNum, compiled.v4);
 }
 
 /** Test raw 4-byte IPv4 or 16-byte IPv6 address bytes against precompiled CIDR intervals in `O(log N)`. */
@@ -352,46 +342,10 @@ export function matchCompiledBytes(
 ): boolean {
   const len = bytes.length;
   if (len === 4) {
-    return compiled.v4.length > 0 && searchIpv4(compiled.v4, ipv4BytesToUint32(bytes));
+    return compiled.v4.length > 0 && matchIpv4Uint32(ipv4BytesToUint32(bytes), compiled.v4);
   }
   if (len === 16) {
-    return compiled.v6.length > 0 && searchIpv6(compiled.v6, ipv6BytesToBigInt(bytes));
+    return compiled.v6.length > 0 && matchIpv6BigInt(ipv6BytesToBigInt(bytes), compiled.v6);
   }
   return false;
-}
-
-/** Lazy CIDR matcher that compiles on first non-empty lookup and caches the disjoint intervals. */
-export class LazyCidrMatcher implements CidrMatcher {
-  private readonly raw: readonly string[];
-  private compiledCache: CompiledCidrs | null = null;
-
-  constructor(cidrs: readonly string[]) {
-    this.raw = cidrs;
-  }
-
-  get compiled(): CompiledCidrs {
-    let cached = this.compiledCache;
-    if (cached === null) {
-      cached = compileCidrs(this.raw);
-      this.compiledCache = cached;
-    }
-    return cached;
-  }
-
-  has(ip: string): boolean {
-    if (this.raw.length === 0) return false;
-    return matchCompiledIp(ip, this.compiled);
-  }
-
-  hasBytes(bytes: readonly number[] | Uint8Array): boolean {
-    if (this.raw.length === 0) return false;
-    const len = bytes.length;
-    if (len !== 4 && len !== 16) return false;
-    return matchCompiledBytes(bytes, this.compiled);
-  }
-}
-
-/** Create a lazy CIDR matcher from a CIDR array. */
-export function createCidrMatcher(cidrs: readonly string[]): CidrMatcher {
-  return new LazyCidrMatcher(cidrs);
 }
