@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "super-doh",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-19",
+  "build": {
+    "command": "npm run build"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}

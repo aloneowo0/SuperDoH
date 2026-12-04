@@ -1,6 +1,6 @@
 {
   "name": "superdoh",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -8,17 +8,29 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces",
+    "build:packages": "npm run build --workspaces",
+    "build:config": "node scripts/build-config.mjs",
+    "build": "npm run build:packages && npm run build:config",
     "build:wasm": "npm run build:wasm -w @superdoh/dns",
-    "typecheck": "npm run typecheck --workspaces",
+    "predeploy": "npm run build",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "typecheck": "npm run typecheck --workspaces && tsc -p tsconfig.json --noEmit",
     "test:rust": "cargo test --manifest-path packages/dns/rust/Cargo.toml --locked",
-    "test": "npm run build && npm run typecheck && npm run test:rust && npm run test --workspaces"
+    "test:worker": "node --test test/config.test.mjs test/worker.test.mjs",
+    "test": "npm run build && npm run typecheck && npm run test:rust && npm run test --workspaces && npm run test:worker"
+  },
+  "dependencies": {
+    "@superdoh/dns": "0.1.0",
+    "@superdoh/ech-probe": "0.1.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261019.1",
+    "@cloudflare/workers-types": "5.20261202.1",
     "esbuild": "0.28.2",
     "miniflare": "4.20260730.0",
-    "typescript": "~5.9.3"
+    "typescript": "~5.9.3",
+    "wrangler": "4.171.0"
   },
   "overrides": {
     "miniflare@4.20260730.0": {

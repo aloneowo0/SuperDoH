@@ -1,6 +1,6 @@
 # SuperDoH
 
-面向 Cloudflare Workers（`workerd`，无需 `nodejs_compat`）、Node.js、Bun、Deno 与浏览器的独立 TypeScript DNS 报文处理与 TLS 1.3 ECH 探测工具库工作区，包含 `@superdoh/dns` 与 `@superdoh/ech-probe` 两个包。
+运行于 Cloudflare Workers（`workerd`，无需 `nodejs_compat`）的 DoH 代理服务及跨运行时（Workers、Node.js、Bun、Deno、浏览器）TypeScript 工作区，包含根目录 Worker 与 `@superdoh/dns`、`@superdoh/ech-probe` 两个独立包。
 
 ## Language
 
@@ -27,3 +27,13 @@
 **信任锚（Trust Anchors）**：用于认证探测的本地根证书集合（PEM 或规范 DER）；由 `parseTrustAnchors` 进行无网络结构化预检，不涉及在线 OCSP、CRL 或 CT 查询。
 
 **套接字适配器（ProbeSocket / ConnectFn）**：将不同运行时的原生 TCP 传输（Workers `cloudflare:sockets`、Node/Bun/Deno `node:net` 或浏览器自定义连接器）统一为 WHATWG Streams 接口（`opened`、`closed`、`readable`、`writable`、`close()`）的抽象层。
+
+**两阶段自动解析（Two-Stage Auto Flow）**：针对 `A` / `AAAA` 查询的默认自动路由模型；第一阶段经多上游并发竞速取得基准应答与候选地址，第二阶段在地区优化激活时按归属分类择优替换为优选或定制路由应答（未命中或降级时回退至第一阶段结果）。
+
+**ECS 保护窗（ECS Protect Window）**：多上游并发竞速起始阶段的短暂优先窗口；窗口期内仅允许支持客户端子网（ECS）的上游正向应答立即胜出，暂存非 ECS 上游应答以优先保留就近调度精度。
+
+**归属分类（Owner Classification）**：依据域名匹配规则或应答地址所属网络范围，将查询目标识别为特定 CDN 或服务提供方（如 `CF`、`CFT`、`VRC`、`META`、`GOOGLE` 等），作为触发二阶段路由与 ECH 注入的领域判据。
+
+**优选域名替换（Preferred Domain Resolution）**：当目标归属受支持的 CDN（`CF` / `CFT` / `VRC`）且配置了对应优选域名时，向境外上游解析该优选域名并校验返回地址仍归属同一服务方后，以其地址集替换原始应答记录的优化策略。
+
+**伪装入口（Camouflage Entrance）**：将 DoH、健康检查与前端界面统一挂载至私有路径前缀下，并将未命中该前缀的普通请求反向代理至外部源站（同时拒绝误路由至公开路径的 DoH 查询）的隐蔽部署模式。
