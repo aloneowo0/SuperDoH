@@ -1,0 +1,62 @@
+{
+  "name": "@superdoh/ech-probe",
+  "version": "0.1.0",
+  "description": "Zero-PKI TLS 1.3 Encrypted Client Hello (ECH) retry-config probe with optional X.509 chain verification for Cloudflare Workers, Node.js, and browsers",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "workerd": {
+        "types": "./dist/entry/index.workerd.d.ts",
+        "default": "./dist/entry/index.workerd.js"
+      },
+      "node": {
+        "types": "./dist/entry/index.node.d.ts",
+        "default": "./dist/entry/index.node.js"
+      },
+      "browser": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "default": {
+        "types": "./dist/entry/index.node.d.ts",
+        "default": "./dist/entry/index.node.js"
+      }
+    },
+    "./verified": {
+      "workerd": {
+        "types": "./dist/entry/verified.workerd.d.ts",
+        "default": "./dist/entry/verified.workerd.js"
+      },
+      "node": {
+        "types": "./dist/entry/verified.node.d.ts",
+        "default": "./dist/entry/verified.node.js"
+      },
+      "browser": {
+        "types": "./dist/verified.d.ts",
+        "default": "./dist/verified.js"
+      },
+      "default": {
+        "types": "./dist/entry/verified.node.d.ts",
+        "default": "./dist/entry/verified.node.js"
+      }
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "default": "./dist/config.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "vendor/manifest.json",
+    "vendor/licenses"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --skipLibCheck --lib ES2022,DOM,DOM.Iterable test/typecheck.ts",
+    "test": "node --test test/node.test.mjs test/workerd.test.mjs test/packaging.test.mjs"
+  }
+}
