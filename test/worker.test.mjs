@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -10,6 +11,7 @@ import esbuild from 'esbuild';
 import * as dns from '@superdoh/dns';
 import * as doh from '@superdoh/dns/doh';
 import * as ech from '@superdoh/dns/ech';
+import * as tcp from '@superdoh/dns/tcp';
 
 import { decode, makeFlight, readClientHello } from '../packages/ech-probe/test/support.mjs';
 
@@ -232,6 +234,7 @@ before(async () => {
       },
     };
 
+    const defaultWrapperEntryPath = path.join(tmpDir, 'worker-default-entry.ts');
     const defaultBundlePath = path.join(tmpDir, 'worker-default.js');
     const testCfgEntryPath = path.join(tmpDir, 'worker-testcfg-entry.ts');
     const testCfgBundlePath = path.join(tmpDir, 'worker-testcfg.js');
@@ -241,9 +244,87 @@ before(async () => {
     const nodeBarrelBundlePath = path.join(tmpDir, 'node-barrel.mjs');
 
     const srcFsPath = (rel) => path.join(REPO_ROOT, 'src', rel).replaceAll('\\', '/');
+    const tcpFsPath = path
+      .join(REPO_ROOT, 'packages/dns/dist/tcp.js')
+      .replaceAll('\\', '/');
     const supportFsPath = path
       .join(REPO_ROOT, 'packages/ech-probe/test/support.mjs')
       .replaceAll('\\', '/');
+
+    // Default Worker wrapper: bridges DEFAULT_CONFIG's DoT sockets (`tls://dns.google:853`,
+    // `tls://dns11.quad9.net:853`) over real @superdoh/dns/tcp length-prefixed streams inside workerd
+    // into Miniflare's outboundService fetch handler for deterministic offline testing.
+    fs.writeFileSync(
+      defaultWrapperEntryPath,
+      `import defaultWorker from ${JSON.stringify(srcFsPath('index.ts'))};
+import { createTcpFramer, frameTcpMessage } from ${JSON.stringify(tcpFsPath)};
+import type { ConnectFn } from '@superdoh/ech-probe';
+import type { Env } from ${JSON.stringify(srcFsPath('types.ts'))};
+
+const mockDotConnect: ConnectFn = (target, options) => {
+  if (options?.secureTransport !== 'on') {
+    throw new Error('Expected secureTransport="on" for default DoT upstreams');
+  }
+  const framer = createTcpFramer();
+  let readableCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let closed = false;
+  const readable = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      readableCtrl = ctrl;
+    },
+  });
+  const writable = new WritableStream<Uint8Array>({
+    async write(chunk) {
+      if (closed) return;
+      const messages = framer.push(chunk);
+      for (const queryWire of messages) {
+        const res = await fetch(\`https://\${target.hostname}/dns-query\`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/dns-message' },
+          body: queryWire,
+        });
+        if (closed) return;
+        if (res.status !== 200) {
+          try { readableCtrl?.error(new Error('Upstream HTTP ' + res.status)); } catch {}
+          return;
+        }
+        const respBytes = new Uint8Array(await res.arrayBuffer());
+        if (closed) return;
+        if (respBytes.byteLength < 12 || respBytes.byteLength > 65535) {
+          // Simulate invalid/oversized raw wire rejection
+          try { readableCtrl?.close(); } catch {}
+          return;
+        }
+        readableCtrl?.enqueue(frameTcpMessage(respBytes));
+        readableCtrl?.close();
+      }
+    },
+  });
+  return {
+    opened: Promise.resolve(),
+    closed: Promise.resolve(),
+    readable,
+    writable,
+    close() {
+      closed = true;
+      try { readableCtrl?.close(); } catch {}
+      return Promise.resolve();
+    },
+  };
+};
+
+export default {
+  fetch(request: Request, env?: Env, ctx?: ExecutionContext) {
+    return defaultWorker.fetch(
+      request,
+      { ...env, __DNS_CONNECT__: env?.__DNS_CONNECT__ ?? mockDotConnect },
+      ctx,
+    );
+  },
+};
+`,
+      'utf8',
+    );
 
     // Test Worker config: deterministic mock upstreams (domestic + foreign ECS + foreign non-ECS)
     // and test-friendly timeouts while reusing real DEFAULT_CONFIG profiles & blockedCidrs.
@@ -266,6 +347,7 @@ export const TEST_CONFIG = {
 };
 
 export default createWorkerHandler(TEST_CONFIG);
+export { createWorkerHandler } from ${JSON.stringify(srcFsPath('index.ts'))};
 `,
       'utf8',
     );
@@ -334,6 +416,32 @@ export default {
       return Response.json({ status: res1.status, connects, body1, body2 });
     }
 
+    if (url.pathname === '/test-workerd-real-tcp') {
+      const { portA, portB } = await request.json();
+      const { createWorkerHandler } = await import('./worker-testcfg.js');
+      const tcpWorker = createWorkerHandler({
+        upstreams: [
+          { name: 'tcp-fast', url: \`tcp://127.0.0.1:\${portA}\`, ecs: true, domestic: false },
+          { name: 'tcp-slow', url: \`tcp://127.0.0.1:\${portB}\`, ecs: true, domestic: false },
+        ],
+        ecsPrefix4: 24,
+        ecsPrefix6: 56,
+        ecsProtectMs: 20,
+        hardTimeoutMs: 500,
+        preferredTimeoutMs: 250,
+        blockedCidrs: { v4: new Uint32Array(0), v6: [] },
+        profiles: [],
+      });
+      const dohReq = new Request('https://doh.test/dns-query?name=tcp-live.example&type=A', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/dns-json',
+          'CF-Connecting-IP': '203.0.114.88',
+        },
+      });
+      return tcpWorker.fetch(dohReq, {});
+    }
+
     return new Response('unknown harness route', { status: 404 });
   },
 };
@@ -364,6 +472,7 @@ export * from ${JSON.stringify(srcFsPath('profile.ts'))};
           '@superdoh/dns': path.join(REPO_ROOT, 'packages/dns/dist/entry/index.node.js'),
           '@superdoh/dns/doh': path.join(REPO_ROOT, 'packages/dns/dist/entry/doh.node.js'),
           '@superdoh/dns/ech': path.join(REPO_ROOT, 'packages/dns/dist/entry/ech.node.js'),
+          '@superdoh/dns/tcp': path.join(REPO_ROOT, 'packages/dns/dist/tcp.js'),
           '@superdoh/ech-probe': path.join(REPO_ROOT, 'packages/ech-probe/dist/entry/index.node.js'),
         };
         build.onResolve({ filter: /^@superdoh\// }, (args) => {
@@ -377,7 +486,7 @@ export * from ${JSON.stringify(srcFsPath('profile.ts'))};
     await Promise.all([
       esbuild.build({
         absWorkingDir: REPO_ROOT,
-        entryPoints: [path.join(REPO_ROOT, 'src/index.ts')],
+        entryPoints: [defaultWrapperEntryPath],
         outfile: defaultBundlePath,
         bundle: true,
         format: 'esm',
@@ -403,6 +512,7 @@ export * from ${JSON.stringify(srcFsPath('profile.ts'))};
         platform: 'node',
         format: 'esm',
         conditions: ['node'],
+        external: ['cloudflare:sockets'],
         plugins: [nodeWorkspaceExternalPlugin],
       }),
     ]);
@@ -547,7 +657,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(healthRes.headers.get('X-DoH-Request-ID'), null);
       const health = await healthRes.json();
       assert.equal(health.status, 'ok');
-      assert.deepEqual(health.upstreams, ['google', 'cloudflare']);
+      assert.deepEqual(health.upstreams, ['google', 'quad9']);
       assert.deepEqual(health.profiles, ['cf-remap', 'meta', 'google', 'cf', 'cft', 'vrc']);
       assert.equal(health.echEnabled, true);
 
@@ -2193,5 +2303,177 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     assert.equal(finalRes.headers.get('X-Upstream-Time'), '12');
     assert.equal(finalRes.headers.get('Cache-Control'), 'no-store');
     assert.equal(finalRes.headers.get('Vary'), 'Accept');
+  });
+
+  it('supports real cloudflare:sockets DNS-in-TCP (tcp://) inside no_nodejs_compat workerd and DoT (tls:// / dot://) framing + abort', async () => {
+    // 1. Parse upstream URL schemes (`https://`, `tcp://`, `tls://`, `dot://`, IPv6 brackets, defaults)
+    assert.deepEqual(nodeBundle.parseUpstreamUrl('https://dns.google/dns-query'), {
+      kind: 'doh',
+      url: 'https://dns.google/dns-query',
+    });
+    assert.deepEqual(nodeBundle.parseUpstreamUrl('tcp://8.8.8.8'), {
+      kind: 'socket',
+      hostname: '8.8.8.8',
+      port: 53,
+      secureTransport: 'off',
+    });
+    assert.deepEqual(nodeBundle.parseUpstreamUrl('tls://dns.google:853'), {
+      kind: 'socket',
+      hostname: 'dns.google',
+      port: 853,
+      secureTransport: 'on',
+    });
+    assert.deepEqual(nodeBundle.parseUpstreamUrl('dot://[2620:fe::11]'), {
+      kind: 'socket',
+      hostname: '2620:fe::11',
+      port: 853,
+      secureTransport: 'on',
+    });
+    for (const invalidUrl of [
+      'http://insecure.example/dns-query',
+      'tls://dns.google/extra-path',
+      'tcp://8.8.8.8?foo=1',
+      'tls://user:pass@dns.google:853',
+      'tcp://8.8.8.8:70000',
+    ]) {
+      assert.throws(() => nodeBundle.parseUpstreamUrl(invalidUrl));
+    }
+
+    // 2. Real OS loopback TCP server (`127.0.0.1:0`) queried from inside `no_nodejs_compat` workerd
+    //    via native `cloudflare:sockets` (`tcp://127.0.0.1:<port>`), testing fragmented TCP chunks
+    //    and immediate losing-socket termination!
+    let fastReceivedEcs = null;
+    let slowSocketClosed = false;
+    let resolveSlowClosed;
+    const slowClosedPromise = new Promise((r) => {
+      resolveSlowClosed = r;
+    });
+
+    const serverFast = net.createServer((sock) => {
+      const framer = tcp.createTcpFramer();
+      sock.on('data', (chunk) => {
+        const frames = framer.push(new Uint8Array(chunk));
+        for (const qWire of frames) {
+          const qMsg = dns.parseMessage(qWire);
+          fastReceivedEcs = dns.getEcs(qMsg);
+          const ansWire = makeDnsAnswerWire(
+            qMsg,
+            makeARecords(qMsg.questions[0].name, ['9.9.9.11']),
+          );
+          const framed = tcp.frameTcpMessage(ansWire);
+          // Deliberately split 2-byte length header + DNS payload across 3 TCP writes
+          sock.write(framed.subarray(0, 1));
+          setTimeout(() => {
+            sock.write(framed.subarray(1, 5));
+            setTimeout(() => {
+              sock.write(framed.subarray(5));
+            }, 5);
+          }, 5);
+        }
+      });
+    });
+
+    const serverSlow = net.createServer((sock) => {
+      sock.resume();
+      sock.on('close', () => {
+        slowSocketClosed = true;
+        resolveSlowClosed();
+      });
+      sock.on('error', () => {});
+    });
+
+    await Promise.all([
+      new Promise((r) => serverFast.listen(0, '127.0.0.1', r)),
+      new Promise((r) => serverSlow.listen(0, '127.0.0.1', r)),
+    ]);
+
+    try {
+      const portA = serverFast.address().port;
+      const portB = serverSlow.address().port;
+      const harness = await mfTestCfg.getWorker('harness');
+      const res = await harness.fetch('https://harness.test/test-workerd-real-tcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ portA, portB }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.Status, 0);
+      assert.deepEqual(
+        body.Answer.map((a) => a.data),
+        ['9.9.9.11'],
+      );
+      assert.deepEqual(fastReceivedEcs, {
+        address: '203.0.114.0',
+        source_prefix: 24,
+        scope_prefix: 0,
+      });
+
+      await Promise.race([slowClosedPromise, sleep(300)]);
+      assert.equal(slowSocketClosed, true, 'losing TCP socket must be closed immediately on win');
+    } finally {
+      serverFast.close();
+      serverSlow.close();
+    }
+
+    // 3. Unit check: DoT (`tls://`) dual-path `secureTransport: 'on'` + premature EOF failover to 2nd DoT upstream
+    const connectCalls = [];
+    let closedSecond = 0;
+    const dotQuery = dns.buildQuery('dot-failover.test', 'A', 0x7777);
+    const dotRes = await nodeBundle.queryDualPath(
+      dotQuery,
+      [
+        { name: 'google-dot', url: 'tls://dns.google:853', ecs: true, domestic: false },
+        { name: 'quad9-dot', url: 'tls://dns11.quad9.net:853', ecs: true, domestic: false },
+      ],
+      {
+        timeoutMs: 300,
+        connectFn: (target, opts) => {
+          connectCalls.push({ target, opts });
+          if (target.hostname === 'dns.google') {
+            // Simulate premature EOF
+            return {
+              opened: Promise.resolve(),
+              closed: Promise.resolve(),
+              readable: new ReadableStream({
+                start(c) {
+                  c.close();
+                },
+              }),
+              writable: new WritableStream({ write() {} }),
+              close: () => Promise.resolve(),
+            };
+          }
+          let rCtrl;
+          return {
+            opened: Promise.resolve(),
+            closed: Promise.resolve(),
+            readable: new ReadableStream({
+              start(c) {
+                rCtrl = c;
+              },
+            }),
+            writable: new WritableStream({
+              write(chunk) {
+                const [unframed] = tcp.createTcpFramer().push(chunk);
+                const qMsg = dns.parseMessage(unframed);
+                const ans = makeDnsAnswerWire(qMsg, makeARecords('dot-failover.test', ['149.112.112.11']));
+                rCtrl.enqueue(tcp.frameTcpMessage(ans));
+              },
+            }),
+            close: () => {
+              closedSecond++;
+              return Promise.resolve();
+            },
+          };
+        },
+      },
+    );
+    assert.equal(dotRes.ok, true);
+    assert.deepEqual(dotRes.ips.map((i) => i.address), ['149.112.112.11']);
+    assert.equal(connectCalls.length, 2);
+    assert.equal(connectCalls[0].opts.secureTransport, 'on');
+    assert.equal(connectCalls[1].opts.secureTransport, 'on');
+    assert.equal(closedSecond, 1);
   });
 });

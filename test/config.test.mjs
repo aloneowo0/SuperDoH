@@ -463,10 +463,20 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     const cfg = configMod.DEFAULT_CONFIG;
     assert.ok(Array.isArray(cfg.upstreams) && cfg.upstreams.length >= 2);
     assert.ok(cfg.upstreams.some((u) => u.ecs === true), 'must have at least 1 ECS upstream');
-    assert.ok(cfg.upstreams.some((u) => u.ecs === false), 'must have at least 1 non-ECS upstream');
+    assert.deepEqual(
+      cfg.upstreams.map((u) => ({ name: u.name, url: u.url, ecs: u.ecs })),
+      [
+        { name: 'google', url: 'tls://dns.google:853', ecs: true },
+        { name: 'quad9', url: 'tls://dns11.quad9.net:853', ecs: true },
+      ],
+    );
     for (const u of cfg.upstreams) {
       assert.ok(u.name.length > 0);
-      assert.ok(u.url.startsWith('https://'), `upstream ${u.name} must use https://`);
+      assert.match(
+        u.url,
+        /^(?:https|tls|dot|tcp):\/\//,
+        `upstream ${u.name} must use https://, tls://, dot://, or tcp://`,
+      );
     }
 
     assert.equal(cfg.ecsPrefix4, 24);

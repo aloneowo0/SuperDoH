@@ -14,8 +14,8 @@ import type {
 } from './types.js';
 
 export const UPSTREAMS: readonly UpstreamEndpoint[] = [
-  { name: 'google', url: 'https://dns.google/dns-query', ecs: true, domestic: false },
-  { name: 'cloudflare', url: 'https://cloudflare-dns.com/dns-query', ecs: false, domestic: false },
+  { name: 'google', url: 'tls://dns.google:853', ecs: true, domestic: false },
+  { name: 'quad9', url: 'tls://dns11.quad9.net:853', ecs: true, domestic: false },
 ];
 
 export const ECS_PREFIX4 = 24;

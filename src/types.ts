@@ -21,6 +21,8 @@ export interface UpstreamEndpoint {
 
 export interface Env {
   readonly ENTRANCE?: string | undefined;
+  /** Optional custom ConnectFn hook used in tests to mock TCP/TLS sockets for DNS over TCP/TLS. */
+  readonly __DNS_CONNECT__?: ConnectFn | undefined;
   /** Optional custom ConnectFn hook used in tests to mock TCP sockets for TLS ECH probing. */
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }

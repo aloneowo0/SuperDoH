@@ -50,7 +50,7 @@ _Avoid_: 跳过校验探测、不安全探测
 _Avoid_: 伪装入口、网站反代、公开配置端点、首页界面
 
 **双路上游调度（Dual-Path Upstream Scheduling）**：
-每次上游解析最多并发请求 2 个上游端点（优先 1 个支持 ECS 的主力上游与 1 个无 ECS 兜底上游），并在任一路径胜出或超时后立即中止其余在途请求的唯一请求原语。
+每次上游解析最多并发请求 2 个上游端点（统一支持 `https://` DoH、`tls://` / `dot://` DoT 与 `tcp://` DNS-over-TCP；混配时优先 1 个支持 ECS 的主力上游与 1 个无 ECS 兜底上游），并在任一路径胜出或超时后立即中止其余在途请求或关闭流式套接字的唯一请求原语。
 _Avoid_: 多路全量并发、自适应并发配额
 
 **ECS 保护窗（ECS Protect Window）**：
@@ -88,13 +88,13 @@ _Avoid_: 构建期代码生成、运行期远程拉取
 本仓库采用**单上下文**组织：
 
 - **公共协议内核（只读依赖）**：
-  - `packages/dns`（`@superdoh/dns`）：Sans-I/O DNS 编解码、EDNS(0)/ECS/EDE、SVCB/HTTPS、RFC 8484 DoH 与 ECHConfigList 解析。
+  - `packages/dns`（`@superdoh/dns`）：Sans-I/O DNS 编解码、EDNS(0)/ECS/EDE、SVCB/HTTPS、RFC 8484 DoH、DNS-over-TCP 帧编解码与 ECHConfigList 解析。
   - `packages/ech-probe`（`@superdoh/ech-probe`）：跨运行时零 PKI / 可选认证 TLS 1.3 ECH 探测。
 - **根 Worker 运行时模块（`src/`）**：
   - `src/index.ts`：HTTP 入口、`ENTRANCE` 校验（fail-closed）、单路径路由（DoH 与 `/health`）、Canary 域与顶层异常兜底。
   - `src/doh.ts`：RFC 8484 Wire / DNS-JSON 解析与内容协商、有界响应流读取（`65535` 字节）与无状态响应封装。
   - `src/edns.ts`：EDNS(0)（`UDP 4096`、`DO=1`）与公网 ECS（`/24`、`/56`）注入、应答安全校验与 `blockedCidrs` 过滤、`SERVFAIL`/IP 应答构建。
-  - `src/upstream.ts`：全 Worker 唯一的 DoH 上游 `fetch` + `AbortController` 调度器（`selectDualUpstreams`、`queryDualPath`）。
+  - `src/upstream.ts`：全 Worker 唯一的上游传输（DoH `fetch` 与基于 `cloudflare:sockets` + `@superdoh/dns/tcp` 的 DoT / DNS-over-TCP）+ `AbortController` 调度器（`parseUpstreamUrl`、`selectDualUpstreams`、`queryDualPath`）。
   - `src/profile.ts`：声明式 `ServiceProfile` 匹配、两阶段 `A`/`AAAA` 分流、`HTTPS(65)` 地址提示快捷匹配与 256 项 LRU `A` 记录探测。
   - `src/ech.ts`：`dns` / `tls-probe` ECH 获取、单飞合并、10 分钟新鲜 / 1 小时陈旧缓存与 `HTTPS(65)` 注入/合成。
   - `src/cidr.ts`：原始 IP 字节转换与 `O(log N)` 合并区间二分匹配。
@@ -108,7 +108,7 @@ _Avoid_: 构建期代码生成、运行期远程拉取
 
 1. **零 `nodejs_compat` 与零构建期联网**：根 Worker 始终运行于 `["no_nodejs_compat", "no_nodejs_compat_v2"]`；`npm run build`、`npm run dev`、`wrangler deploy` 与 `npm test` 均不产生任何联网请求或配置/模板代码生成。
 2. **单一路径暴露与 fail-closed**：未配置 `ENTRANCE` 时仅 `/dns-query` 与 `/health` 可达；配置合法 `ENTRANCE` 时仅 `/<ENTRANCE>` 与 `/<ENTRANCE>/health` 可达；非法 `ENTRANCE` 全部返回 `404`，绝不静默回退至 `/dns-query`。
-3. **最大双路并发与及时取消**：`src/upstream.ts` 是唯一允许向下游 DoH 上游发起 `fetch` 的模块；每次调用最多发出 2 路请求，且在任何返回路径前必须同步 `abort()` 仍在途的控制器并清理全部定时器。
+3. **最大双路并发与及时取消**：`src/upstream.ts` 是唯一允许向上游 DNS 发起网络请求（DoH `fetch` 或 DoT/TCP 流式套接字）的模块；每次调用最多发出 2 路请求，且在任何返回路径前必须同步 `abort()` 仍在途的控制器（立即取消 HTTP 响应流或关闭 TCP/TLS 套接字）并清理全部定时器。
 4. **策略无硬编码分支**：`src/upstream.ts`、`src/profile.ts`、`src/ech.ts` 与 `src/index.ts` 不包含针对特定 CDN/服务商名称的硬编码分支，全部差异化行为必须经 `ServiceProfile` 声明表达。
 5. **预编译区间有序不相交**：`CompiledCidrs.v4` 必须为偶数长度且满足 `v4[2*i + 1] + 1 < v4[2*(i + 1)]`；`CompiledCidrs.v6` 必须满足 `v6[i][1] + 1n < v6[i + 1][0]`。
 6. **单次读取与零 `Response.clone()`**：上游 DoH 响应体仅读取一次且严格限制为 65,535 字节以内，非 `200` 或超限响应立即取消流。

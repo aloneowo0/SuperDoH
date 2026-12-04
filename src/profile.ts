@@ -132,6 +132,7 @@ function setProbeCacheEntry(key: string, entry: ProbeCacheEntry): void {
 export async function probeDomainIps(
   domain: string,
   config: WorkerConfig,
+  env?: Env,
 ): Promise<readonly ExtractedIp[]> {
   const key = normalizeDomain(domain);
   if (key.length === 0) return [];
@@ -159,6 +160,7 @@ export async function probeDomainIps(
         timeoutMs: config.hardTimeoutMs,
         ecsProtectMs: config.ecsProtectMs,
         blockedCidrs: config.blockedCidrs,
+        connectFn: env?.__DNS_CONNECT__,
       });
 
       const ips =
@@ -317,7 +319,7 @@ export async function applyHttpsEchPolicy(
 
     // Step 3: Lightweight cached A-record probe fallback when no hints were present.
     if (!matchedProfile) {
-      const probedIps = await probeDomainIps(clientReq.qname, config);
+      const probedIps = await probeDomainIps(clientReq.qname, config, env);
       matchedProfile = matchIpProfiles(probedIps, echProfiles);
     }
   }
@@ -386,6 +388,7 @@ export async function resolveWithProfiles(
     timeoutMs: config.hardTimeoutMs,
     ecsProtectMs: config.ecsProtectMs,
     blockedCidrs: config.blockedCidrs,
+    connectFn: env?.__DNS_CONNECT__,
   });
 
   if (!stage1Res.ok) {
@@ -468,6 +471,7 @@ export async function resolveWithProfiles(
       ecsProtectMs: config.ecsProtectMs,
       blockedCidrs: config.blockedCidrs,
       foreignOnly: true,
+      connectFn: env?.__DNS_CONNECT__,
       accept: verifyCidrs
         ? (evalRes) =>
             evalRes.ips.some(
@@ -538,7 +542,7 @@ export async function resolveWithProfiles(
     if (parsedBytes !== null) {
       staticBytes.push(parsedBytes);
     } else if (expectedFamily === 4 && target.includes('.') && !target.includes(':')) {
-      const resolved = await probeDomainIps(target, config);
+      const resolved = await probeDomainIps(target, config, env);
       for (let r = 0; r < resolved.length; r++) {
         const ip = resolved[r]!;
         if (ip.rtype === TYPES.A && ip.bytes.length === 4) {

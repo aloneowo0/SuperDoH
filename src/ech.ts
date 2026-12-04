@@ -94,6 +94,7 @@ function extractAlpnFromMessage(
 async function refreshDnsEch(
   policy: Extract<EchPolicy, { kind: 'dns' }>,
   config: WorkerConfig,
+  env: Env | undefined,
   cacheKey: string,
   gen: number,
 ): Promise<CachedEchConfig | null> {
@@ -104,6 +105,7 @@ async function refreshDnsEch(
       ecsProtectMs: config.ecsProtectMs,
       blockedCidrs: config.blockedCidrs,
       foreignOnly: true,
+      connectFn: env?.__DNS_CONNECT__,
       accept: (_evalRes, respWire) => {
         try {
           return extractHttpsEch(parseMessage(respWire)).length > 0;
@@ -201,7 +203,7 @@ export async function getEchConfig(
     const gen = cacheGeneration;
     const promise = (
       policy.kind === 'dns'
-        ? refreshDnsEch(policy, config, key, gen)
+        ? refreshDnsEch(policy, config, env, key, gen)
         : refreshTlsProbeEch(policy, config, env, key, gen)
     ).finally(() => {
       if (inFlight.get(key) === promise) {

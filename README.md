@@ -8,9 +8,9 @@
   - 未设置 `ENTRANCE` 时，仅响应 `/dns-query`（DoH）与 `/health`（运行状态 JSON）。
   - 设置 `ENTRANCE`（如 `s3cr3t` 或 `/s3cr3t`）时，DoH 直接挂载于 `/<ENTRANCE>`（不拼接 `/dns-query`），健康检查挂载于 `/<ENTRANCE>/health`；校验失败时采用 **fail-closed** 策略全部返回 `404`，其余未匹配路径零开销直接返回 `404`。
   - 通过 `wrangler.jsonc` 原生 `observability`（`enabled: true`）进行请求观测，代码中仅在真实异常或降级路径输出精简 `console.warn` / `console.error`，不分配逐请求日志对象。
-- **统一双路上游调度器（`src/upstream.ts`）**：
-  - 全项目唯一的 DoH 上游 `fetch` + `AbortController` 调度原语（`queryDualPath`），每次查询默认最多并发 **2 路**（优先 1 路支持 ECS 的主力上游 `google` + 1 路无 ECS 兜底上游 `cloudflare`）。
-  - 保留起始 `ecsProtectMs`（默认 `20ms`）ECS 保护窗：窗口期内仅允许支持 ECS 的上游正向应答立即胜出，暂存无 ECS 上游的早期正向应答；任一路径确定胜出或窗口结束时，立即同步 `abort()` 另一在途请求并释放未采纳响应流（`cancelDnsResponseBody`），全程单次有界读取（上限 65,535 字节），不使用 `Response.clone()`。
+- **统一多传输双路上游调度器（`src/upstream.ts`）**：
+  - 全项目唯一的上游 DNS 传输调度原语（`queryDualPath`），原生支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`，默认端口 `853`）** 与 **DNS-over-TCP（`tcp://`，默认端口 `53`）**，流式传输底层基于 `@superdoh/dns/tcp`（RFC 1035 双字节长度前缀分片/粘包状态机）与 `cloudflare:sockets` 实现。
+  - 每次查询默认最多并发 **2 路**，内置默认采用双 ECS DoT 上游（`google` `tls://dns.google:853` + `quad9` `tls://dns11.quad9.net:853`），同为支持 ECS 的上游时谁先返回有效应答谁立即胜出；当混配支持 ECS 与无 ECS 上游时自动启用起始 `ecsProtectMs`（默认 `20ms`）ECS 保护窗。任一路径确定胜出或超时后，立即同步 `abort()` 另一在途请求（关闭未完成套接字或释放 DoH 响应流 `cancelDnsResponseBody`），全程单次有界读取（上限 65,535 字节），不使用 `Response.clone()`。
 - **声明式 `ServiceProfile` 分流引擎（`src/config.ts`、`src/profile.ts`）**：
   - 核心引擎无硬编码服务商分支，所有分流、地址改写与 ECH 行为均由 `SERVICE_PROFILES` 声明式驱动，并在客户端 `request.cf.country` 命中 `regions`（默认 `['CN']`，可设为 `['*']` 全局生效）时激活：
     - `match`：支持域名精确/后缀匹配（`domains`）与预编译 `O(log N)` 合并区间 CIDR 匹配（`cidrs`）。
@@ -98,7 +98,7 @@ npm run sync-data -- --skip-cealing
 | Worker 入口与单路径路由 | [`src/index.ts`](./src/index.ts) | `normalizeEntrance`（fail-closed）、单路径路由分发、Canary 处理、健康检查 |
 | 静态配置与声明式画像 | [`src/config.ts`](./src/config.ts) | `UPSTREAMS`、超时/ECS/黑名单常量与 `SERVICE_PROFILES` 策略表 |
 | 预编译离线数据 | [`src/data/`](./src/data) | `cidrs.ts`（`CF`/`CFT`/`META`/`VRC` 合并区间）与 `google-proxy.ts` |
-| 双路上游调度器 | [`src/upstream.ts`](./src/upstream.ts) | `selectDualUpstreams` 与 `queryDualPath`（最大 2 路并发、ECS 保护窗、立即 `abort()`） |
+| 双路上游调度器 | [`src/upstream.ts`](./src/upstream.ts) | `parseUpstreamUrl`、`selectDualUpstreams` 与 `queryDualPath`（支持 DoH / DoT / DNS-over-TCP、最大 2 路并发、ECS 保护窗、立即取消/关断套接字） |
 | 画像分流解析引擎 | [`src/profile.ts`](./src/profile.ts) | 地区激活、两阶段分流、`HTTPS(65)` 地址提示快捷匹配与 LRU 缓存 `A` 探测 |
 | 动态 ECH 引擎 | [`src/ech.ts`](./src/ech.ts) | `dns` / `tls-probe` 策略获取、单飞合并、10m/1h 缓存与 `HTTPS` 记录改写/合成 |
 | RFC 8484 DoH 编解码 | [`src/doh.ts`](./src/doh.ts) | Wire / DNS-JSON 解析协商、有界响应流读取（65,535B）与响应构造 |
