@@ -1,8 +1,12 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const buildErrorResponseWire: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+export const buildIpResponseWire: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
 export const buildQuery: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
 export const decodeCookieJson: (a: number, b: number, c: number) => void;
+export const decodeDnsBase64Url: (a: number, b: number, c: number, d: number) => void;
+export const decodeEchBase64: (a: number, b: number, c: number) => void;
 export const decodeEcsJson: (a: number, b: number, c: number) => void;
 export const decodeEdeJson: (a: number, b: number, c: number) => void;
 export const decodeKeepaliveJson: (a: number, b: number, c: number) => void;
@@ -10,6 +14,7 @@ export const decodePadding: (a: number, b: number, c: number) => void;
 export const decodeRdataJson: (a: number, b: number, c: number, d: number) => void;
 export const decodeSvcParamJson: (a: number, b: number, c: number, d: number) => void;
 export const encodeCookieJson: (a: number, b: number, c: number) => void;
+export const encodeDnsBase64Url: (a: number, b: number, c: number) => void;
 export const encodeEcsJson: (a: number, b: number, c: number) => void;
 export const encodeEdeJson: (a: number, b: number, c: number) => void;
 export const encodeKeepaliveJson: (a: number, b: number, c: number) => void;
@@ -19,8 +24,16 @@ export const encodeRdataJson: (a: number, b: number, c: number, d: number) => vo
 export const encodeResponseJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
 export const encodeSvcParamJson: (a: number, b: number, c: number, d: number) => void;
 export const extractIpsJson: (a: number, b: number, c: number, d: number) => void;
+export const inspectHttpsWireJson: (a: number, b: number, c: number) => void;
+export const isPublicIp: (a: number, b: number) => number;
 export const matchResponseJson: (a: number, b: number, c: number, d: number, e: number) => void;
+export const padMessageWire: (a: number, b: number, c: number, d: number, e: number) => void;
+export const parseEchConfigListBytesJson: (a: number, b: number, c: number) => void;
+export const parseEchConfigListStrJson: (a: number, b: number, c: number) => void;
+export const parseIpBytes: (a: number, b: number, c: number) => void;
 export const parseMessageJson: (a: number, b: number, c: number, d: number) => void;
+export const prepareQueryWire: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
+export const rewriteHttpsEchWireJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
 export const toDnsJson: (a: number, b: number, c: number) => void;
 export const typeCode: (a: number, b: number, c: number) => void;
 export const typeName: (a: number, b: number) => void;

@@ -136,6 +136,8 @@ const msg = parseMessage(wire);
 ### Packet, RDATA & Wire Inspection
 - `createMessage(options?)`, `parseMessage(wire, { includeDisplay? })`, `encodeMessage(msg, options?)`, `encodeResponse(msg, query, maxBytes, options?)`
 - `buildQuery(name, rtype?, id?, options?)`, `buildResponse(query, options?)`
+- **Zero-JSON `wire -> wire` primitives**: `prepareQueryWire(queryWire, options?)` (EDNS0 + public ECS + optional `StreamTarget` TCP framing), `buildIpResponse(queryWire, ips, options?)` (`StaticCompressor` pointer-compressed `A`/`AAAA`), `buildErrorResponse(queryWire, options?)` (with optional RFC 8914 `EDE` + 12-byte header fallback), `padMessageWire(wire, blockSize?, udpPayloadSize?)`
+- **Native IP helpers (`core::net`)**: `parseIpBytes(ip)`, `isPublicIp(ip)`
 - `decodeRdata(rtype, bytes)`, `encodeRdata(rtype, value)`
 - `validateMessage(wire)`, `matchResponse(response, query)`, `extractIps(wire, rtype?)`, `toDnsJson(wire)`
 - `typeCode(name)`, `typeName(code)`, `normalizeDomainName(name)`
@@ -154,9 +156,9 @@ const msg = parseMessage(wire);
 - `editMessage(input, options?)` / `class DnsEditor`: chainable methods (`addRecords`, `removeRecords`, `replaceRecords`, `setTtl`, `setRecordName`, `rewriteQuery`, `setRcode`, `setEdns`, `removeEdns`, `setEdnsOption`, `removeEdnsOption`, `setEcs`, `setEde`, `setCookie`, `setTcpKeepalive`, `setPadding`, `pad`, `invalidateRrset`, `mutate`) plus `encode(options?)`, `toWire(options?)`, and `toResponseWire(originalQuery, maxBytes, options?)`.
 
 ### Protocol Subpaths
-- **`@superdoh/dns/doh`**: `DNS_MEDIA_TYPE`, `DNS_JSON_MEDIA_TYPE`, `DohHttpError`, `encodeDnsBase64Url`, `decodeDnsBase64Url`, `createDohRequest`, `parseDohRequest`, `createDohResponse`, `finalizeResponse`, `toDnsJson`.
+- **`@superdoh/dns/doh`**: `DNS_MEDIA_TYPE`, `DNS_JSON_MEDIA_TYPE`, `DohHttpError`, `encodeDnsBase64Url`, `decodeDnsBase64Url`, `createDohRequest`, `parseDohRequest` (supports `negotiateResponseFormat` & `randomizeJsonId`), `readDohResponse`, `cancelDohBody`, `createDohResponse`, `finalizeResponse`, `toDnsJson`.
 - **`@superdoh/dns/tcp`** (zero WASM): `frameTcpMessage`, `unframeTcpMessage`, `createTcpFramer`.
-- **`@superdoh/dns/ech`**: `ECH_VERSION_DRAFT_18`, `EchConfigError`, `parseEchConfigList`, `getHttpsEch`, `setHttpsEch`, `extractHttpsEch`, `applyHttpsEch`.
+- **`@superdoh/dns/ech`**: `ECH_VERSION_DRAFT_18`, `EchConfigError`, `parseEchConfigList`, `inspectHttpsWire`, `rewriteHttpsEchWire`, `getHttpsEch`, `setHttpsEch`, `extractHttpsEch`, `applyHttpsEch`.
 
 ## Building from Source
 

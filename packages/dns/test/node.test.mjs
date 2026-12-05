@@ -1380,4 +1380,72 @@ describe('@superdoh/dns/ech (zero-network ECH config & HTTPS helpers)', () => {
     assert.equal(res3.changed, 1);
     assert.equal(ech.getHttpsEch(msg.answers[2]), cfEch);
   });
+
+  it('supports native WASM wire-to-wire APIs (prepareQueryWire, StreamTarget, buildIpResponse, buildErrorResponse, inspectHttpsWire, rewriteHttpsEchWire)', async () => {
+    // 1. parseIpBytes + isPublicIp (including IPv6 embedded IPv4)
+    assert.deepEqual(Array.from(dns.parseIpBytes('8.8.8.8')), [8, 8, 8, 8]);
+    assert.equal(dns.parseIpBytes('64:ff9b::8.8.8.8').byteLength, 16);
+    assert.equal(dns.parseIpBytes('not-an-ip'), null);
+    assert.equal(dns.isPublicIp('203.0.114.9'), true);
+    assert.equal(dns.isPublicIp('100.64.0.1'), false);
+    assert.equal(dns.isPublicIp('fe80::1'), false);
+
+    // 2. prepareQueryWire + native domain::base::StreamTarget TCP framing
+    const q = dns.buildQuery('stream.example.com', 'A', 0x3131);
+    const prep = dns.prepareQueryWire(q, { clientIp: '203.0.114.99' });
+    const prepTcp = dns.prepareQueryWire(q, { clientIp: '203.0.114.99', tcpFramed: true });
+    assert.equal(prepTcp.byteLength, prep.byteLength + 2);
+    assert.deepEqual(tcp.unframeTcpMessage(prepTcp), prep);
+    assert.deepEqual(dns.getEcs(dns.parseMessage(prep)), {
+      address: '203.0.114.0',
+      source_prefix: 24,
+      scope_prefix: 0,
+    });
+
+    // 3. buildIpResponse StaticCompressor owner-name pointer compression + buildErrorResponse + padMessageWire
+    const ipResp = dns.buildIpResponse(q, ['1.1.1.1', new Uint8Array([8, 8, 8, 8])], { ttl: 120 });
+    assert.deepEqual(
+      dns.extractIps(ipResp).map((x) => x.address),
+      ['1.1.1.1', '8.8.8.8'],
+    );
+    const padded = dns.padMessageWire(ipResp, 468);
+    assert.equal(padded.byteLength % 468, 0);
+
+    const errResp = dns.buildErrorResponse(prep, { rcode: 2, edeCode: 17, edeText: 'Filtered' });
+    const parsedErr = dns.parseMessage(errResp);
+    assert.equal(dns.getRcode(parsedErr), 2);
+    assert.deepEqual(dns.getEde(parsedErr), { code: 17, text: 'Filtered' });
+
+    // 4. parseDohRequest negotiateResponseFormat + randomizeJsonId + readDohResponse
+    const wireJsonAcceptReq = new Request('https://doh.example/dns-query', {
+      method: 'POST',
+      headers: {
+        'Content-Type': doh.DNS_MEDIA_TYPE,
+        Accept: doh.DNS_JSON_MEDIA_TYPE,
+      },
+      body: q,
+    });
+    const negotiated = await doh.parseDohRequest(wireJsonAcceptReq, {
+      allowJson: true,
+      negotiateResponseFormat: true,
+    });
+    assert.equal(negotiated.format, 'json');
+
+    const bodyRead = await doh.readDohResponse(new Response(ipResp));
+    assert.deepEqual(bodyRead, ipResp);
+
+    // 5. inspectHttpsWire + rewriteHttpsEchWire
+    const cfEch = extractRealCloudflareEchBase64();
+    const hQuery = dns.buildQuery('https.example.com', 'HTTPS', 0x6565);
+    const emptyNoerror = dns.buildIpResponse(hQuery, [], { rtype: 'A', rcode: 0 });
+    const rewritten = ech.rewriteHttpsEchWire(emptyNoerror, hQuery, cfEch, {
+      alpn: ['h2', 'h3'],
+    });
+    assert.equal(rewritten.changed, true);
+    assert.equal(rewritten.status, 'built');
+    const summary = ech.inspectHttpsWire(rewritten.wire);
+    assert.equal(summary.serviceModeCount, 1);
+    assert.deepEqual(summary.alpn, ['h2', 'h3']);
+    assert.deepEqual(summary.echConfigs, [cfEch]);
+  });
 });

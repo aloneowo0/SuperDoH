@@ -1066,3 +1066,168 @@ fn checked_response_requires_explicit_authentication_removal() {
         assert!(message::parse(&output, false).unwrap().additional.is_empty());
     }
 }
+
+#[test]
+fn wire_ops_public_ip_base64url_and_prepare_query_stream_target() {
+    use crate::wire_ops;
+
+    // Public vs bogon IP checks (including embedded IPv4 in IPv6)
+    assert!(wire_ops::is_public_ip_str("8.8.8.8"));
+    assert!(wire_ops::is_public_ip_str("2400:cb00::1"));
+    assert!(wire_ops::is_public_ip_str("64:ff9b::8.8.8.8"));
+    assert_eq!(
+        wire_ops::parse_ip_bytes("64:ff9b::8.8.8.8").unwrap().len(),
+        16
+    );
+    for bogon in [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "::",
+        "::1",
+        "::ffff:8.8.8.8",
+        "fc00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "100::1",
+    ] {
+        assert!(!wire_ops::is_public_ip_str(bogon), "expected bogon: {bogon}");
+    }
+
+    // Canonical base64url round-trip & trailing-bit rejection
+    let q = message::query("sub.example.com", 1, 0x1234, 0x0100, 1).unwrap();
+    let b64 = wire_ops::encode_base64url(&q);
+    assert!(!b64.contains('='));
+    assert_eq!(wire_ops::decode_base64url(&b64, 65535).unwrap(), q);
+    assert!(wire_ops::decode_base64url("AB", 65535).is_err()); // non-zero trailing bits
+    assert!(
+        wire_ops::decode_base64url(&b64, q.len() - 1)
+            .unwrap_err()
+            .starts_with("URI_TOO_LONG:")
+    );
+
+    // prepare_query_wire injects OPT(4096, DO=1) + masked ECS, and supports native StreamTarget TCP framing
+    let prepared =
+        wire_ops::prepare_query_wire(&q, Some("203.0.114.77"), 24, 56, 4096, true, false).unwrap();
+    let parsed = message::parse(&prepared, false).unwrap();
+    assert_eq!(parsed.additional.len(), 1);
+    assert_eq!(parsed.additional[0].class, 4096);
+    assert_ne!(parsed.additional[0].ttl & 0x8000, 0);
+    let opt_json = rdata_to_json(&parsed.additional[0].rdata);
+    let ecs_bytes: Vec<u8> = serde_json::from_value(opt_json["Opt"]["options"][0]["data"].clone()).unwrap();
+    assert_eq!(
+        edns::decode_ecs(&ecs_bytes).unwrap().address,
+        "203.0.114.0"
+    );
+
+    // Second call with already-prepared wire hits fast zero-rebuild passthrough
+    let passthrough =
+        wire_ops::prepare_query_wire(&prepared, Some("1.1.1.1"), 24, 56, 4096, true, false).unwrap();
+    assert_eq!(passthrough, prepared);
+
+    // Native StreamTarget 2-byte big-endian TCP framing
+    let tcp_framed =
+        wire_ops::prepare_query_wire(&q, Some("203.0.114.77"), 24, 56, 4096, true, true).unwrap();
+    assert_eq!(tcp_framed.len(), prepared.len() + 2);
+    assert_eq!(
+        usize::from(u16::from_be_bytes([tcp_framed[0], tcp_framed[1]])),
+        prepared.len()
+    );
+    assert_eq!(&tcp_framed[2..], prepared.as_slice());
+}
+
+#[test]
+fn wire_ops_compressed_ip_and_error_responses() {
+    use crate::wire_ops;
+
+    let q = message::query("www.very-long-domain-name.example.com", 1, 0x9999, 0x0110, 1).unwrap();
+    let packed = [1u8, 1, 1, 1, 8, 8, 8, 8, 9, 9, 9, 9];
+    let ip_resp = wire_ops::build_ip_response_wire(&q, 1, &packed, 60, 0).unwrap();
+
+    // Verify StaticCompressor compressed all 3 Answer owner names to 2-byte pointers (`0xC00C`):
+    // Header (12) + Question (39 + 4 = 43) + 3 * (2B ptr + 10B type/class/ttl/rdlen + 4B IPv4 = 16B) = 103 bytes!
+    assert!(ip_resp.len() < 110, "expected compressed wire, got {} bytes", ip_resp.len());
+    let extracted = validation::extract_ips(&ip_resp, Some(1)).unwrap();
+    assert_eq!(extracted.len(), 3);
+    assert_eq!(extracted[0].address, "1.1.1.1");
+    assert_eq!(extracted[2].address, "9.9.9.9");
+
+    // Error response with client OPT attaches EDE; truncated 3-byte wire falls back to 12-byte header
+    let q_with_opt = wire_ops::prepare_query_wire(&q, None, 24, 56, 4096, true, false).unwrap();
+    let sf = wire_ops::build_error_response_wire(
+        &q_with_opt,
+        2,
+        Some(17),
+        Some("Filtered"),
+        4096,
+        true,
+    )
+    .unwrap();
+    let parsed_sf = message::parse(&sf, false).unwrap();
+    assert_eq!(parsed_sf.flags & 0x0f, 2);
+    assert_eq!(parsed_sf.additional.len(), 1);
+
+    let fallback =
+        wire_ops::build_error_response_wire(&[0xab, 0xcd, 0x01], 2, Some(17), None, 4096, true)
+            .unwrap();
+    assert_eq!(fallback.len(), 12);
+    assert_eq!(&fallback[0..2], &[0xab, 0xcd]);
+    assert_eq!(fallback[3] & 0x0f, 2);
+}
+
+#[test]
+fn ech_wire_parse_inspect_and_rewrite() {
+    use crate::ech;
+
+    // Construct valid draft-18 ECHConfigList wire bytes
+    let pub_name = b"cloudflare-ech.com";
+    let mut contents = Vec::new();
+    contents.push(1); // config_id
+    contents.extend_from_slice(&0x0020u16.to_be_bytes()); // X25519
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(&[0x42u8; 32]);
+    contents.extend_from_slice(&4u16.to_be_bytes());
+    contents.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    contents.push(64);
+    contents.push(pub_name.len() as u8);
+    contents.extend_from_slice(pub_name);
+    contents.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut cfg = Vec::new();
+    cfg.extend_from_slice(&0xfe0du16.to_be_bytes());
+    cfg.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    cfg.extend_from_slice(&contents);
+
+    let mut ech_list = Vec::new();
+    ech_list.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+    ech_list.extend_from_slice(&cfg);
+
+    let parsed = ech::parse_ech_config_list_bytes(&ech_list).unwrap();
+    assert_eq!(parsed.configs.len(), 1);
+
+    // Build an HTTPS query & empty NOERROR response -> synthesizes ("built") clean HTTPS answer
+    let q = message::query("app.example.com", 65, 0x5555, 0x0100, 1).unwrap();
+    let empty_resp = crate::wire_ops::build_ip_response_wire(&q, 1, &[], 60, 0).unwrap();
+    let built = ech::rewrite_https_ech_wire(
+        &empty_resp,
+        &q,
+        &ech_list,
+        &["h2".into(), "h3".into()],
+        false,
+        300,
+    )
+    .unwrap();
+    assert_eq!(built.status, "built");
+    let built_wire = built.wire.unwrap();
+    let summary = ech::inspect_https_wire(&built_wire).unwrap();
+    assert_eq!(summary.service_mode_count, 1);
+    assert_eq!(summary.alpn, vec!["h2".to_string(), "h3".to_string()]);
+    assert_eq!(summary.ech_configs, vec![parsed.base64]);
+}

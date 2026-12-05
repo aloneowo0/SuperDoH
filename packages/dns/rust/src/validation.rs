@@ -36,8 +36,9 @@ fn scan_wire(bytes: &[u8]) -> Result<ScanSummary, String> {
         return Err("DNS message exceeds 65535 bytes".into());
     }
     let msg = Message::from_slice(bytes).map_err(|e| e.to_string())?;
+    let (q_sec, ans_sec, auth_sec, add_sec) = msg.sections().map_err(|e| e.to_string())?;
     let mut question_count = 0usize;
-    for q in msg.question() {
+    for q in q_sec {
         let _ = q.map_err(|e| e.to_string())?;
         question_count += 1;
     }
@@ -47,11 +48,7 @@ fn scan_wire(bytes: &[u8]) -> Result<ScanSummary, String> {
     let mut ext_rcode = 0u16;
     let mut end = 12usize;
 
-    for (section_idx, group) in [msg.answer(), msg.authority(), msg.additional()]
-        .into_iter()
-        .enumerate()
-    {
-        let mut group = group.map_err(|e| e.to_string())?;
+    for (section_idx, mut group) in [ans_sec, auth_sec, add_sec].into_iter().enumerate() {
         for raw in group.by_ref() {
             let rr = raw
                 .map_err(|e| e.to_string())?
@@ -265,8 +262,9 @@ pub fn dns_json(bytes: &[u8]) -> Result<DnsJson, String> {
     let msg = Message::from_slice(bytes).map_err(|e| e.to_string())?;
     let counts = msg.header_counts();
     let max_rrs = bytes.len() / 12;
+    let (q_sec, ans_sec, auth_sec, add_sec) = msg.sections().map_err(|e| e.to_string())?;
     let mut questions = Vec::with_capacity(usize::from(counts.qdcount()).min(bytes.len() / 5));
-    for q in msg.question() {
+    for q in q_sec {
         let q = q.map_err(|e| e.to_string())?;
         questions.push(DnsJsonQuestion {
             name: message::display_name(q.qname()),
@@ -284,11 +282,7 @@ pub fn dns_json(bytes: &[u8]) -> Result<DnsJson, String> {
     let mut opt_count = 0usize;
     let mut end = 12usize;
 
-    for (section_idx, group) in [msg.answer(), msg.authority(), msg.additional()]
-        .into_iter()
-        .enumerate()
-    {
-        let mut group = group.map_err(|e| e.to_string())?;
+    for (section_idx, mut group) in [ans_sec, auth_sec, add_sec].into_iter().enumerate() {
         for raw in group.by_ref() {
             let rr = raw
                 .map_err(|e| e.to_string())?

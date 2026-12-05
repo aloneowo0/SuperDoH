@@ -101,6 +101,43 @@ export interface BuildResponseOptions {
   udp_payload_size?: number | undefined;
 }
 
+export interface PrepareQueryWireOptions {
+  /** Client IP string (e.g. `CF-Connecting-IP`); injected as masked ECS only when public unicast. */
+  clientIp?: string | null | undefined;
+  /** IPv4 ECS prefix length (0..32). Default `24`. */
+  ipv4Prefix?: number | undefined;
+  /** IPv6 ECS prefix length (0..128). Default `56`. */
+  ipv6Prefix?: number | undefined;
+  /** EDNS(0) UDP payload size. Default `4096`. */
+  udpPayloadSize?: number | undefined;
+  /** Set the EDNS(0) `DO` (DNSSEC OK) bit. Default `true`. */
+  dnssecOk?: boolean | undefined;
+  /** Prepend RFC 1035 2-byte big-endian TCP length header via `domain::base::StreamTarget`. Default `false`. */
+  tcpFramed?: boolean | undefined;
+}
+
+export interface BuildErrorResponseOptions {
+  /** Full 12-bit RCODE (`0..4095`). Default `2` (`SERVFAIL`). */
+  rcode?: number | undefined;
+  /** Optional RFC 8914 Extended DNS Error code. */
+  edeCode?: number | undefined;
+  /** Optional UTF-8 Extended DNS Error text. */
+  edeText?: string | undefined;
+  /** EDNS(0) UDP payload size when emitting an OPT record. Default `4096`. */
+  udpPayloadSize?: number | undefined;
+  /** Only attach EDE when the client query carried an OPT record. Default `true`. */
+  requireClientOptForEde?: boolean | undefined;
+}
+
+export interface BuildIpResponseOptions {
+  /** Answer record type (`1` / `'A'` or `28` / `'AAAA'`). Inferred from first IP or defaults to `'A'`. */
+  rtype?: number | string | undefined;
+  /** Answer TTL in seconds. Default `60`. */
+  ttl?: number | undefined;
+  /** Full 12-bit RCODE (`0..4095`). Default `0` (`NOERROR`). */
+  rcode?: number | undefined;
+}
+
 export interface Edns {
   udp_payload_size: number;
   extended_rcode: number;

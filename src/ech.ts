@@ -1,23 +1,10 @@
 /**
- * Policy-driven Encrypted Client Hello (ECH) fetcher, TLS probe, cache, and HTTPS RR injector.
+ * Policy-driven Encrypted Client Hello (ECH) fetcher, TLS probe, cache, and HTTPS RR injector
+ * backed by `@superdoh/dns/ech` native `wire -> wire` WASM operations and `@superdoh/ech-probe`.
  */
 
-import {
-  FLAGS,
-  SVC_PARAMS,
-  TYPES,
-  buildQuery,
-  createMessage,
-  encodeResponse,
-  getSvcParam,
-  normalizeDomainName,
-  parseMessage,
-  setSvcParam,
-  type DnsQuestion,
-  type DnsRecord,
-  type ParsedMessage,
-} from '@superdoh/dns';
-import { extractHttpsEch, parseEchConfigList, setHttpsEch } from '@superdoh/dns/ech';
+import { TYPES, buildQuery, normalizeDomainName, type ParsedMessage } from '@superdoh/dns';
+import { inspectHttpsWire, parseEchConfigList, rewriteHttpsEchWire } from '@superdoh/dns/ech';
 import { probeEch, probeWithConnect } from '@superdoh/ech-probe';
 import { queryDualPath } from './upstream.js';
 import type { CachedEchConfig, EchPolicy, Env, WorkerConfig } from './types.js';
@@ -26,7 +13,6 @@ export const FRESH_TTL_MS = 600_000;
 export const STALE_TTL_MS = 3_600_000;
 
 const DEFAULT_ALPN: readonly string[] = ['h2', 'h3'];
-const textDecoder = new TextDecoder();
 
 export type EchInjectionStatus =
   | 'injected'
@@ -66,31 +52,6 @@ function policyCacheKey(policy: EchPolicy): string {
   return `tls:${targetsKey}`;
 }
 
-function extractAlpnFromMessage(
-  msg: ParsedMessage,
-  fallbackAlpn: readonly string[],
-): readonly string[] {
-  for (let i = 0; i < msg.answers.length; i++) {
-    const rec = msg.answers[i]!;
-    if (rec.rtype !== TYPES.HTTPS || !('Https' in rec.rdata)) continue;
-    if (rec.rdata.Https.priority === 0) continue;
-
-    const rawAlpn = getSvcParam(rec, SVC_PARAMS.ALPN);
-    if (rawAlpn && rawAlpn.length > 0) {
-      const protocols: string[] = [];
-      for (let j = 0; j < rawAlpn.length; j++) {
-        const bytes = rawAlpn[j]!;
-        if (bytes.length > 0) {
-          protocols.push(textDecoder.decode(Uint8Array.from(bytes)));
-        }
-      }
-      if (protocols.length > 0) return protocols;
-    }
-    break;
-  }
-  return fallbackAlpn;
-}
-
 async function refreshDnsEch(
   policy: Extract<EchPolicy, { kind: 'dns' }>,
   config: WorkerConfig,
@@ -108,7 +69,7 @@ async function refreshDnsEch(
       connectFn: env?.__DNS_CONNECT__,
       accept: (_evalRes, respWire) => {
         try {
-          return extractHttpsEch(parseMessage(respWire)).length > 0;
+          return inspectHttpsWire(respWire).echConfigs.length > 0;
         } catch {
           return false;
         }
@@ -117,11 +78,11 @@ async function refreshDnsEch(
 
     if (!res.ok || res.classification !== 'positive') return null;
 
-    const msg = parseMessage(res.wire);
-    const base64 = extractHttpsEch(msg)[0];
+    const summary = inspectHttpsWire(res.wire);
+    const base64 = summary.echConfigs[0];
     if (!base64) return null;
 
-    const alpn = extractAlpnFromMessage(msg, policy.defaultAlpn ?? DEFAULT_ALPN);
+    const alpn = summary.alpn.length > 0 ? summary.alpn : (policy.defaultAlpn ?? DEFAULT_ALPN);
     const data: CachedEchConfig = { base64, alpn };
     if (gen === cacheGeneration) {
       echCache.set(cacheKey, { ts: Date.now(), data });
@@ -232,104 +193,21 @@ export async function getEchConfig(
 }
 
 /**
- * Inject ECH into an upstream HTTPS(65) response wire or synthesize a clean ServiceMode HTTPS answer.
+ * Single-pass `wire -> wire` HTTPS(65) ECH injection or synthesis via `@superdoh/dns/ech`.
  */
 export function injectHttpsEch(
   responseWire: Uint8Array,
-  clientQuery: ParsedMessage,
+  _clientQuery: ParsedMessage | null,
   clientWire: Uint8Array,
   policy: EchPolicy,
   echConfig: CachedEchConfig,
-  preParsedMsg?: ParsedMessage,
 ): InjectHttpsEchResult {
   try {
-    const msg = preParsedMsg ?? parseMessage(responseWire);
-    if (msg.rcode !== 0) {
-      return { wire: responseWire, changed: false, status: 'rcode_not_noerror' };
-    }
-
-    const buildFreshHttpsWire = (): InjectHttpsEchResult => {
-      const q0 = clientQuery.questions[0];
-      if (!q0) {
-        return { wire: responseWire, changed: false, status: 'failed' };
-      }
-
-      const rec: DnsRecord = {
-        name: q0.name,
-        rtype: TYPES.HTTPS,
-        class: 1,
-        ttl: 300,
-        rdata: {
-          Https: {
-            priority: 1,
-            target: '.',
-            params: [],
-          },
-        },
-      };
-
-      if (echConfig.alpn.length > 0) {
-        setSvcParam(rec, SVC_PARAMS.ALPN, echConfig.alpn);
-      }
-      setHttpsEch(rec, echConfig.base64);
-
-      const freshMsg = createMessage({
-        id: clientQuery.id,
-        flags: FLAGS.QR | FLAGS.RA | (clientQuery.flags & (FLAGS.RD | FLAGS.CD)),
-        questions: clientQuery.questions.map((q) => ({ ...q })),
-        answers: [rec],
-      });
-
-      const encoded = encodeResponse(freshMsg, clientWire, 65535);
-      if (encoded === null) {
-        return { wire: responseWire, changed: false, status: 'failed' };
-      }
-      return { wire: encoded, changed: true, status: 'built' };
-    };
-
-    if (policy.stripCname === true || msg.answers.length === 0) {
-      return buildFreshHttpsWire();
-    }
-
-    let serviceModeCount = 0;
-    const invalidateRrsets: DnsQuestion[] = [];
-    const seenRrsetKeys = new Set<string>();
-
-    for (let i = 0; i < msg.answers.length; i++) {
-      const rec = msg.answers[i]!;
-      if (rec.rtype !== TYPES.HTTPS || !('Https' in rec.rdata)) continue;
-      if (rec.rdata.Https.priority === 0) continue;
-
-      serviceModeCount++;
-      setHttpsEch(rec, echConfig.base64);
-      if (getSvcParam(rec, SVC_PARAMS.ALPN) === undefined && echConfig.alpn.length > 0) {
-        setSvcParam(rec, SVC_PARAMS.ALPN, echConfig.alpn);
-      }
-
-      const rrKey = `${normalizeDomainName(rec.name)}\0${rec.rtype}\0${rec.class}`;
-      if (!seenRrsetKeys.has(rrKey)) {
-        seenRrsetKeys.add(rrKey);
-        invalidateRrsets.push({
-          name: rec.name,
-          rtype: TYPES.HTTPS,
-          class: rec.class,
-        });
-      }
-    }
-
-    if (serviceModeCount === 0) {
-      return buildFreshHttpsWire();
-    }
-
-    msg.flags &= ~FLAGS.TC;
-    const encoded = encodeResponse(msg, clientWire, 65535, {
-      strip_message_authentication: true,
-      invalidate_rrsets: invalidateRrsets,
+    return rewriteHttpsEchWire(responseWire, clientWire, echConfig.base64, {
+      alpn: echConfig.alpn,
+      stripCname: policy.stripCname === true,
+      ttl: 300,
     });
-    if (encoded === null) {
-      return { wire: responseWire, changed: false, status: 'failed' };
-    }
-    return { wire: encoded, changed: true, status: 'injected' };
   } catch (err) {
     console.warn('[ech] injectHttpsEch failed:', err);
     return { wire: responseWire, changed: false, status: 'failed' };

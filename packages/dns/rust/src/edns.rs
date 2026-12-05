@@ -1,5 +1,5 @@
+use core::net::IpAddr;
 use domain::base::iana::{ExtendedErrorCode, OptionCode};
-use domain::base::net::IpAddr;
 use domain::base::opt::cookie::ServerCookie;
 use domain::base::opt::{
     ClientSubnet, ComposeOptData, Cookie, ExtendedError, Opt, Padding, TcpKeepalive, UnknownOptData,

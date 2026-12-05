@@ -1,5 +1,7 @@
 import { getWasm } from './binding.js';
 import type {
+  BuildErrorResponseOptions,
+  BuildIpResponseOptions,
   BuildQueryOptions,
   BuildResponseOptions,
   Bytes,
@@ -19,6 +21,7 @@ import type {
   MessageSection,
   ParsedMessage,
   ParseOptions,
+  PrepareQueryWireOptions,
   Rdata,
   RecordFilter,
   RewriteQueryInput,
@@ -543,6 +546,153 @@ export function typeName(code: number): string {
   const validated = u16(code, 'rtype');
   try {
     return getWasm().typeName(validated);
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/**
+ * Parse an IPv4 or IPv6 literal string (including compressed and embedded-IPv4 notations)
+ * into raw 4-byte or 16-byte network-order octets via Rust `core::net::IpAddr`, or `null` if invalid.
+ */
+export function parseIpBytes(ip: string): Uint8Array | null {
+  if (typeof ip !== 'string') return null;
+  const parsed = getWasm().parseIpBytes(ip);
+  return parsed ?? null;
+}
+
+/**
+ * Return `true` if `ip` is a valid globally routable public IPv4 or IPv6 unicast address
+ * suitable for RFC 7871 EDNS Client Subnet (ECS) forwarding.
+ */
+export function isPublicIp(ip: string): boolean {
+  if (typeof ip !== 'string') return false;
+  return getWasm().isPublicIp(ip);
+}
+
+/**
+ * Zero-JSON `wire -> wire` upstream query preparation:
+ * Ensures EDNS(0) (`udpPayloadSize` default 4096, `DO` bit default `true`), injects masked
+ * public ECS when `clientIp` is globally routable and no ECS option is present, and optionally
+ * prefixes the RFC 1035 2-byte TCP length header via `domain::base::StreamTarget`.
+ */
+export function prepareQueryWire(queryWire: Bytes, options: PrepareQueryWireOptions = {}): Uint8Array {
+  const raw = toBytes(queryWire);
+  const ipv4Prefix = integer(options.ipv4Prefix ?? 24, 32, 'ipv4Prefix');
+  const ipv6Prefix = integer(options.ipv6Prefix ?? 56, 128, 'ipv6Prefix');
+  const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
+  const dnssecOk = options.dnssecOk ?? true;
+  const tcpFramed = options.tcpFramed === true;
+  const clientIp = typeof options.clientIp === 'string' ? options.clientIp : undefined;
+  try {
+    return getWasm().prepareQueryWire(
+      raw,
+      clientIp,
+      ipv4Prefix,
+      ipv6Prefix,
+      udpPayloadSize,
+      dnssecOk,
+      tcpFramed,
+    );
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/**
+ * Zero-JSON `wire -> wire` DNS error response builder (`SERVFAIL`, `NXDOMAIN`, `REFUSED`, etc.)
+ * with optional RFC 8914 Extended DNS Error (`EDE`) and graceful 12-byte header fallback.
+ */
+export function buildErrorResponse(
+  queryWire: Bytes,
+  options: BuildErrorResponseOptions = {},
+): Uint8Array {
+  const raw = toBytes(queryWire);
+  const rcode = integer(options.rcode ?? 2, 4095, 'rcode');
+  const edeCode = options.edeCode === undefined ? undefined : u16(options.edeCode, 'edeCode');
+  const edeText = options.edeText;
+  const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
+  const requireClientOpt = options.requireClientOptForEde ?? true;
+  try {
+    return getWasm().buildErrorResponseWire(
+      raw,
+      rcode,
+      edeCode,
+      edeText,
+      udpPayloadSize,
+      requireClientOpt,
+    );
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/**
+ * Zero-JSON `wire -> wire` `A` / `AAAA` response builder with `StaticCompressor` owner-name pointer compression.
+ * Accepts IP strings or raw 4-byte / 16-byte byte views (or an empty array for `NODATA` / `NXDOMAIN`).
+ */
+export function buildIpResponse(
+  queryWire: Bytes,
+  ips: readonly (string | Bytes)[],
+  options: BuildIpResponseOptions = {},
+): Uint8Array {
+  const rawQuery = toBytes(queryWire);
+  const ttl = u32(options.ttl ?? 60, 'ttl');
+  const rcode = integer(options.rcode ?? 0, 4095, 'rcode');
+
+  const byteList: Uint8Array[] = [];
+  for (let i = 0; i < ips.length; i++) {
+    const item = ips[i]!;
+    if (typeof item === 'string') {
+      const parsed = parseIpBytes(item);
+      if (!parsed) throw new TypeError(`Invalid IP address literal: ${item}`);
+      byteList.push(parsed);
+    } else {
+      byteList.push(toBytes(item));
+    }
+  }
+
+  const inferredType =
+    options.rtype !== undefined
+      ? resolveRtype(options.rtype)
+      : byteList[0]?.byteLength === 16
+        ? TYPES.AAAA
+        : TYPES.A;
+  const stride = inferredType === TYPES.AAAA ? 16 : 4;
+  const packed = new Uint8Array(byteList.length * stride);
+  let offset = 0;
+  for (let i = 0; i < byteList.length; i++) {
+    const b = byteList[i]!;
+    if (b.byteLength !== stride) {
+      throw new RangeError(`Expected ${stride}-byte IP octets for rtype ${inferredType}, got ${b.byteLength}`);
+    }
+    packed.set(b, offset);
+    offset += stride;
+  }
+
+  try {
+    return getWasm().buildIpResponseWire(rawQuery, inferredType, packed, ttl, rcode);
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/** Single-pass RFC 8467 EDNS(0) block padding directly on wire bytes without JSON roundtrips. */
+export function padMessageWire(
+  wire: Bytes,
+  blockSize?: number,
+  udpPayloadSize?: number,
+): Uint8Array {
+  const raw = toBytes(wire);
+  if (blockSize !== undefined) {
+    if (!Number.isInteger(blockSize) || blockSize < 1 || blockSize > 65535) {
+      throw new RangeError('blockSize must be an integer in 1..65535');
+    }
+  }
+  const validatedPayload =
+    udpPayloadSize === undefined ? undefined : u16(udpPayloadSize, 'udpPayloadSize');
+  try {
+    return getWasm().padMessageWire(raw, blockSize, validatedPayload);
   } catch (error) {
     throw toError(error);
   }

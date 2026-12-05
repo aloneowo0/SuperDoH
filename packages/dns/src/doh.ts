@@ -3,6 +3,7 @@
  * Zero network I/O and zero Node-only APIs; relies solely on standard Web Fetch & Encoding APIs.
  */
 
+import { getWasm } from './binding.js';
 import {
   FLAGS,
   TYPES,
@@ -89,7 +90,21 @@ export interface ParseDohRequestOptions {
   maxQueryBytes?: number | undefined;
   /** Opt in to GET DNS-JSON (`?name=&type=&cd=`) requests. Default `false`. */
   allowJson?: boolean | undefined;
+  /**
+   * When `true` (and `allowJson: true`), allow wire-format requests (`POST` or `GET ?dns=`)
+   * carrying `Accept: application/dns-json` and report `format: 'json'` as the negotiated output format.
+   */
+  negotiateResponseFormat?: boolean | undefined;
+  /** Assign a random 16-bit DNS transaction ID to GET DNS-JSON queries instead of `0`. Default `false`. */
+  randomizeJsonId?: boolean | undefined;
   /** Optional `AbortSignal` to cancel streaming POST body reads. */
+  signal?: AbortSignal | undefined;
+}
+
+export interface ReadDohResponseOptions {
+  /** Maximum accepted DNS response size in bytes (1..65535). Default `65535`. */
+  maxBytes?: number | undefined;
+  /** Optional `AbortSignal` to cancel streaming response body reads. */
   signal?: AbortSignal | undefined;
 }
 
@@ -122,51 +137,24 @@ export interface FinalizeResponseOptions {
   invalidateRrsets?: DnsQuestion[] | undefined;
 }
 
-function bytesToBase64(data: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < data.byteLength; i += 4096) {
-    const slice = data.subarray(i, i + 4096);
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
-/**
- * Encode DNS wire bytes into canonical unpadded Base64url (RFC 4648 Section 5 / RFC 8484 Section 6).
- */
-export function encodeDnsBase64Url(wire: Uint8Array): string {
-  if (!(wire instanceof Uint8Array)) {
-    throw new TypeError('DNS wire message must be a Uint8Array.');
-  }
-  return bytesToBase64(wire).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
-}
-
-function base64UrlCharValue(code: number): number {
-  if (code >= 65 && code <= 90) return code - 65; // A-Z -> 0..25
-  if (code >= 97 && code <= 122) return code - 71; // a-z -> 26..51
-  if (code >= 48 && code <= 57) return code + 4; // 0-9 -> 52..61
-  if (code === 45) return 62; // '-'
-  if (code === 95) return 63; // '_'
-  return -1;
-}
-
-function isCanonicalBase64UrlTail(value: string): boolean {
-  const rem = value.length & 3;
-  if (rem === 0) return true;
-  if (rem === 1) return false;
-  const lastVal = base64UrlCharValue(value.charCodeAt(value.length - 1));
-  if (lastVal < 0) return false;
-  return rem === 2 ? (lastVal & 0x0f) === 0 : (lastVal & 0x03) === 0;
-}
-
 function toBodyInit(wire: Uint8Array): BodyInit {
   return wire.buffer instanceof ArrayBuffer ? (wire as BodyInit) : new Uint8Array(wire);
 }
 
 /**
- * Decode a strict canonical unpadded Base64url string (RFC 8484 Section 6) into DNS wire bytes.
- * Rejects padding (`=`), non-base64url characters, non-canonical trailing bits, empty values,
- * and payloads exceeding `maxBytes`.
+ * Encode DNS wire bytes into canonical unpadded Base64url (RFC 4648 Section 5 / RFC 8484 Section 6)
+ * via native Rust `base64` (`URL_SAFE_NO_PAD`).
+ */
+export function encodeDnsBase64Url(wire: Uint8Array): string {
+  if (!(wire instanceof Uint8Array)) {
+    throw new TypeError('DNS wire message must be a Uint8Array.');
+  }
+  return getWasm().encodeDnsBase64Url(wire);
+}
+
+/**
+ * Decode a strict canonical unpadded Base64url string (RFC 8484 Section 6) into DNS wire bytes
+ * via native Rust `base64` (`URL_SAFE_NO_PAD`).
  */
 export function decodeDnsBase64Url(
   value: string,
@@ -178,36 +166,19 @@ export function decodeDnsBase64Url(
   if (typeof value !== 'string') {
     throw new DohHttpError(400, 'INVALID_BASE64URL', 'Base64url DNS payload must be a string.');
   }
-  if (value.length > Math.ceil((maxBytes * 4) / 3)) {
-    throw new DohHttpError(414, 'URI_TOO_LONG', 'DNS query exceeds the configured byte limit.');
-  }
-  if (value.length === 0 || (value.length & 3) === 1 || !/^[A-Za-z0-9_-]+$/.test(value)) {
-    throw new DohHttpError(400, 'INVALID_BASE64URL', 'Invalid base64url DNS payload.');
-  }
-  if (!isCanonicalBase64UrlTail(value)) {
-    throw new DohHttpError(400, 'INVALID_BASE64URL', 'Non-canonical base64url DNS payload.');
-  }
-  let standard = value;
-  if (value.indexOf('-') !== -1) standard = standard.replace(/-/g, '+');
-  if (standard.indexOf('_') !== -1) standard = standard.replace(/_/g, '/');
-  const rem = standard.length & 3;
-  const padded = rem === 0 ? standard : rem === 2 ? `${standard}==` : `${standard}=`;
-  let binary: string;
   try {
-    binary = atob(padded);
+    return getWasm().decodeDnsBase64Url(value, Math.min(maxBytes, 0xffffffff));
   } catch (error) {
-    throw new DohHttpError(400, 'INVALID_BASE64URL', 'Invalid base64url DNS payload.', {
-      cause: error,
-    });
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.startsWith('URI_TOO_LONG:')) {
+      throw new DohHttpError(414, 'URI_TOO_LONG', msg.slice('URI_TOO_LONG:'.length));
+    }
+    throw new DohHttpError(
+      400,
+      'INVALID_BASE64URL',
+      msg.startsWith('INVALID_BASE64URL:') ? msg.slice('INVALID_BASE64URL:'.length) : msg,
+    );
   }
-  const result = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    result[i] = binary.charCodeAt(i);
-  }
-  if (result.byteLength > maxBytes) {
-    throw new DohHttpError(414, 'URI_TOO_LONG', 'DNS query exceeds the configured byte limit.');
-  }
-  return result;
 }
 
 /**
@@ -584,6 +555,31 @@ function validateQueryWire(wire: Uint8Array, format: DohFormat): ParsedMessage {
   return parsed;
 }
 
+function prefersDnsJson(accept: string | null): boolean {
+  if (!accept) return false;
+  let jsonQuality = -1;
+  let wireQuality = -1;
+  for (const part of accept.split(',')) {
+    const segments = toAsciiLowerCase(part.trim()).split(';');
+    const media = segments[0]?.trim();
+    if (media !== DNS_JSON_MEDIA_TYPE && media !== DNS_MEDIA_TYPE) continue;
+    let weight = 1;
+    const qSegment = segments.slice(1).find((s) => s.trim().startsWith('q='));
+    if (qSegment !== undefined) {
+      const qStr = qSegment.trim().slice(2).trim();
+      if (qStr.length === 0) continue;
+      weight = Number(qStr);
+      if (!Number.isFinite(weight) || weight < 0 || weight > 1) continue;
+    }
+    if (media === DNS_JSON_MEDIA_TYPE && weight > jsonQuality) {
+      jsonQuality = weight;
+    } else if (media === DNS_MEDIA_TYPE && weight > wireQuality) {
+      wireQuality = weight;
+    }
+  }
+  return jsonQuality > 0 && jsonQuality >= wireQuality;
+}
+
 /**
  * Parse and validate an incoming RFC 8484 DoH request (GET `?dns=`, POST `application/dns-message`)
  * or opt-in GET DNS-JSON request (`?name=&type=&cd=` when `allowJson: true`).
@@ -598,6 +594,7 @@ export async function parseDohRequest(
     throw new RangeError('maxQueryBytes must be an integer in 1..65535.');
   }
   const allowJson = options.allowJson === true;
+  const negotiate = allowJson && options.negotiateResponseFormat === true;
   if (options.signal?.aborted) {
     throw new DohHttpError(408, 'REQUEST_TIMEOUT', 'DoH request was cancelled.');
   }
@@ -608,6 +605,13 @@ export async function parseDohRequest(
   } catch (error) {
     throw new DohHttpError(400, 'INVALID_HTTP', 'Invalid request URL.', { cause: error });
   }
+
+  if (request.method === 'GET' && url.searchParams.has('dns') && url.searchParams.has('name')) {
+    throw new DohHttpError(400, 'INVALID_PARAMETER', 'Ambiguous DoH query parameters.');
+  }
+
+  const acceptHeader = request.headers.get('Accept');
+  const wantsJsonOutput = negotiate && prefersDnsJson(acceptHeader);
 
   const isJson = hasJsonIntent(request, url);
   if (isJson) {
@@ -621,7 +625,14 @@ export async function parseDohRequest(
         format: 'json',
       });
     }
-    const wire = buildJsonQueryWire(url, maxQueryBytes, request.headers.get('Accept'));
+    const wire = buildJsonQueryWire(url, maxQueryBytes, acceptHeader);
+    if (options.randomizeJsonId === true) {
+      const idBuf = new Uint16Array(1);
+      crypto.getRandomValues(idBuf);
+      const id = idBuf[0]!;
+      wire[0] = (id >>> 8) & 0xff;
+      wire[1] = id & 0xff;
+    }
     const query = validateQueryWire(wire, 'json');
     return { wire, format: 'json', query };
   }
@@ -629,7 +640,10 @@ export async function parseDohRequest(
   if (request.method !== 'GET' && request.method !== 'POST') {
     throw new DohHttpError(405, 'METHOD_NOT_ALLOWED', 'DoH requests require GET or POST.');
   }
-  if (!acceptsMediaType(request.headers.get('Accept'), DNS_MEDIA_TYPE)) {
+  const acceptableWireOrNegotiated =
+    acceptsMediaType(acceptHeader, DNS_MEDIA_TYPE) ||
+    (negotiate && acceptsMediaType(acceptHeader, DNS_JSON_MEDIA_TYPE));
+  if (!acceptableWireOrNegotiated) {
     throw new DohHttpError(
       406,
       'NOT_ACCEPTABLE',
@@ -701,8 +715,51 @@ export async function parseDohRequest(
     }
   }
 
-  const query = validateQueryWire(wire, 'wire');
-  return { wire, format: 'wire', query };
+  const outFormat: DohFormat = wantsJsonOutput ? 'json' : 'wire';
+  const query = validateQueryWire(wire, outFormat);
+  return { wire, format: outFormat, query };
+}
+
+/** Safely cancel an unread HTTP `Response` body stream without unhandled rejections. */
+export function cancelDohBody(
+  response: { readonly body?: ReadableStream<Uint8Array> | null | undefined } | null | undefined,
+): void {
+  if (!response?.body) return;
+  try {
+    void response.body.cancel().catch(() => {});
+  } catch {
+    // Best-effort cancellation.
+  }
+}
+
+/**
+ * Read a bounded DNS wire-format `Response` body (single pass, zero `Response.clone()`, default `<= 65535` bytes).
+ * Rejects early on `Content-Length` overflow and cancels the stream immediately on limit violation or abort.
+ */
+export async function readDohResponse(
+  response: Pick<Response, 'headers' | 'body'>,
+  options: ReadDohResponseOptions = {},
+): Promise<Uint8Array> {
+  const maxBytes = options.maxBytes ?? MAX_DNS_WIRE_BYTES;
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_DNS_WIRE_BYTES) {
+    throw new RangeError('maxBytes must be an integer in 1..65535.');
+  }
+  const cl = response.headers.get('Content-Length');
+  if (cl !== null) {
+    const trimmed = cl.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+      cancelDohBody(response);
+      throw new RangeError(`DNS response exceeds ${maxBytes} bytes.`);
+    }
+  }
+  try {
+    return await readBoundedBody(response.body, maxBytes, options.signal);
+  } catch (error) {
+    if (error instanceof DohHttpError && error.code === 'PAYLOAD_TOO_LARGE') {
+      throw new RangeError(`DNS response exceeds ${maxBytes} bytes.`);
+    }
+    throw error;
+  }
 }
 
 /**

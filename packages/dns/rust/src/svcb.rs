@@ -3,9 +3,9 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use core::net::{Ipv4Addr, Ipv6Addr};
 use domain::base::Name;
 use domain::base::iana::SvcParamKey;
-use domain::base::net::{Ipv4Addr, Ipv6Addr};
 use domain::rdata::svcb::{
     SvcParams, SvcParamsBuilder, UnknownSvcParam,
     value::{DohPath, Ech, TlsSupportedGroups},

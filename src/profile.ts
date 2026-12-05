@@ -3,18 +3,13 @@
  */
 
 import {
-  SVC_PARAMS,
   TYPES,
   buildQuery,
-  parseMessage,
+  parseIpBytes,
   type ExtractedIp,
-  type ParsedMessage,
 } from '@superdoh/dns';
-import {
-  matchCompiledBytes,
-  parseIpv4ToUint32,
-  parseIpv6ToBigInt,
-} from './cidr.js';
+import { inspectHttpsWire } from '@superdoh/dns/ech';
+import { matchCompiledBytes } from './cidr.js';
 import { getEchConfig, injectHttpsEch } from './ech.js';
 import { buildIpResponseWire, buildServfailWire, prepareQuery } from './edns.js';
 import { queryDualPath } from './upstream.js';
@@ -216,20 +211,9 @@ function deduplicateBytes(list: readonly Uint8Array[]): Uint8Array[] {
 }
 
 function parseIpToBytes(ip: string, expectedFamily: 4 | 6): Uint8Array | null {
-  if (expectedFamily === 4) {
-    const n = parseIpv4ToUint32(ip);
-    if (n === null) return null;
-    return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
-  }
-  const bn = parseIpv6ToBigInt(ip);
-  if (bn === null) return null;
-  const out = new Uint8Array(16);
-  let rem = bn;
-  for (let i = 15; i >= 0; i--) {
-    out[i] = Number(rem & 0xffn);
-    rem >>= 8n;
-  }
-  return out;
+  const bytes = parseIpBytes(ip);
+  const expectedLen = expectedFamily === 4 ? 4 : 16;
+  return bytes !== null && bytes.byteLength === expectedLen ? bytes : null;
 }
 
 function matchBytesAgainstEchProfiles<T extends ServiceProfile>(
@@ -265,52 +249,26 @@ export async function applyHttpsEchPolicy(
 
   // Step 1: Domain rule match (zero extra queries).
   let matchedProfile = matchDomainProfiles(clientReq.qname, echProfiles);
-  let parsedMsg: ParsedMessage | undefined;
 
   if (!matchedProfile) {
-    // Step 2: Inspect ipv4hint / ipv6hint SvcParams on ServiceMode HTTPS records (zero extra queries).
+    // Step 2: Single-pass WASM inspection of ipv4hint / ipv6hint SvcParams (zero JSON AST, zero extra queries).
+    let summary;
     try {
-      parsedMsg = parseMessage(flow.wire);
+      summary = inspectHttpsWire(flow.wire);
     } catch {
       return flow;
     }
 
-    if (parsedMsg.rcode !== 0) {
+    if (summary.rcode !== 0) {
       return flow;
     }
 
-    let hasAddressHints = false;
-    for (let i = 0; i < parsedMsg.answers.length && !matchedProfile; i++) {
-      const rec = parsedMsg.answers[i]!;
-      if (rec.rtype !== TYPES.HTTPS || !('Https' in rec.rdata)) continue;
-      if (rec.rdata.Https.priority === 0) continue;
-
-      const params = rec.rdata.Https.params;
-      for (let j = 0; j < params.length && !matchedProfile; j++) {
-        const param = params[j]!;
-        const data = param.data;
-        if (param.key === SVC_PARAMS.IPV4HINT && data.length >= 4) {
-          hasAddressHints = true;
-          for (let off = 0; off + 4 <= data.length; off += 4) {
-            const slice = data.slice(off, off + 4);
-            const hit = matchBytesAgainstEchProfiles(slice, echProfiles);
-            if (hit) {
-              matchedProfile = hit;
-              break;
-            }
-          }
-        } else if (param.key === SVC_PARAMS.IPV6HINT && data.length >= 16) {
-          hasAddressHints = true;
-          for (let off = 0; off + 16 <= data.length; off += 16) {
-            const slice = data.slice(off, off + 16);
-            const hit = matchBytesAgainstEchProfiles(slice, echProfiles);
-            if (hit) {
-              matchedProfile = hit;
-              break;
-            }
-          }
-        }
-      }
+    const hasAddressHints = summary.ipv4Hints.length > 0 || summary.ipv6Hints.length > 0;
+    for (let i = 0; i < summary.ipv4Hints.length && !matchedProfile; i++) {
+      matchedProfile = matchBytesAgainstEchProfiles(summary.ipv4Hints[i]!, echProfiles);
+    }
+    for (let i = 0; i < summary.ipv6Hints.length && !matchedProfile; i++) {
+      matchedProfile = matchBytesAgainstEchProfiles(summary.ipv6Hints[i]!, echProfiles);
     }
 
     if (!matchedProfile && hasAddressHints) {
@@ -339,7 +297,6 @@ export async function applyHttpsEchPolicy(
     clientReq.wire,
     matchedProfile.ech,
     echConfig,
-    parsedMsg,
   );
   if (!injected.changed) {
     return flow;
@@ -369,7 +326,7 @@ export async function resolveWithProfiles(
     const domainProfile = matchDomainProfiles(clientReq.qname, activeProfiles);
     if (domainProfile?.blockIpv6) {
       return {
-        wire: buildIpResponseWire(clientReq.query, TYPES.AAAA, [], 60, 0),
+        wire: buildIpResponseWire(clientReq.wire, TYPES.AAAA, [], 60, 0),
         rcode: 0,
         answerCount: 0,
       };
@@ -438,7 +395,7 @@ export async function resolveWithProfiles(
 
   if (clientReq.qtype === TYPES.AAAA && profile.blockIpv6) {
     return {
-      wire: buildIpResponseWire(clientReq.query, TYPES.AAAA, [], 60, 0),
+      wire: buildIpResponseWire(clientReq.wire, TYPES.AAAA, [], 60, 0),
       upstreamTime: stage1.upstreamTime,
       rcode: 0,
       answerCount: 0,
@@ -453,18 +410,13 @@ export async function resolveWithProfiles(
   if (address.kind === 'preferred') {
     const verifyCidrs = address.verifyCidrs;
     const rawPrefWire = buildQuery(address.domain, clientReq.qtype, randomQueryId());
-    let prefQueryWire = rawPrefWire;
-    try {
-      prefQueryWire = prepareQuery(
-        parseMessage(rawPrefWire),
-        rawPrefWire,
-        clientIP,
-        config.ecsPrefix4,
-        config.ecsPrefix6,
-      );
-    } catch {
-      prefQueryWire = rawPrefWire;
-    }
+    const prefQueryWire = prepareQuery(
+      null,
+      rawPrefWire,
+      clientIP,
+      config.ecsPrefix4,
+      config.ecsPrefix6,
+    );
 
     const prefRes = await queryDualPath(prefQueryWire, config.upstreams, {
       timeoutMs: address.timeoutMs ?? config.preferredTimeoutMs,
@@ -492,7 +444,7 @@ export async function resolveWithProfiles(
       if (deduped.length > 0) {
         return {
           wire: buildIpResponseWire(
-            clientReq.query,
+            clientReq.wire,
             clientReq.qtype,
             deduped,
             address.ttl ?? 60,
@@ -568,7 +520,7 @@ export async function resolveWithProfiles(
     }
     const combined = deduplicateBytes([...staticBytes, ...stage1Bytes]);
     return {
-      wire: buildIpResponseWire(clientReq.query, clientReq.qtype, combined, ttl, 0),
+      wire: buildIpResponseWire(clientReq.wire, clientReq.qtype, combined, ttl, 0),
       upstreamTime: stage1.upstreamTime,
       rcode: 0,
       answerCount: combined.length,
@@ -581,7 +533,7 @@ export async function resolveWithProfiles(
     }
     const deduped = deduplicateBytes(staticBytes);
     return {
-      wire: buildIpResponseWire(clientReq.query, clientReq.qtype, deduped, ttl, 0),
+      wire: buildIpResponseWire(clientReq.wire, clientReq.qtype, deduped, ttl, 0),
       upstreamTime: stage1.upstreamTime,
       rcode: 0,
       answerCount: deduped.length,
@@ -600,7 +552,7 @@ export async function resolveWithProfiles(
 
   if (combined.length > 0) {
     return {
-      wire: buildIpResponseWire(clientReq.query, clientReq.qtype, combined, ttl, 0),
+      wire: buildIpResponseWire(clientReq.wire, clientReq.qtype, combined, ttl, 0),
       upstreamTime: stage1.upstreamTime,
       rcode: 0,
       answerCount: combined.length,

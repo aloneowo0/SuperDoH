@@ -2,7 +2,9 @@ use crate::edns;
 use crate::rdata::{self, Rdata};
 use domain::base::iana::{Class, Rtype};
 use domain::base::name::FlattenInto;
-use domain::base::{Message, MessageBuilder, Name, ParsedName, Ttl, UnknownRecordData};
+use domain::base::{
+    Message, MessageBuilder, Name, ParsedName, StaticCompressor, Ttl, UnknownRecordData,
+};
 use domain::rdata::AllRecordData;
 use serde::{Deserialize, Serialize};
 
@@ -73,9 +75,10 @@ pub fn parse(bytes: &[u8], include_display: bool) -> Result<Packet, String> {
     let msg = Message::from_slice(bytes).map_err(|e| e.to_string())?;
     let counts = msg.header_counts();
     let max_rrs = bytes.len() / 12;
+    let (q_sec, ans_sec, auth_sec, add_sec) = msg.sections().map_err(|e| e.to_string())?;
 
     let mut questions = Vec::with_capacity(usize::from(counts.qdcount()).min(bytes.len() / 5));
-    for q in msg.question() {
+    for q in q_sec {
         let q = q.map_err(|e| e.to_string())?;
         questions.push(Question {
             name: display_name(q.qname()),
@@ -92,11 +95,7 @@ pub fn parse(bytes: &[u8], include_display: bool) -> Result<Packet, String> {
     let mut end = 12;
     let mut opt_count = 0usize;
 
-    for (section_idx, group) in [msg.answer(), msg.authority(), msg.additional()]
-        .into_iter()
-        .enumerate()
-    {
-        let mut group = group.map_err(|e| e.to_string())?;
+    for (section_idx, mut group) in [ans_sec, auth_sec, add_sec].into_iter().enumerate() {
         let records = &mut sections[section_idx];
         for raw in group.by_ref() {
             let rr = raw
@@ -210,9 +209,11 @@ pub fn encode_parts(
     let est_cap = (64 + questions.len() * 24 + total_rrs * 48)
         .max(usize::from(options.pad_block_size.unwrap_or(0)))
         .min(65535);
-    let Ok(mut b) = MessageBuilder::from_target(Vec::with_capacity(est_cap));
+    let Ok(mut b) =
+        MessageBuilder::from_target(StaticCompressor::new(Vec::with_capacity(est_cap)));
     b.header_mut().set_id(id);
-    b.set_push_limit(65535);
+    // Note: domain::base::MessageBuilder::set_push_limit checks `new_pos >= limit` (exclusive).
+    b.set_push_limit(65536);
 
     let mut b = b.question();
     for q in questions {
@@ -392,7 +393,7 @@ pub fn encode_parts(
         .map_err(|e| e.to_string())?;
     }
 
-    let mut out = b.finish();
+    let mut out = b.finish().into_target();
     out[2..4].copy_from_slice(&flags.to_be_bytes());
     if out.len() > 65535 {
         return Err("DNS message exceeds 65535 bytes".into());
@@ -402,9 +403,10 @@ pub fn encode_parts(
 
 /// Fast direct query builder without intermediate Packet allocation or JSON.
 pub fn query(name_value: &str, rtype: u16, id: u16, flags: u16, class: u16) -> Result<Vec<u8>, String> {
-    let Ok(mut b) = MessageBuilder::from_target(Vec::with_capacity(20 + name_value.len()));
+    let Ok(mut b) =
+        MessageBuilder::from_target(StaticCompressor::new(Vec::with_capacity(20 + name_value.len())));
     b.header_mut().set_id(id);
-    b.set_push_limit(65535);
+    b.set_push_limit(65536);
     let mut b = b.question();
     if name_value == "." {
         b.push((
@@ -418,7 +420,7 @@ pub fn query(name_value: &str, rtype: u16, id: u16, flags: u16, class: u16) -> R
         b.push((&qname, Rtype::from_int(rtype), Class::from_int(class)))
             .map_err(|e| e.to_string())?;
     }
-    let mut out = b.finish();
+    let mut out = b.finish().into_target();
     out[2..4].copy_from_slice(&flags.to_be_bytes());
     Ok(out)
 }

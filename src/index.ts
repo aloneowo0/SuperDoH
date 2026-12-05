@@ -106,7 +106,7 @@ export function createWorkerHandler(
           normalizeDomain(parsedReq.qname) === CANARY_DOMAIN &&
           (parsedReq.qtype === TYPES.A || parsedReq.qtype === TYPES.AAAA)
         ) {
-          const wire = buildIpResponseWire(parsedReq.query, parsedReq.qtype, [], 60, 3);
+          const wire = buildIpResponseWire(parsedReq.wire, parsedReq.qtype, [], 60, 3);
           const flow: DnsFlowResult = { wire, rcode: 3, answerCount: 0 };
           return createFinalDohResponse(flow, parsedReq.format);
         }

@@ -1,17 +1,14 @@
 /**
- * Pure zero-network Encrypted Client Hello (ECH) config parsing and HTTPS/SVCB record helpers.
- * Parses RFC 9849 / draft-ietf-tls-esni-18 ECHConfigList structures without performing any network I/O.
+ * Zero-network Encrypted Client Hello (ECH) config parsing, wire inspection, and HTTPS/SVCB record helpers
+ * backed by native Rust/WASM (`octseq::Parser`, `base64`, and `domain`).
  */
 
+import { getWasm } from './binding.js';
 import { SVC_PARAMS, TYPES, getSvcParam, normalizeDomainName, setSvcParam } from './core.js';
 import type { Bytes, DnsMessage, DnsQuestion, DnsRecord, ServiceBinding } from './types.js';
 
 /** RFC 9849 / draft-ietf-tls-esni-18 ECHConfig version identifier (`0xfe0d`). */
 export const ECH_VERSION_DRAFT_18 = 0xfe0d as const;
-
-const MAX_ECH_CONFIG_LIST_BYTES = 65537;
-const MAX_ECH_CONFIG_LIST_BASE64_CHARS = 87384;
-const HPKE_KEM_DHKEM_X25519_HKDF_SHA256 = 0x0020;
 
 export type EchConfigErrorCode = 'INVALID_BASE64' | 'LIMIT' | 'MALFORMED';
 
@@ -87,117 +84,69 @@ export interface ApplyHttpsEchResult {
   invalidatedRrsets: DnsQuestion[];
 }
 
-function bytesToBase64(data: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < data.byteLength; i += 4096) {
-    const slice = data.subarray(i, i + 4096);
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
+export interface HttpsWireSummary {
+  /** Full 12-bit RCODE (including extended OPT RCODE). */
+  rcode: number;
+  /** Total RR count in the Answer section. */
+  answerCount: number;
+  /** Number of ServiceMode (`priority > 0`) HTTPS records in the Answer section. */
+  serviceModeCount: number;
+  /** Distinct canonical Base64 ECHConfigList strings found in ServiceMode HTTPS answers. */
+  echConfigs: string[];
+  /** UTF-8 ALPN protocol IDs from the first ServiceMode HTTPS answer carrying ALPN. */
+  alpn: string[];
+  /** Raw 4-byte IPv4 hint octets across ServiceMode HTTPS answers. */
+  ipv4Hints: Uint8Array[];
+  /** Raw 16-byte IPv6 hint octets across ServiceMode HTTPS answers. */
+  ipv6Hints: Uint8Array[];
 }
 
-function base64CharValue(code: number): number {
-  if (code >= 65 && code <= 90) return code - 65; // A-Z -> 0..25
-  if (code >= 97 && code <= 122) return code - 71; // a-z -> 26..51
-  if (code >= 48 && code <= 57) return code + 4; // 0-9 -> 52..61
-  if (code === 43 || code === 45) return 62; // '+' or '-'
-  if (code === 47 || code === 95) return 63; // '/' or '_'
-  return -1;
+export interface RewriteHttpsEchOptions {
+  /** Fallback ALPN list injected when synthesizing or when an HTTPS answer lacks ALPN. */
+  alpn?: readonly string[] | undefined;
+  /** Strip CNAME chains and synthesize a single clean ServiceMode HTTPS record (`priority = 1, target = "."`). */
+  stripCname?: boolean | undefined;
+  /** TTL (seconds) used when synthesizing a fresh ServiceMode HTTPS record. Default `300`. */
+  ttl?: number | undefined;
 }
 
-function isCanonicalBase64Tail(input: string, significantLength: number): boolean {
-  const rem = significantLength & 3;
-  if (rem === 0) return true;
-  if (rem === 1) return false;
-  const lastVal = base64CharValue(input.charCodeAt(significantLength - 1));
-  if (lastVal < 0) return false;
-  return rem === 2 ? (lastVal & 0x0f) === 0 : (lastVal & 0x03) === 0;
+export type RewriteHttpsEchStatus = 'injected' | 'built' | 'rcode_not_noerror' | 'failed';
+
+export interface RewriteHttpsEchResult {
+  readonly wire: Uint8Array;
+  readonly changed: boolean;
+  readonly status: RewriteHttpsEchStatus;
 }
 
-function decodeBase64String(input: string): { bytes: Uint8Array; base64: string } {
-  if (input.length === 0) {
-    throw new EchConfigError('INVALID_BASE64', 'ECHConfigList Base64 string must not be empty.');
-  }
-  if (input.length > MAX_ECH_CONFIG_LIST_BASE64_CHARS) {
-    throw new EchConfigError('LIMIT', 'ECHConfigList exceeds its uint16 vector size.');
-  }
-
-  const isStandard = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
-    input,
-  );
-  const isPaddedBase64Url =
-    !isStandard && /^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}==|[A-Za-z0-9_-]{3}=)$/.test(input);
-  const isUnpaddedBase64Url =
-    !isStandard &&
-    !isPaddedBase64Url &&
-    (input.length & 3) !== 1 &&
-    /^[A-Za-z0-9_-]+$/.test(input);
-  if (!isStandard && !isPaddedBase64Url && !isUnpaddedBase64Url) {
-    throw new EchConfigError(
-      'INVALID_BASE64',
-      'ECHConfigList must be valid Base64 or Base64url.',
-    );
-  }
-
-  const significantLength = input.endsWith('==')
-    ? input.length - 2
-    : input.endsWith('=')
-      ? input.length - 1
-      : input.length;
-
-  if (!isCanonicalBase64Tail(input, significantLength)) {
-    throw new EchConfigError(
-      'INVALID_BASE64',
-      isStandard ? 'Non-canonical Base64 ECHConfigList.' : 'Non-canonical Base64url ECHConfigList.',
-    );
-  }
-
-  let standard: string;
-  if (isStandard) {
-    standard = input;
-  } else {
-    let converted = input;
-    if (converted.indexOf('-') !== -1) converted = converted.replace(/-/g, '+');
-    if (converted.indexOf('_') !== -1) converted = converted.replace(/_/g, '/');
-    if (isPaddedBase64Url) {
-      standard = converted;
-    } else {
-      const rem = converted.length & 3;
-      standard = rem === 0 ? converted : rem === 2 ? `${converted}==` : `${converted}=`;
-    }
-  }
-
-  let binary: string;
-  try {
-    binary = atob(standard);
-  } catch (error) {
-    throw new EchConfigError('INVALID_BASE64', 'Invalid Base64 ECHConfigList.', { cause: error });
-  }
-
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return { bytes: out, base64: standard };
+interface RawParsedEchDto {
+  bytes: number[];
+  base64: string;
+  configs: Array<
+    | {
+        version: typeof ECH_VERSION_DRAFT_18;
+        known: true;
+        contents: number[];
+        configId: number;
+        kemId: number;
+        publicKey: number[];
+        cipherSuites: EchCipherSuite[];
+        maximumNameLength: number;
+        publicName: string;
+        extensions: Array<{ type: number; data: number[] }>;
+      }
+    | {
+        version: number;
+        known: false;
+        contents: number[];
+      }
+  >;
 }
 
-function toInputBytes(input: string | Bytes): {
-  data: Uint8Array;
-  owned: boolean;
-  base64?: string;
-} {
-  if (typeof input === 'string') {
-    const decoded = decodeBase64String(input);
-    return { data: decoded.bytes, owned: true, base64: decoded.base64 };
-  }
-  if (input instanceof ArrayBuffer) {
-    return { data: new Uint8Array(input), owned: false };
-  }
+function toBytesView(input: Bytes): Uint8Array {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
   if (ArrayBuffer.isView(input)) {
-    return {
-      data: new Uint8Array(input.buffer, input.byteOffset, input.byteLength),
-      owned: false,
-    };
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
   if (Array.isArray(input)) {
     const out = new Uint8Array(input.length);
@@ -208,191 +157,160 @@ function toInputBytes(input: string | Bytes): {
       }
       out[i] = byte;
     }
-    return { data: out, owned: true };
+    return out;
   }
   throw new TypeError('Expected a Base64 string, ArrayBuffer, ArrayBufferView, or byte array.');
 }
 
-class Cursor {
-  private readonly data: Uint8Array;
-  private offset = 0;
-
-  constructor(data: Uint8Array) {
-    this.data = data;
+function mapWasmEchError(error: unknown): EchConfigError {
+  const raw = error instanceof Error ? error.message : String(error);
+  if (raw.startsWith('INVALID_BASE64:')) {
+    return new EchConfigError('INVALID_BASE64', raw.slice('INVALID_BASE64:'.length));
   }
-
-  get remaining(): number {
-    return this.data.byteLength - this.offset;
+  if (raw.startsWith('LIMIT:')) {
+    return new EchConfigError('LIMIT', raw.slice('LIMIT:'.length));
   }
-
-  take(n: number): Uint8Array {
-    if (!Number.isInteger(n) || n < 0 || n > this.remaining) {
-      throw new EchConfigError('MALFORMED', 'Truncated ECH protocol field.');
-    }
-    const out = this.data.slice(this.offset, this.offset + n);
-    this.offset += n;
-    return out;
+  if (raw.startsWith('MALFORMED:')) {
+    return new EchConfigError('MALFORMED', raw.slice('MALFORMED:'.length));
   }
-
-  view(n: number): Uint8Array {
-    if (!Number.isInteger(n) || n < 0 || n > this.remaining) {
-      throw new EchConfigError('MALFORMED', 'Truncated ECH protocol field.');
-    }
-    const out = this.data.subarray(this.offset, this.offset + n);
-    this.offset += n;
-    return out;
-  }
-
-  uint8(): number {
-    if (this.remaining < 1) {
-      throw new EchConfigError('MALFORMED', 'Truncated ECH protocol field.');
-    }
-    const byte = this.data[this.offset];
-    if (byte === undefined) {
-      throw new EchConfigError('MALFORMED', 'Truncated ECH uint8 field.');
-    }
-    this.offset += 1;
-    return byte;
-  }
-
-  uint16(): number {
-    if (this.remaining < 2) {
-      throw new EchConfigError('MALFORMED', 'Truncated ECH protocol field.');
-    }
-    const hi = this.data[this.offset];
-    const lo = this.data[this.offset + 1];
-    if (hi === undefined || lo === undefined) {
-      throw new EchConfigError('MALFORMED', 'Truncated ECH uint16 field.');
-    }
-    this.offset += 2;
-    return (hi << 8) | lo;
-  }
-
-  vec8View(): Uint8Array {
-    return this.view(this.uint8());
-  }
-
-  vec16(): Uint8Array {
-    return this.take(this.uint16());
-  }
-
-  vec16View(): Uint8Array {
-    return this.view(this.uint16());
-  }
-
-  end(): void {
-    if (this.remaining !== 0) {
-      throw new EchConfigError('MALFORMED', 'Unexpected trailing ECH bytes.');
-    }
-  }
-}
-
-function parseExtensions(data: Uint8Array): EchExtension[] {
-  const cursor = new Cursor(data);
-  const seen = new Set<number>();
-  const extensions: EchExtension[] = [];
-  while (cursor.remaining > 0) {
-    const type = cursor.uint16();
-    const value = cursor.vec16();
-    if (seen.has(type)) {
-      throw new EchConfigError('MALFORMED', 'Duplicate ECH extension.');
-    }
-    seen.add(type);
-    extensions.push({ type, data: value });
-  }
-  return extensions;
+  return new EchConfigError('MALFORMED', raw);
 }
 
 /**
- * Parse an RFC 9849 / draft-18 ECHConfigList from a Base64/Base64url string or raw wire bytes.
- * Validates structural encoding only; does not establish server identity or key freshness.
+ * Parse an RFC 9849 / draft-18 ECHConfigList from a Base64/Base64url string or raw wire bytes
+ * via native Rust `octseq::Parser` and `base64`.
  */
 export function parseEchConfigList(input: string | Bytes): ParsedEchConfigList {
-  const { data, owned, base64 } = toInputBytes(input);
-  if (data.byteLength > MAX_ECH_CONFIG_LIST_BYTES) {
-    throw new EchConfigError('LIMIT', 'ECHConfigList exceeds its uint16 vector size.');
+  let jsonStr: string;
+  if (typeof input === 'string') {
+    try {
+      jsonStr = getWasm().parseEchConfigListStrJson(input);
+    } catch (error) {
+      throw mapWasmEchError(error);
+    }
+  } else {
+    const view = toBytesView(input);
+    try {
+      jsonStr = getWasm().parseEchConfigListBytesJson(view);
+    } catch (error) {
+      throw mapWasmEchError(error);
+    }
   }
 
-  const outer = new Cursor(data);
-  const list = new Cursor(outer.vec16View());
-  outer.end();
-  if (list.remaining === 0) {
-    throw new EchConfigError('MALFORMED', 'ECHConfigList must not be empty.');
-  }
-
-  const configs: ParsedEchConfig[] = [];
-  while (list.remaining > 0) {
-    const version = list.uint16();
-    const contents = list.vec16();
-    if (version !== ECH_VERSION_DRAFT_18) {
-      configs.push({ version, known: false, contents });
-      continue;
-    }
-
-    const cfg = new Cursor(contents);
-    const configId = cfg.uint8();
-    const kemId = cfg.uint16();
-    const publicKey = cfg.vec16();
-    if (
-      publicKey.byteLength === 0 ||
-      (kemId === HPKE_KEM_DHKEM_X25519_HKDF_SHA256 && publicKey.byteLength !== 32)
-    ) {
-      throw new EchConfigError('MALFORMED', 'Invalid ECH public key length.');
-    }
-
-    const suitesCursor = new Cursor(cfg.vec16View());
-    if (suitesCursor.remaining === 0 || suitesCursor.remaining % 4 !== 0) {
-      throw new EchConfigError('MALFORMED', 'Invalid ECH cipher suites.');
-    }
-    const cipherSuites: EchCipherSuite[] = [];
-    while (suitesCursor.remaining > 0) {
-      cipherSuites.push({
-        kdfId: suitesCursor.uint16(),
-        aeadId: suitesCursor.uint16(),
-      });
-    }
-
-    const maximumNameLength = cfg.uint8();
-    const nameBytes = cfg.vec8View();
-    const publicName = String.fromCharCode(...nameBytes);
-    const labels = publicName.split('.');
-    const lastLabel = labels[labels.length - 1];
-    if (
-      publicName.length === 0 ||
-      publicName.length > 253 ||
-      lastLabel === undefined ||
-      !labels.every(
-        (label) =>
-          label.length >= 1 &&
-          label.length <= 63 &&
-          /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label),
-      ) ||
-      /^(?:[0-9]+|0x[0-9a-f]*)$/i.test(lastLabel)
-    ) {
-      throw new EchConfigError('MALFORMED', 'ECH public_name must be an ASCII DNS hostname.');
-    }
-
-    const extensions = parseExtensions(cfg.vec16View());
-    cfg.end();
-
-    configs.push({
-      version: ECH_VERSION_DRAFT_18,
-      known: true,
-      contents,
-      configId,
-      kemId,
-      publicKey,
-      cipherSuites,
-      maximumNameLength,
-      publicName,
-      extensions,
-    });
-  }
-
+  const dto = JSON.parse(jsonStr) as RawParsedEchDto;
   return {
-    bytes: owned ? data : data.slice(),
-    base64: base64 ?? bytesToBase64(data),
-    configs,
+    bytes: Uint8Array.from(dto.bytes),
+    base64: dto.base64,
+    configs: dto.configs.map((cfg) =>
+      cfg.known
+        ? {
+            version: ECH_VERSION_DRAFT_18,
+            known: true,
+            contents: Uint8Array.from(cfg.contents),
+            configId: cfg.configId,
+            kemId: cfg.kemId,
+            publicKey: Uint8Array.from(cfg.publicKey),
+            cipherSuites: cfg.cipherSuites,
+            maximumNameLength: cfg.maximumNameLength,
+            publicName: cfg.publicName,
+            extensions: cfg.extensions.map((ext) => ({
+              type: ext.type,
+              data: Uint8Array.from(ext.data),
+            })),
+          }
+        : {
+            version: cfg.version,
+            known: false,
+            contents: Uint8Array.from(cfg.contents),
+          },
+    ),
+  };
+}
+
+/**
+ * Single-pass zero-AST wire inspection of an `HTTPS(65)` DNS response:
+ * extracts full 12-bit RCODE, ServiceMode record count, distinct Base64 ECH configs,
+ * ALPN strings, and raw `ipv4hint` / `ipv6hint` byte arrays directly in WASM.
+ */
+export function inspectHttpsWire(responseWire: Bytes): HttpsWireSummary {
+  const raw = toBytesView(responseWire);
+  let jsonStr: string;
+  try {
+    jsonStr = getWasm().inspectHttpsWireJson(raw);
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+  const dto = JSON.parse(jsonStr) as {
+    rcode: number;
+    answerCount: number;
+    serviceModeCount: number;
+    echConfigs: string[];
+    alpn: string[];
+    ipv4Hints: number[][];
+    ipv6Hints: number[][];
+  };
+  return {
+    rcode: dto.rcode,
+    answerCount: dto.answerCount,
+    serviceModeCount: dto.serviceModeCount,
+    echConfigs: dto.echConfigs,
+    alpn: dto.alpn,
+    ipv4Hints: dto.ipv4Hints.map((b) => Uint8Array.from(b)),
+    ipv6Hints: dto.ipv6Hints.map((b) => Uint8Array.from(b)),
+  };
+}
+
+/**
+ * Single-pass `wire -> wire` HTTPS(65) ECH injection or synthesis in native Rust WASM:
+ * updates ServiceMode records (preserving CNAMEs unless `stripCname: true`) or synthesizes
+ * a clean ServiceMode record when none exist, clearing `TC`/`AD`, stripping `TSIG`/`SIG(0)`,
+ * and selectively stripping covered `HTTPS` `RRSIG`s with `StaticCompressor` name compression.
+ */
+export function rewriteHttpsEchWire(
+  responseWire: Bytes,
+  queryWire: Bytes,
+  echConfig: string | Bytes,
+  options: RewriteHttpsEchOptions = {},
+): RewriteHttpsEchResult {
+  const rawResp = toBytesView(responseWire);
+  const rawQuery = toBytesView(queryWire);
+  const echBytes =
+    typeof echConfig === 'string'
+      ? (() => {
+          try {
+            return getWasm().decodeEchBase64(echConfig);
+          } catch (error) {
+            throw mapWasmEchError(error);
+          }
+        })()
+      : toBytesView(echConfig);
+  const alpnJson = JSON.stringify(options.alpn ?? []);
+  const stripCname = options.stripCname === true;
+  const ttl = options.ttl ?? 300;
+
+  let jsonStr: string;
+  try {
+    jsonStr = getWasm().rewriteHttpsEchWireJson(
+      rawResp,
+      rawQuery,
+      echBytes,
+      alpnJson,
+      stripCname,
+      ttl >>> 0,
+    );
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+
+  const dto = JSON.parse(jsonStr) as {
+    changed: boolean;
+    status: RewriteHttpsEchStatus;
+    wire?: number[] | undefined;
+  };
+  return {
+    wire: dto.wire !== undefined ? Uint8Array.from(dto.wire) : rawResp,
+    changed: dto.changed,
+    status: dto.status,
   };
 }
 

@@ -1,3 +1,4 @@
+mod ech;
 mod edns;
 mod message;
 mod rdata;
@@ -6,6 +7,7 @@ mod svcb;
 #[cfg(test)]
 mod tests;
 mod validation;
+mod wire_ops;
 
 use domain::base::iana::Rtype;
 use serde::{Serialize, de::DeserializeOwned};
@@ -149,4 +151,126 @@ pub fn type_code(name: &str) -> Result<u16, JsValue> {
 #[wasm_bindgen(js_name = typeName)]
 pub fn type_name(code: u16) -> String {
     Rtype::from_int(code).to_string()
+}
+
+#[wasm_bindgen(js_name = parseIpBytes)]
+pub fn parse_ip_bytes(ip: &str) -> Option<Vec<u8>> {
+    wire_ops::parse_ip_bytes(ip)
+}
+
+#[wasm_bindgen(js_name = isPublicIp)]
+pub fn is_public_ip(ip: &str) -> bool {
+    wire_ops::is_public_ip_str(ip)
+}
+
+#[wasm_bindgen(js_name = encodeDnsBase64Url)]
+pub fn encode_dns_base64url(bytes: &[u8]) -> String {
+    wire_ops::encode_base64url(bytes)
+}
+
+#[wasm_bindgen(js_name = decodeDnsBase64Url)]
+pub fn decode_dns_base64url(value: &str, max_bytes: u32) -> Result<Vec<u8>, JsValue> {
+    binary(wire_ops::decode_base64url(value, max_bytes as usize))
+}
+
+#[wasm_bindgen(js_name = prepareQueryWire)]
+pub fn prepare_query_wire(
+    query_wire: &[u8],
+    client_ip: Option<String>,
+    v4_prefix: u8,
+    v6_prefix: u8,
+    udp_payload_size: u16,
+    dnssec_ok: bool,
+    tcp_framed: bool,
+) -> Result<Vec<u8>, JsValue> {
+    binary(wire_ops::prepare_query_wire(
+        query_wire,
+        client_ip.as_deref(),
+        v4_prefix,
+        v6_prefix,
+        udp_payload_size,
+        dnssec_ok,
+        tcp_framed,
+    ))
+}
+
+#[wasm_bindgen(js_name = buildErrorResponseWire)]
+pub fn build_error_response_wire(
+    query_wire: &[u8],
+    rcode: u16,
+    ede_code: Option<u16>,
+    ede_text: Option<String>,
+    udp_payload_size: u16,
+    require_client_opt_for_ede: bool,
+) -> Result<Vec<u8>, JsValue> {
+    binary(wire_ops::build_error_response_wire(
+        query_wire,
+        rcode,
+        ede_code,
+        ede_text.as_deref(),
+        udp_payload_size,
+        require_client_opt_for_ede,
+    ))
+}
+
+#[wasm_bindgen(js_name = buildIpResponseWire)]
+pub fn build_ip_response_wire(
+    query_wire: &[u8],
+    rtype: u16,
+    packed_ips: &[u8],
+    ttl: u32,
+    rcode: u16,
+) -> Result<Vec<u8>, JsValue> {
+    binary(wire_ops::build_ip_response_wire(
+        query_wire, rtype, packed_ips, ttl, rcode,
+    ))
+}
+
+#[wasm_bindgen(js_name = padMessageWire)]
+pub fn pad_message_wire(
+    wire: &[u8],
+    block_size: Option<u16>,
+    udp_payload_size: Option<u16>,
+) -> Result<Vec<u8>, JsValue> {
+    binary(wire_ops::pad_message_wire(wire, block_size, udp_payload_size))
+}
+
+#[wasm_bindgen(js_name = decodeEchBase64)]
+pub fn decode_ech_base64(value: &str) -> Result<Vec<u8>, JsValue> {
+    binary(ech::decode_ech_base64(value))
+}
+
+#[wasm_bindgen(js_name = parseEchConfigListBytesJson)]
+pub fn parse_ech_config_list_bytes_json(bytes: &[u8]) -> Result<String, JsValue> {
+    output(ech::parse_ech_config_list_bytes(bytes))
+}
+
+#[wasm_bindgen(js_name = parseEchConfigListStrJson)]
+pub fn parse_ech_config_list_str_json(value: &str) -> Result<String, JsValue> {
+    output(ech::parse_ech_config_list_base64(value))
+}
+
+#[wasm_bindgen(js_name = inspectHttpsWireJson)]
+pub fn inspect_https_wire_json(bytes: &[u8]) -> Result<String, JsValue> {
+    output(ech::inspect_https_wire(bytes))
+}
+
+#[wasm_bindgen(js_name = rewriteHttpsEchWireJson)]
+pub fn rewrite_https_ech_wire_json(
+    response_wire: &[u8],
+    query_wire: &[u8],
+    ech_bytes: &[u8],
+    alpn_json: &str,
+    strip_cname: bool,
+    ttl: u32,
+) -> Result<String, JsValue> {
+    let alpn: Vec<String> = input(alpn_json)?;
+    output(ech::rewrite_https_ech_wire(
+        response_wire,
+        query_wire,
+        ech_bytes,
+        &alpn,
+        strip_cname,
+        ttl,
+    ))
 }
