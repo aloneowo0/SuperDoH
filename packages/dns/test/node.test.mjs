@@ -750,7 +750,28 @@ describe('SVCB/HTTPS params (svcb.*) and EDNS options (edns.*) + RFC 8467 paddin
     dns.edns.padding.set(msg, 16);
     assert.equal(dns.edns.padding.get(msg), 16);
     assert.deepEqual(Array.from(dns.edns.padding.encode(4)), [0, 0, 0, 0]);
-    assert.throws(() => dns.edns.padding.decode([0, 1, 0]));
+    assert.equal(dns.edns.padding.decode([0, 1, 0]), 3);
+
+    // Duplicate ECS in a single OPT record is rejected (RFC 7871 §6)
+    const dupEcsMsg = baseMsg({
+      additional: [
+        {
+          name: '.',
+          rtype: 41,
+          class: 1232,
+          ttl: 0,
+          rdata: {
+            Opt: {
+              options: [
+                { code: 8, data: [0, 1, 0, 0] },
+                { code: 8, data: [0, 1, 0, 0] },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    assert.throws(() => dns.encode(dupEcsMsg), /duplicate ECS/i);
 
     dns.edns.ede.set(msg, { code: 22, text: '测试 EDE' });
     assert.deepEqual(dns.edns.ede.get(msg), { code: 22, text: '测试 EDE' });
@@ -1276,7 +1297,304 @@ describe('@superdoh/dns/doh (RFC 8484 + DNS-JSON + serveDoh)', () => {
       () => new Uint8Array(0),
     );
     assert.equal(badPut.status, 405);
-    assert.equal(badPut.headers.get('Allow'), 'GET, POST');
+    assert.equal(badPut.headers.get('Allow'), 'GET, HEAD, POST');
+  });
+
+  it('supports HEAD, CORS, full dns-json query params (do, cd=1/0, edns_client_subnet, TYPE<N>, ct, random_padding), allowBadEdnsVersion, and sanitizeDohResponseWire', async () => {
+    assert.equal(dns.sanitizeDohResponseWire, doh.sanitizeDohResponseWire);
+    assert.equal(doh.doh.sanitizeResponse, doh.sanitizeDohResponseWire);
+
+    // 1. HEAD support on wire (?dns=) and dns-json (?name=) in parseDohRequest, createDohResponse, and serveDoh
+    const qHead = dns.query('head.example', 'A', { id: 0x1212 });
+    const headWireReq = doh.createDohRequest('https://doh.example/dns-query', qHead, {
+      method: 'HEAD',
+    });
+    assert.equal(headWireReq.method, 'HEAD');
+    const parsedHeadWire = await doh.parseDohRequest(headWireReq);
+    assert.equal(parsedHeadWire.isHead, true);
+    assert.equal(parsedHeadWire.ednsVersion, null);
+    assert.equal(parsedHeadWire.hasClientEcs, false);
+    assert.equal(parsedHeadWire.clientEcsOptOut, false);
+
+    const sampleRespWire = dns.reply(qHead, ['93.184.216.34'], { ttl: 120 });
+    const headHttpRes = doh.createDohResponse(sampleRespWire, {
+      format: 'wire',
+      cacheControl: 'max-age=120',
+      isHead: true,
+    });
+    assert.equal(headHttpRes.status, 200);
+    assert.equal(headHttpRes.headers.get('Content-Type'), doh.DNS_MEDIA_TYPE);
+    assert.equal(headHttpRes.headers.get('Cache-Control'), 'max-age=120');
+    assert.equal(headHttpRes.headers.get('Content-Length'), String(sampleRespWire.byteLength));
+    assert.equal((await headHttpRes.arrayBuffer()).byteLength, 0);
+
+    const fullJsonRes = doh.createDohResponse(sampleRespWire, { format: 'json' });
+    const fullJsonBytes = new Uint8Array(await fullJsonRes.arrayBuffer());
+    const headJsonRes = await dns.serveDoh(
+      new Request('https://doh.example/resolve?name=head.example&type=A', {
+        method: 'HEAD',
+        headers: { Accept: doh.DNS_JSON_MEDIA_TYPE },
+      }),
+      (ctx) => {
+        assert.equal(ctx.isHead, true);
+        return dns.reply(ctx.wire, ['93.184.216.34'], { ttl: 120 });
+      },
+      { randomizeJsonId: false, cacheControl: 'max-age=120', cors: true },
+    );
+    assert.equal(headJsonRes.status, 200);
+    assert.equal(headJsonRes.headers.get('Content-Type'), doh.DNS_JSON_MEDIA_TYPE);
+    assert.equal(headJsonRes.headers.get('Cache-Control'), 'max-age=120');
+    assert.equal(headJsonRes.headers.get('Content-Length'), String(fullJsonBytes.byteLength));
+    assert.equal(headJsonRes.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.equal((await headJsonRes.arrayBuffer()).byteLength, 0);
+
+    // CORS preflight OPTIONS -> 204
+    const corsPreflight = await dns.serveDoh(
+      new Request('https://doh.example/dns-query', { method: 'OPTIONS' }),
+      () => new Uint8Array(0),
+      { cors: true },
+    );
+    assert.equal(corsPreflight.status, 204);
+    assert.equal(corsPreflight.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.match(corsPreflight.headers.get('Access-Control-Allow-Methods') ?? '', /HEAD/);
+
+    // 2. Full Google/Cloudflare dns-json parameters: cd=1/0, do=1/0, edns_client_subnet, TYPE65, ct, random_padding
+    const fullJsonParsed = await doh.parseDohRequest(
+      new Request(
+        'https://doh.example/resolve?name=Example.COM&type=TYPE65&cd=1&do=1&edns_client_subnet=203.0.113.9/28&ct=application/dns-json&random_padding=XXXXYYYY',
+      ),
+      { allowJson: true },
+    );
+    assert.equal(fullJsonParsed.format, 'json');
+    assert.equal(fullJsonParsed.isHead, false);
+    assert.equal(fullJsonParsed.ednsVersion, 0);
+    assert.equal(fullJsonParsed.hasClientEcs, true);
+    assert.equal(fullJsonParsed.clientEcsOptOut, false);
+    assert.equal(fullJsonParsed.query.questions[0].rtype, 65);
+    assert.equal(fullJsonParsed.query.flags & dns.FLAGS.CD, dns.FLAGS.CD);
+    const fullJsonEdns = dns.edns.get(fullJsonParsed.query);
+    assert.equal(fullJsonEdns.udpPayloadSize, 4096);
+    assert.equal(fullJsonEdns.flags & 0x8000, 0x8000);
+    assert.deepEqual(dns.edns.ecs.get(fullJsonParsed.query), {
+      address: '203.0.113.0',
+      sourcePrefix: 28,
+      scopePrefix: 0,
+    });
+
+    // Opt-out ECS 0.0.0.0/0 & ::/0, cd=0, do=0, type257, ct=application/dns-message, ct=""
+    const optOutParsed = await doh.parseDohRequest(
+      new Request(
+        'https://doh.example/resolve?name=example.com&type=type257&cd=0&do=0&edns_client_subnet=0.0.0.0/0&ct=application/dns-message',
+      ),
+      { allowJson: true },
+    );
+    assert.equal(optOutParsed.format, 'wire');
+    assert.equal(optOutParsed.query.questions[0].rtype, 257);
+    assert.equal(optOutParsed.query.flags & dns.FLAGS.CD, 0);
+    assert.equal(dns.edns.get(optOutParsed.query).flags & 0x8000, 0);
+    assert.equal(optOutParsed.hasClientEcs, true);
+    assert.equal(optOutParsed.clientEcsOptOut, true);
+
+    const v6OptOutParsed = await doh.parseDohRequest(
+      new Request('https://doh.example/resolve?name=example.com&edns_client_subnet=::/0&ct='),
+      { allowJson: true },
+    );
+    assert.equal(v6OptOutParsed.format, 'json');
+    assert.equal(v6OptOutParsed.hasClientEcs, true);
+    assert.equal(v6OptOutParsed.clientEcsOptOut, true);
+
+    const bareIpParsed = await doh.parseDohRequest(
+      new Request('https://doh.example/resolve?name=example.com&edns_client_subnet=198.51.100.7'),
+      { allowJson: true },
+    );
+    assert.deepEqual(dns.edns.ecs.get(bareIpParsed.query), {
+      address: '198.51.100.7',
+      sourcePrefix: 32,
+      scopePrefix: 0,
+    });
+
+    for (const [badUrl, expectedStatus, expectedCode] of [
+      ['https://doh.example/resolve?name=example.com&do=maybe', 400, 'INVALID_PARAMETER'],
+      ['https://doh.example/resolve?name=example.com&edns_client_subnet=999.1.1.1/24', 400, 'INVALID_PARAMETER'],
+      ['https://doh.example/resolve?name=example.com&edns_client_subnet=1.2.3.4/33', 400, 'INVALID_PARAMETER'],
+      ['https://doh.example/resolve?name=example.com&edns_client_subnet=2001:db8::/129', 400, 'INVALID_PARAMETER'],
+      ['https://doh.example/resolve?name=example.com&type=0', 400, 'INVALID_TYPE'],
+      ['https://doh.example/resolve?name=example.com&type=TYPE0', 400, 'INVALID_TYPE'],
+      ['https://doh.example/resolve?name=example.com&ct=text/plain', 415, 'UNSUPPORTED_MEDIA_TYPE'],
+    ]) {
+      await assert.rejects(
+        () => doh.parseDohRequest(new Request(badUrl), { allowJson: true }),
+        (err) => err instanceof doh.DohHttpError && err.status === expectedStatus && err.code === expectedCode,
+        `expected ${expectedStatus}/${expectedCode} for ${badUrl}`,
+      );
+    }
+
+    // 3. allowBadEdnsVersion: default false -> 400, true -> returns ednsVersion: 1 for BADVERS(16)
+    const badVerMsg = dns.parse(dns.query('example.com', 'A', { id: 0x3434 }));
+    dns.edns.set(badVerMsg, { udpPayloadSize: 1232, version: 1 });
+    const badVerWire = dns.encode(badVerMsg);
+    const makeBadVerReq = () =>
+      doh.createDohRequest('https://doh.example/dns-query', badVerWire, { method: 'POST' });
+
+    await assert.rejects(
+      () => doh.parseDohRequest(makeBadVerReq()),
+      (err) => err instanceof doh.DohHttpError && err.status === 400 && err.code === 'INVALID_DNS_QUERY',
+    );
+    const allowedBadVer = await doh.parseDohRequest(makeBadVerReq(), {
+      allowBadEdnsVersion: true,
+    });
+    assert.equal(allowedBadVer.ednsVersion, 1);
+
+    // Query with non-zero ECS scope is rejected on both parseDohRequest and query.prepare
+    const badScopeMsg = dns.parse(dns.query('example.com', 'A', { id: 0x3535 }));
+    dns.edns.set(badScopeMsg, { udpPayloadSize: 1232 });
+    dns.edns.ecs.set(badScopeMsg, { address: '203.0.114.0', sourcePrefix: 24, scopePrefix: 24 });
+    const badScopeWire = dns.encode(badScopeMsg);
+    assert.throws(() => dns.query.prepare(badScopeWire), /scope prefix-length must be 0/i);
+    await assert.rejects(
+      () => doh.parseDohRequest(doh.createDohRequest('https://doh.example/dns-query', badScopeWire)),
+      (err) => err instanceof doh.DohHttpError && err.status === 400 && err.code === 'INVALID_DNS_QUERY',
+    );
+
+    // 4. query.prepare strips COOKIE/KEEPALIVE/PADDING/CHAIN, preserves 0.0.0.0/0, clamps /32 -> /24 & /128 -> /56
+    const noisyClientMsg = dns.parse(dns.query('example.com', 'A', { id: 0x4545 }));
+    dns.edns.set(noisyClientMsg, {
+      udpPayloadSize: 4096,
+      dnssecOk: true,
+      options: [{ code: 13, data: [0] }],
+    });
+    dns.edns.cookie.set(noisyClientMsg, { client: [1, 2, 3, 4, 5, 6, 7, 8] });
+    dns.edns.keepalive.set(noisyClientMsg, { timeout: 100 });
+    dns.edns.padding.set(noisyClientMsg, 12);
+    dns.edns.ecs.set(noisyClientMsg, { address: '198.51.101.99', sourcePrefix: 32 });
+    const preppedClamped = dns.parse(
+      dns.query.prepare(dns.encode(noisyClientMsg), { clientIp: '8.8.8.8', ipv4Prefix: 24 }),
+    );
+    assert.equal(dns.edns.cookie.get(preppedClamped), null);
+    assert.equal(dns.edns.keepalive.get(preppedClamped), null);
+    assert.equal(dns.edns.padding.get(preppedClamped), null);
+    assert.equal(dns.edns.getOption(preppedClamped, 13), null);
+    assert.deepEqual(dns.edns.ecs.get(preppedClamped), {
+      address: '198.51.101.0',
+      sourcePrefix: 24,
+      scopePrefix: 0,
+    });
+
+    const v6WideMsg = dns.parse(dns.query('example.com', 'AAAA', { id: 0x4646 }));
+    dns.edns.set(v6WideMsg, { udpPayloadSize: 4096, dnssecOk: true });
+    dns.edns.ecs.set(v6WideMsg, { address: '2400:cb00:2048:1::abcd', sourcePrefix: 128 });
+    const preppedV6 = dns.parse(
+      dns.query.prepare(dns.encode(v6WideMsg), { clientIp: '2606:4700::1', ipv6Prefix: 56 }),
+    );
+    assert.deepEqual(dns.edns.ecs.get(preppedV6), {
+      address: '2400:cb00:2048::',
+      sourcePrefix: 56,
+      scopePrefix: 0,
+    });
+
+    const optOutPrepped = dns.parse(
+      dns.query.prepare(optOutParsed.wire, { clientIp: '203.0.114.99' }),
+    );
+    assert.deepEqual(dns.edns.ecs.get(optOutPrepped), {
+      address: '0.0.0.0',
+      sourcePrefix: 0,
+      scopePrefix: 0,
+    });
+
+    // 5. sanitizeDohResponseWire across clientHadOpt=true/false, DO=0/1, ECS leak prevention, padding clamp, TSIG, and cacheTtl
+    const qClientOptNoEcs = dns.query('example.com', 'A', {
+      id: 0x7171,
+      flags: dns.FLAGS.RD | dns.FLAGS.CD,
+      edns: { udpPayloadSize: 4096, dnssecOk: false },
+    });
+    const aSig = makeRrsig(dns.TYPES.A);
+    const rawUpstream = Uint8Array.from(
+      wire({
+        id: 0x0001,
+        flags: 0x80a0, // QR | RA | AD
+        answers: [
+          wireRecord(1, [93, 184, 216, 34], wireName('example.com'), 1, 90),
+          wireRecord(46, aSig, wireName('example.com'), 1, 15),
+        ],
+        additional: [
+          wireRecord(250, makeTsig(), wireName('key.example'), 255, 0),
+          wireRecord(
+            41,
+            [
+              ...u16(8), ...u16(7), 0, 1, 24, 24, 203, 0, 114,
+              ...u16(10), ...u16(8), 1, 2, 3, 4, 5, 6, 7, 8,
+              ...u16(15), ...u16(4), 0, 15, 0x6f, 0x6b,
+            ],
+            [0],
+            4096,
+            0x00008000,
+          ),
+        ],
+      }),
+    );
+
+    const san1 = dns.sanitizeDohResponseWire(rawUpstream, qClientOptNoEcs, { padBlockSize: 468 });
+    assert.equal(san1.rcode, 0);
+    assert.equal(san1.cacheTtl, 90); // RRSIG (ttl=15) stripped for DO=0 client
+    assert.equal(san1.wire.byteLength, 468);
+    const pSan1 = dns.parse(san1.wire);
+    assert.equal(pSan1.id, 0x7171);
+    assert.equal(pSan1.flags & dns.FLAGS.AD, dns.FLAGS.AD);
+    assert.equal(pSan1.answers.length, 1); // RRSIG stripped
+    assert.equal(dns.edns.ecs.get(pSan1), null); // server-injected ECS stripped!
+    assert.equal(dns.edns.cookie.get(pSan1), null);
+    assert.deepEqual(dns.edns.ede.get(pSan1), { code: 15, text: 'ok' });
+
+    // Client with ECS keeps upstream ECS; client without OPT strips OPT when rcode <= 15 and keeps on BADVERS(16)
+    const qClientWithEcs = dns.query('example.com', 'A', {
+      id: 0x7272,
+      ecs: { address: '203.0.114.0', sourcePrefix: 24 },
+    });
+    const sanKeepEcs = dns.sanitizeDohResponseWire(rawUpstream, qClientWithEcs, {
+      padBlockSize: 468,
+    });
+    assert.deepEqual(dns.edns.ecs.get(dns.parse(sanKeepEcs.wire)), {
+      address: '203.0.114.0',
+      sourcePrefix: 24,
+      scopePrefix: 24,
+    });
+
+    const qNoOpt = dns.query('example.com', 'A', { id: 0x7373 });
+    const sanNoOpt = dns.sanitizeDohResponseWire(rawUpstream, qNoOpt, { padBlockSize: 468 });
+    assert.equal(dns.edns.get(dns.parse(sanNoOpt.wire)), null);
+    assert.notEqual(sanNoOpt.wire.byteLength % 468, 0);
+
+    const badversResp = dns.reply.error(qNoOpt, 16);
+    const sanBadvers = dns.sanitizeDohResponseWire(badversResp, qNoOpt, { padBlockSize: 468 });
+    assert.equal(sanBadvers.rcode, 16);
+    assert.equal(sanBadvers.cacheTtl, null);
+    assert.ok(dns.edns.get(dns.parse(sanBadvers.wire)) !== null);
+
+    // Negative SOA cacheTtl = min(soa.ttl, soa.minimum)
+    const nxWithSoa = dns.reply(qNoOpt, [], {
+      rcode: 3,
+      authority: [
+        dns.rr.soa('example.com', 'ns1.example.com', 'admin.example.com', 1, {
+          ttl: 500,
+          minimum: 120,
+        }),
+      ],
+    });
+    const sanNx = dns.sanitizeDohResponseWire(nxWithSoa, qNoOpt);
+    assert.equal(sanNx.rcode, 3);
+    assert.equal(sanNx.cacheTtl, 120);
+
+    // Synthesize OPT when upstream omitted OPT, and clamp padding to clientUdpPayloadSize (512)
+    const qSmallUdp = dns.parse(dns.query('example.com', 'TXT', { id: 0x7474 }));
+    dns.edns.set(qSmallUdp, { udpPayloadSize: 512, dnssecOk: false });
+    const medTxtResp = dns.reply(qSmallUdp, [
+      dns.rr.txt('example.com', ['a'.repeat(220), 'b'.repeat(220)], 75),
+    ]);
+    const sanClamped = dns.sanitizeDohResponseWire(medTxtResp, dns.encode(qSmallUdp), {
+      padBlockSize: 468,
+    });
+    assert.equal(sanClamped.wire.byteLength, 512);
+    assert.equal(sanClamped.cacheTtl, 75);
   });
 });
 
@@ -1568,5 +1886,68 @@ describe('@superdoh/dns/ech (zero-network ECH config & HTTPS helpers)', () => {
       dns.svcb.getParam(dns.parse(rewrittenHintStripped.wire).answers[0], dns.SVC_PARAMS.PORT),
       8443,
     );
+
+    // AliasMode (priority == 0) preserved when stripCname is false, synthesized when stripCname is true
+    const aliasResp = dns.reply(hQuery, [
+      dns.rr.https('https.example.com', { priority: 0, target: 'svc.other.example' }),
+    ]);
+    const aliasPreserved = ech.rewriteHttpsEch(aliasResp, hQuery, cfEch, { alpn: ['h2'] });
+    assert.equal(aliasPreserved.changed, false);
+    assert.equal(aliasPreserved.status, 'unchanged');
+    assert.equal(dns.parse(aliasPreserved.wire).answers[0].rdata.Https.priority, 0);
+
+    const aliasReplaced = ech.rewriteHttpsEch(aliasResp, hQuery, cfEch, {
+      alpn: ['h2'],
+      stripCname: true,
+    });
+    assert.equal(aliasReplaced.changed, true);
+    assert.equal(aliasReplaced.status, 'built');
+
+    // Non-self ServiceMode target skipped; no-default-alpn (key 2) stripped on overrideAlpn: true
+    const mixedHttps = dns.reply(hQuery, [
+      dns.rr.https('https.example.com', {
+        priority: 1,
+        target: 'HTTPS.EXAMPLE.COM',
+        alpn: ['h3'],
+        noDefaultAlpn: true,
+        mandatory: [1, 2],
+      }),
+      dns.rr.https('https.example.com', {
+        priority: 2,
+        target: 'backup.other-cdn.example',
+        alpn: ['h3'],
+        ipv4Hint: ['198.51.100.9'],
+      }),
+    ]);
+    const mixedRewritten = ech.rewriteHttpsEch(mixedHttps, hQuery, cfEch, {
+      alpn: ['h2'],
+      stripHints: true,
+      overrideAlpn: true,
+    });
+    assert.equal(mixedRewritten.changed, true);
+    assert.equal(mixedRewritten.status, 'injected');
+    const mixedParsed = dns.parse(mixedRewritten.wire);
+    assert.equal(
+      dns.svcb.getParam(mixedParsed.answers[0], dns.SVC_PARAMS.NO_DEFAULT_ALPN),
+      undefined,
+    );
+    assert.deepEqual(dns.svcb.getParam(mixedParsed.answers[0], dns.SVC_PARAMS.MANDATORY), [1]);
+    assert.equal(ech.getHttpsEch(mixedParsed.answers[0]), cfEch);
+    // Third-party target record untouched
+    assert.equal(ech.getHttpsEch(mixedParsed.answers[1]), undefined);
+    assert.deepEqual(dns.svcb.getParam(mixedParsed.answers[1], dns.SVC_PARAMS.IPV4HINT), [
+      '198.51.100.9',
+    ]);
+
+    const thirdPartyOnly = dns.reply(hQuery, [
+      dns.rr.https('https.example.com', {
+        priority: 1,
+        target: 'backup.other-cdn.example',
+        alpn: ['h2'],
+      }),
+    ]);
+    const tpRes = ech.rewriteHttpsEch(thirdPartyOnly, hQuery, cfEch, { alpn: ['h2'] });
+    assert.equal(tpRes.changed, false);
+    assert.equal(tpRes.status, 'unchanged');
   });
 });

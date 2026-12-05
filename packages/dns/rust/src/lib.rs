@@ -226,6 +226,24 @@ pub fn build_ip_response_wire(
     ))
 }
 
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = Object)]
+    type JsObject;
+
+    #[wasm_bindgen(constructor, js_class = "Object")]
+    fn new() -> JsObject;
+
+    #[wasm_bindgen(method, setter)]
+    fn set_wire(this: &JsObject, val: Vec<u8>);
+
+    #[wasm_bindgen(method, setter)]
+    fn set_rcode(this: &JsObject, val: u16);
+
+    #[wasm_bindgen(method, setter, js_name = cacheTtl)]
+    fn set_cache_ttl(this: &JsObject, val: JsValue);
+}
+
 #[wasm_bindgen(js_name = padMessageWire)]
 pub fn pad_message_wire(
     wire: &[u8],
@@ -233,6 +251,24 @@ pub fn pad_message_wire(
     udp_payload_size: Option<u16>,
 ) -> Result<Vec<u8>, JsValue> {
     binary(wire_ops::pad_message_wire(wire, block_size, udp_payload_size))
+}
+
+#[wasm_bindgen(js_name = sanitizeDohResponseWire)]
+pub fn sanitize_doh_response_wire(
+    response_wire: &[u8],
+    query_wire: &[u8],
+    pad_block_size: Option<u16>,
+) -> Result<JsValue, JsError> {
+    let res = wire_ops::sanitize_doh_response_wire(response_wire, query_wire, pad_block_size)
+        .map_err(|e| JsError::new(&e))?;
+    let obj = JsObject::new();
+    obj.set_wire(res.wire);
+    obj.set_rcode(res.rcode);
+    obj.set_cache_ttl(match res.cache_ttl {
+        Some(ttl) => JsValue::from_f64(f64::from(ttl)),
+        None => JsValue::NULL,
+    });
+    Ok(obj.into())
 }
 
 #[wasm_bindgen(js_name = decodeEchBase64)]

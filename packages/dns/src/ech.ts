@@ -118,7 +118,12 @@ export interface RewriteHttpsEchOptions {
   ttl?: number | undefined;
 }
 
-export type RewriteHttpsEchStatus = 'injected' | 'built' | 'rcode_not_noerror' | 'failed';
+export type RewriteHttpsEchStatus =
+  | 'injected'
+  | 'built'
+  | 'unchanged'
+  | 'rcode_not_noerror'
+  | 'failed';
 
 export interface RewriteHttpsEchResult {
   readonly wire: Uint8Array;

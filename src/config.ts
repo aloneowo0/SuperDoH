@@ -24,10 +24,29 @@ export const ECS_PROTECT_MS = 60;
 export const HARD_TIMEOUT_MS = 2500;
 export const PREFERRED_TIMEOUT_MS = 1500;
 
-/** Precompiled blocked response CIDRs: 0.0.0.0/32, 127.0.0.0/8, ::/128, ::1/128. */
+/**
+ * Precompiled RFC 6890 non-global bogon response CIDRs (leaving RFC 5737/3849
+ * documentation ranges 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32 unblocked).
+ */
 export const BLOCKED_CIDRS: CompiledCidrs = {
-  v4: new Uint32Array([0x00000000, 0x00000000, 0x7f000000, 0x7fffffff]),
-  v6: [[0x0n, 0x1n]],
+  v4: new Uint32Array([
+    0x00000000, 0x00ffffff,
+    0x0a000000, 0x0affffff,
+    0x64400000, 0x647fffff,
+    0x7f000000, 0x7fffffff,
+    0xa9fe0000, 0xa9feffff,
+    0xac100000, 0xac1fffff,
+    0xc0a80000, 0xc0a8ffff,
+    0xc6120000, 0xc613ffff,
+    0xe0000000, 0xffffffff,
+  ]),
+  v6: [
+    [0x0n, 0x1n],
+    [0xffff00000000n, 0xffffffffffffn],
+    [0xfc000000000000000000000000000000n, 0xfdffffffffffffffffffffffffffffffn],
+    [0xfe800000000000000000000000000000n, 0xfebfffffffffffffffffffffffffffffn],
+    [0xff000000000000000000000000000000n, 0xffffffffffffffffffffffffffffffffn],
+  ],
 };
 
 export const META_DOMAINS: readonly string[] = [
@@ -48,6 +67,16 @@ export const META_DOMAINS: readonly string[] = [
   'thefacebook.com',
   'connect.facebook.net',
   'fb.com',
+  'atmeta.com',
+  'facebook.net',
+  'fb.me',
+  'm.me',
+  'wa.me',
+  'fb.gg',
+  'fb.watch',
+  'meta.ai',
+  'oculuscdn.com',
+  'metaquest.com',
 ];
 
 export const CF_PREFERRED_IPS = [
@@ -69,6 +98,8 @@ export const META_STATIC_EXACT: Readonly<Record<string, readonly string[]>> = {
   'instagram.com': META_IG_IPS,
   'www.instagram.com': META_IG_IPS,
   'i.instagram.com': META_IG_IPS,
+  'edge-chat.instagram.com': META_FB_IPS,
+  'edge-chat-latest.instagram.com': META_FB_IPS,
   'cdninstagram.com': META_IG_IPS,
   'instagr.am': META_IG_IPS,
   'ig.me': META_IG_IPS,
@@ -121,6 +152,16 @@ export const META_STATIC_WILD: readonly StaticAddressRule[] = [
       'whatsapp.net',
       'meta.com',
       'oculus.com',
+      'atmeta.com',
+      'facebook.net',
+      'fb.me',
+      'm.me',
+      'wa.me',
+      'fb.gg',
+      'fb.watch',
+      'meta.ai',
+      'oculuscdn.com',
+      'metaquest.com',
     ],
     ips: META_FB_IPS,
   },
@@ -156,7 +197,7 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
     ech: {
       kind: 'dns',
       domain: 'cloudflare-ech.com',
-      stripCname: false,
+      stripCname: true,
       stripHints: true,
       defaultAlpn: ['h2'],
     },
@@ -206,7 +247,7 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
     ech: {
       kind: 'dns',
       domain: 'cloudflare-ech.com',
-      stripCname: false,
+      stripCname: true,
       stripHints: true,
       defaultAlpn: ['h2'],
     },

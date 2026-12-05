@@ -158,9 +158,6 @@ pub fn decode_padding(bytes: &[u8]) -> Result<u16, String> {
     if bytes.len() > u16::MAX as usize {
         return Err("EDNS Padding exceeds 65535 bytes".into());
     }
-    if bytes.iter().any(|&b| b != 0) {
-        return Err("EDNS Padding must contain only zero bytes".into());
-    }
     let mut parser = Parser::from_ref(&bytes);
     let pad = Padding::<&[u8]>::parse(&mut parser).map_err(|e| e.to_string())?;
     if parser.remaining() != 0 {
@@ -195,18 +192,33 @@ fn validate_option_ref(code: u16, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn validate_options(opt: &Opt<&[u8]>) -> Result<(), String> {
+    let mut seen_ecs = false;
     for item in opt.iter::<UnknownOptData<_>>() {
         let item = item.map_err(|e| e.to_string())?;
-        validate_option_ref(item.code().to_int(), item.data())?;
+        let code = item.code().to_int();
+        if code == 8 {
+            if seen_ecs {
+                return Err("duplicate ECS option in OPT record".into());
+            }
+            seen_ecs = true;
+        }
+        validate_option_ref(code, item.data())?;
     }
     Ok(())
 }
 
 pub fn decode_options(opt: &Opt<&[u8]>) -> Result<Vec<EdnsOption>, String> {
     let mut options = Vec::new();
+    let mut seen_ecs = false;
     for item in opt.iter::<UnknownOptData<_>>() {
         let item = item.map_err(|e| e.to_string())?;
         let code = item.code().to_int();
+        if code == 8 {
+            if seen_ecs {
+                return Err("duplicate ECS option in OPT record".into());
+            }
+            seen_ecs = true;
+        }
         let data = item.data();
         validate_option_ref(code, data)?;
         options.push(EdnsOption {
@@ -226,9 +238,16 @@ pub fn encode_options_filtered(
     skip_padding: bool,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let mut seen_ecs = false;
     for option in options {
         if skip_padding && option.code == 12 {
             continue;
+        }
+        if option.code == 8 {
+            if seen_ecs {
+                return Err("duplicate ECS option in OPT record".into());
+            }
+            seen_ecs = true;
         }
         validate_option_ref(option.code, &option.data)?;
         let item = UnknownOptData::new(OptionCode::from_int(option.code), &option.data)
@@ -247,11 +266,18 @@ pub fn strip_padding_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let opt = Opt::from_slice(bytes).map_err(|e| e.to_string())?;
     let opt_ref = opt.for_slice_ref();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut seen_ecs = false;
     for item in opt_ref.iter::<UnknownOptData<_>>() {
         let item = item.map_err(|e| e.to_string())?;
         let code = item.code().to_int();
         if code == 12 {
             continue;
+        }
+        if code == 8 {
+            if seen_ecs {
+                return Err("duplicate ECS option in OPT record".into());
+            }
+            seen_ecs = true;
         }
         let data = item.data();
         validate_option_ref(code, data)?;

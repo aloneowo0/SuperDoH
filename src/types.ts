@@ -108,6 +108,12 @@ export interface ParsedClientDohRequest {
   readonly format: DohFormat;
   readonly qname: string;
   readonly qtype: number;
+  readonly qclass: number;
+  readonly opcode: number;
+  readonly ednsVersion: number | null;
+  readonly hasClientEcs: boolean;
+  readonly clientEcsOptOut: boolean;
+  readonly isHead: boolean;
   readonly clientHadOpt: boolean;
 }
 
@@ -117,6 +123,7 @@ export interface DnsFlowResult {
   readonly rcode: number;
   readonly answerCount: number;
   readonly ips?: readonly ExtractedIp[] | undefined;
+  readonly syntheticTtl?: number | undefined;
 }
 
 export type ResponseClassification = 'positive' | 'negative' | 'invalid';

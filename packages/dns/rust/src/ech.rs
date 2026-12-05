@@ -601,7 +601,9 @@ pub fn rewrite_https_ech_wire(
         return build_synthesized();
     }
 
-    // Scan answers once to see if any ServiceMode HTTPS records exist and collect invalidated RRsets.
+    // Scan answers once to classify AliasMode vs self-targeted ServiceMode HTTPS records.
+    let mut has_alias_mode_https = false;
+    let mut has_any_service_mode_https = false;
     let mut service_mode_owners: Vec<(Name<Vec<u8>>, Class)> = Vec::new();
     let mut scan_ans = ans_sec.clone();
     for raw in scan_ans.by_ref() {
@@ -614,20 +616,33 @@ pub fn rewrite_https_ech_wire(
         }
         if let AllRecordData::Https(h) = rr.data() {
             crate::svcb::validate_wire(h.priority(), h.params().as_slice())?;
-            if h.priority() > 0 {
-                let owner_owned = rr.owner().to_name::<Vec<u8>>();
-                let cls = rr.class();
-                if !service_mode_owners
-                    .iter()
-                    .any(|(o, c)| *c == cls && o.name_eq(&owner_owned))
-                {
-                    service_mode_owners.push((owner_owned, cls));
+            if h.priority() == 0 {
+                has_alias_mode_https = true;
+            } else {
+                has_any_service_mode_https = true;
+                let is_self_target = h.target().is_root() || h.target().name_eq(&rr.owner());
+                if is_self_target {
+                    let owner_owned = rr.owner().to_name::<Vec<u8>>();
+                    let cls = rr.class();
+                    if !service_mode_owners
+                        .iter()
+                        .any(|(o, c)| *c == cls && o.name_eq(&owner_owned))
+                    {
+                        service_mode_owners.push((owner_owned, cls));
+                    }
                 }
             }
         }
     }
 
     if service_mode_owners.is_empty() {
+        if has_alias_mode_https || has_any_service_mode_https {
+            return Ok(HttpsRewriteResultDto {
+                changed: false,
+                status: "unchanged",
+                wire: None,
+            });
+        }
         return build_synthesized();
     }
 
@@ -672,7 +687,9 @@ pub fn rewrite_https_ech_wire(
                 .into_any_record::<AllRecordData<_, ParsedName<_>>>()
                 .map_err(|e| e.to_string())?;
             if let AllRecordData::Https(h) = parsed_rr.data() {
-                if h.priority() > 0 {
+                let is_self_target =
+                    h.priority() > 0 && (h.target().is_root() || h.target().name_eq(&owner));
+                if is_self_target {
                     let target_owned = h.target().to_name::<Vec<u8>>();
                     let mut p = Parser::from_ref(h.params().as_slice());
                     let mut pb = SvcParamsBuilder::<Vec<u8>>::empty();
@@ -684,16 +701,23 @@ pub fn rewrite_https_ech_wire(
                         if key == 5 {
                             continue;
                         }
+                        if override_alpn && key == 2 {
+                            continue;
+                        }
                         if strip_hints && (key == 4 || key == 6) {
                             continue;
                         }
-                        if strip_hints && key == 0 {
+                        if (strip_hints || override_alpn) && key == 0 {
                             let mut kept = Vec::with_capacity(val.len());
                             for chunk in val.as_chunks::<2>().0 {
                                 let mkey = u16::from_be_bytes(*chunk);
-                                if mkey != 4 && mkey != 6 {
-                                    kept.extend_from_slice(chunk);
+                                if strip_hints && (mkey == 4 || mkey == 6) {
+                                    continue;
                                 }
+                                if override_alpn && mkey == 2 {
+                                    continue;
+                                }
+                                kept.extend_from_slice(chunk);
                             }
                             if !kept.is_empty() {
                                 let param =

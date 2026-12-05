@@ -22,7 +22,7 @@
     "test": "npm run build && npm run typecheck && npm run test:rust && npm run test --workspaces && npm run test:worker"
   },
   "dependencies": {
-    "@superdoh/dns": "0.1.0",
+    "@superdoh/dns": "0.2.0",
     "@superdoh/ech-probe": "0.1.0"
   },
   "devDependencies": {

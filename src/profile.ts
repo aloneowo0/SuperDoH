@@ -154,7 +154,7 @@ export async function probeDomainIps(
   const gen = probeGeneration;
   const promise = (async (): Promise<readonly ExtractedIp[]> => {
     try {
-      const wire = query(key, TYPES.A, { id: randomQueryId() });
+      const wire = query(key, TYPES.A, { id: randomQueryId(), edns: true });
       const res = await queryDualPath(wire, config.upstreams, {
         timeoutMs: config.hardTimeoutMs,
         ecsProtectMs: config.ecsProtectMs,
@@ -289,6 +289,7 @@ export async function applyHttpsEchPolicy(
   activeProfiles: readonly ServiceProfile[],
   config: WorkerConfig,
   env?: Env,
+  execCtx?: ExecutionContext,
 ): Promise<DnsFlowResult> {
   const echProfiles = activeProfiles.filter(
     (p): p is ServiceProfile & { readonly ech: EchPolicy } => p.ech !== undefined,
@@ -336,7 +337,7 @@ export async function applyHttpsEchPolicy(
     return flow;
   }
 
-  const echConfig = await getEchConfig(matchedProfile.ech, config, env);
+  const echConfig = await getEchConfig(matchedProfile.ech, config, env, execCtx);
   if (!echConfig) {
     return flow;
   }
@@ -344,6 +345,8 @@ export async function applyHttpsEchPolicy(
   const forceStripHints =
     matchedProfile.ech.stripHints !== false &&
     (matchedProfile.address !== undefined || matchedProfile.blockIpv6 === true);
+  const forceStripCname =
+    matchedProfile.ech.stripCname === undefined && matchedProfile.address !== undefined;
   const injected = injectHttpsEch(
     flow.wire,
     clientReq.query,
@@ -351,6 +354,7 @@ export async function applyHttpsEchPolicy(
     matchedProfile.ech,
     echConfig,
     forceStripHints,
+    forceStripCname,
   );
   if (!injected.changed) {
     return flow;
@@ -372,6 +376,7 @@ export async function resolveWithProfiles(
   clientCountry: string,
   config: WorkerConfig,
   env?: Env,
+  execCtx?: ExecutionContext,
 ): Promise<DnsFlowResult> {
   const activeProfiles = getActiveProfiles(config.profiles, clientCountry);
 
@@ -383,6 +388,7 @@ export async function resolveWithProfiles(
         wire: buildIpResponseWire(clientReq.wire, TYPES.AAAA, [], 60, 0),
         rcode: 0,
         answerCount: 0,
+        syntheticTtl: 60,
       };
     }
   }
@@ -424,10 +430,11 @@ export async function resolveWithProfiles(
   }
 
   // Stage 1: EDNS0 + public ECS preparation and dual-path upstream query.
+  const effectiveClientIp = clientReq.clientEcsOptOut === true ? null : clientIP;
   const preparedWire = prepareQuery(
     clientReq.query,
     clientReq.wire,
-    clientIP,
+    effectiveClientIp,
     config.ecsPrefix4,
     config.ecsPrefix6,
   );
@@ -465,7 +472,7 @@ export async function resolveWithProfiles(
   // Non-A/AAAA queries (including HTTPS(65) ECH policy).
   if (clientReq.qtype !== TYPES.A && clientReq.qtype !== TYPES.AAAA) {
     if (clientReq.qtype === TYPES.HTTPS && stage1.rcode === 0) {
-      return applyHttpsEchPolicy(stage1, clientReq, activeProfiles, config, env);
+      return applyHttpsEchPolicy(stage1, clientReq, activeProfiles, config, env, execCtx);
     }
     return stage1;
   }
@@ -489,6 +496,7 @@ export async function resolveWithProfiles(
       upstreamTime: stage1.upstreamTime,
       rcode: 0,
       answerCount: 0,
+      syntheticTtl: 60,
     };
   }
 
@@ -499,14 +507,25 @@ export async function resolveWithProfiles(
 
   if (address.kind === 'preferred') {
     const verifyCidrs = address.verifyCidrs;
-    const prefKey = `${config.upstreams[0]?.url ?? ''}:${normalizeDomain(address.domain)}:${clientReq.qtype}:${ecsSubnetKey(clientIP, config.ecsPrefix4, config.ecsPrefix6)}`;
+    const optOut = clientReq.clientEcsOptOut === true;
+    const ecsKey = optOut ? 'optout' : ecsSubnetKey(clientIP, config.ecsPrefix4, config.ecsPrefix6);
+    const prefKey = `${config.upstreams[0]?.url ?? ''}:${normalizeDomain(address.domain)}:${clientReq.qtype}:${ecsKey}`;
     let prefTask = preferredInFlight.get(prefKey);
     if (!prefTask) {
-      const rawPrefWire = query(address.domain, clientReq.qtype, { id: randomQueryId() });
+      const rawPrefWire = optOut
+        ? query(address.domain, clientReq.qtype, {
+            id: randomQueryId(),
+            edns: true,
+            ecs: { address: '0.0.0.0', sourcePrefix: 0 },
+          })
+        : query(address.domain, clientReq.qtype, {
+            id: randomQueryId(),
+            edns: true,
+          });
       const prefQueryWire = prepareQuery(
         null,
         rawPrefWire,
-        clientIP,
+        optOut ? null : clientIP,
         config.ecsPrefix4,
         config.ecsPrefix6,
       );

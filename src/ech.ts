@@ -136,7 +136,7 @@ async function refreshDnsEch(
   gen: number,
 ): Promise<CachedEchConfig | null> {
   try {
-    const queryWire = query(policy.domain, TYPES.HTTPS, { id: randomQueryId() });
+    const queryWire = query(policy.domain, TYPES.HTTPS, { id: randomQueryId(), edns: true });
     const res = await queryDualPath(queryWire, config.upstreams, {
       timeoutMs: config.hardTimeoutMs,
       ecsProtectMs: config.ecsProtectMs,
@@ -230,16 +230,18 @@ async function refreshTlsProbeEch(
 
 /**
  * Fetch an ECH configuration for a declarative `EchPolicy` with single-flight dedup
- * and 10-minute fresh / 1-hour stale caching.
+ * and 10-minute fresh / 1-hour stale-while-revalidate caching.
  */
 export async function getEchConfig(
   policy: EchPolicy,
   config: WorkerConfig,
   env?: Env,
+  execCtx?: ExecutionContext,
 ): Promise<CachedEchConfig | null> {
   const key = policyCacheKey(policy);
+  const now = Date.now();
   const cached = echCache.get(key);
-  if (cached && Date.now() - cached.ts < FRESH_TTL_MS) {
+  if (cached && now - cached.ts < FRESH_TTL_MS) {
     return cached.data;
   }
 
@@ -257,6 +259,15 @@ export async function getEchConfig(
     });
     inFlight.set(key, promise);
     task = promise;
+  }
+
+  if (cached && now - cached.ts < STALE_TTL_MS && execCtx !== undefined) {
+    execCtx.waitUntil(task.then(() => {}));
+    return {
+      base64: cached.data.base64,
+      alpn: cached.data.alpn,
+      stale: true,
+    };
   }
 
   const fresh = await task;
@@ -286,11 +297,12 @@ export function injectHttpsEch(
   policy: EchPolicy,
   echConfig: CachedEchConfig,
   forceStripHints = false,
+  forceStripCname = false,
 ): InjectHttpsEchResult {
   try {
     return rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
       alpn: echConfig.alpn,
-      stripCname: policy.stripCname === true,
+      stripCname: policy.stripCname === true || forceStripCname,
       stripHints: policy.stripHints === true || forceStripHints,
       overrideAlpn: policy.defaultAlpn !== undefined && policy.defaultAlpn.length > 0,
       ttl: 300,

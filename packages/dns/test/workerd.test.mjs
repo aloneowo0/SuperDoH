@@ -164,7 +164,17 @@ describe('Cloudflare workerd verification (no_nodejs_compat, no_nodejs_compat_v2
 
       const servePutRes = await mf.dispatchFetch('https://workerd.test/serve', { method: 'PUT' });
       assert.equal(servePutRes.status, 405);
-      assert.equal(servePutRes.headers.get('Allow'), 'GET, POST');
+      assert.equal(servePutRes.headers.get('Allow'), 'GET, HEAD, POST');
+
+      // HEAD request on serveDoh inside workerd preserves Content-Length with empty body
+      const serveHeadRes = await mf.dispatchFetch(
+        'https://workerd.test/serve?name=hello.example&type=A',
+        { method: 'HEAD', headers: { Accept: doh.DNS_JSON_MEDIA_TYPE } },
+      );
+      assert.equal(serveHeadRes.status, 200);
+      assert.equal(serveHeadRes.headers.get('Content-Type'), doh.DNS_JSON_MEDIA_TYPE);
+      assert.ok(Number(serveHeadRes.headers.get('Content-Length')) > 0);
+      assert.equal((await serveHeadRes.arrayBuffer()).byteLength, 0);
 
       // 6. Malformed request returns RFC status inside workerd
       const badMethodRes = await mf.dispatchFetch('https://workerd.test/dns-query', { method: 'PUT' });

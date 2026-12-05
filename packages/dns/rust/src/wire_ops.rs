@@ -1,4 +1,4 @@
-use crate::edns;
+use crate::{edns, svcb};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use domain::base::iana::{Class, ExtendedErrorCode, OptionCode, Rtype};
@@ -9,6 +9,7 @@ use domain::base::{
     UnknownRecordData,
 };
 use domain::rdata::{A, Aaaa, AllRecordData};
+use octseq::parse::Parser;
 
 pub fn is_public_ipv4(v4: Ipv4Addr) -> bool {
     let bits = v4.to_bits();
@@ -263,6 +264,7 @@ pub fn prepare_query_wire(
     let mut existing_udp_size = 0u16;
     let mut existing_opt_ttl = 0u32;
     let mut has_existing_ecs = false;
+    let mut opt_options_modified = false;
     let mut preserved_opt_bytes = Vec::new();
 
     for raw in add_sec.by_ref() {
@@ -282,8 +284,39 @@ pub fn prepare_query_wire(
                 edns::validate_options(&slice_opt)?;
                 for item in slice_opt.iter::<UnknownOptData<_>>() {
                     let item = item.map_err(|e| e.to_string())?;
+                    let code = item.code().to_int();
+                    // Strip hop-by-hop client EDNS options: COOKIE (10), TCP_KEEPALIVE (11),
+                    // PADDING (12), and CHAIN (13).
+                    if matches!(code, 10 | 11 | 12 | 13) {
+                        opt_options_modified = true;
+                        continue;
+                    }
                     if item.code() == OptionCode::CLIENT_SUBNET {
                         has_existing_ecs = true;
+                        let mut parser = Parser::from_ref(item.data());
+                        let ecs = ClientSubnet::parse(&mut parser).map_err(|e| e.to_string())?;
+                        if ecs.scope_prefix_len() != 0 {
+                            return Err("ECS query scope prefix-length must be 0".into());
+                        }
+                        let src_prefix = ecs.source_prefix_len();
+                        if src_prefix == 0 {
+                            append_edns_option(&mut preserved_opt_bytes, item.code(), &item);
+                        } else {
+                            let addr = ecs.addr();
+                            let max_prefix = if addr.is_ipv4() { v4_prefix } else { v6_prefix };
+                            if src_prefix > max_prefix {
+                                opt_options_modified = true;
+                                let clamped = ClientSubnet::new(max_prefix, 0, addr);
+                                append_edns_option(
+                                    &mut preserved_opt_bytes,
+                                    OptionCode::CLIENT_SUBNET,
+                                    &clamped,
+                                );
+                            } else {
+                                append_edns_option(&mut preserved_opt_bytes, item.code(), &item);
+                            }
+                        }
+                        continue;
                     }
                     append_edns_option(&mut preserved_opt_bytes, item.code(), &item);
                 }
@@ -303,6 +336,7 @@ pub fn prepare_query_wire(
     if !tcp_framed
         && opt_count == 1
         && !need_ecs
+        && !opt_options_modified
         && existing_udp_size == udp_payload_size
         && existing_opt_ttl == target_opt_ttl
     {
@@ -591,4 +625,328 @@ pub fn pad_message_wire(
             pad_udp_payload_size: udp_payload_size,
         },
     )
+}
+
+pub struct SanitizedDohResponse {
+    pub wire: Vec<u8>,
+    pub rcode: u16,
+    pub cache_ttl: Option<u32>,
+}
+
+/// Single-pass DoH response wire sanitizer, DNSSEC `DO=0` stripper, EDNS/ECS privacy filter,
+/// RFC 8467 block padder, and RFC 8484 §5.1 + RFC 2308 §5 `cache_ttl` calculator.
+pub fn sanitize_doh_response_wire(
+    response_wire: &[u8],
+    query_wire: &[u8],
+    pad_block_size: Option<u16>,
+) -> Result<SanitizedDohResponse, String> {
+    if query_wire.len() < 12 || query_wire.len() > 65535 {
+        return Err("DNS query wire length must be in 12..65535 bytes".into());
+    }
+    if response_wire.len() < 12 || response_wire.len() > 65535 {
+        return Err("DNS response wire length must be in 12..65535 bytes".into());
+    }
+
+    // 1. Parse query_wire header, first question qtype, and optional client OPT state.
+    let query_msg = Message::from_slice(query_wire).map_err(|e| e.to_string())?;
+    let query_id = query_msg.header().id();
+    let query_flags = u16::from_be_bytes([query_wire[2], query_wire[3]]);
+    let query_rd = (query_flags & 0x0100) != 0;
+    let query_cd = (query_flags & 0x0010) != 0;
+
+    let (q_sec, mut q_ans, mut q_auth, mut q_add) =
+        query_msg.sections().map_err(|e| e.to_string())?;
+    let mut qtype: u16 = 0;
+    let mut first_q = true;
+    for q in q_sec {
+        let q = q.map_err(|e| e.to_string())?;
+        if first_q {
+            qtype = q.qtype().to_int();
+            first_q = false;
+        }
+    }
+    for raw in q_ans.by_ref() {
+        let _ = raw.map_err(|e| e.to_string())?;
+    }
+    for raw in q_auth.by_ref() {
+        let _ = raw.map_err(|e| e.to_string())?;
+    }
+
+    let mut client_had_opt = false;
+    let mut client_udp_size: u16 = 1232;
+    let mut client_do = false;
+    let mut client_had_ecs = false;
+    let mut client_ecs_opt_out_raw: Option<Vec<u8>> = None;
+
+    for raw in q_add.by_ref() {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        if rr.rtype() == Rtype::OPT {
+            if client_had_opt || !rr.owner().is_root() {
+                return Err("invalid OPT record in query".into());
+            }
+            client_had_opt = true;
+            client_udp_size = rr.class().to_int().max(512);
+            let query_opt_ttl = rr.ttl().as_secs();
+            client_do = (query_opt_ttl & 0x8000) != 0;
+            if let AllRecordData::Opt(opt) = rr.data() {
+                let slice_opt = opt.for_slice_ref();
+                edns::validate_options(&slice_opt)?;
+                for item in slice_opt.iter::<UnknownOptData<_>>() {
+                    let item = item.map_err(|e| e.to_string())?;
+                    if item.code() == OptionCode::CLIENT_SUBNET {
+                        client_had_ecs = true;
+                        let ecs = edns::decode_ecs(item.data())?;
+                        if ecs.source_prefix == 0 {
+                            let mut raw_ecs = item.data().to_vec();
+                            if raw_ecs.len() >= 4 {
+                                raw_ecs[3] = 0;
+                            }
+                            client_ecs_opt_out_raw = Some(raw_ecs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if q_add.pos() != query_wire.len() {
+        return Err("trailing bytes after DNS query".into());
+    }
+
+    // 2. Validate & rewrite response_wire in a single pass.
+    let resp_msg = Message::from_slice(response_wire).map_err(|e| e.to_string())?;
+    let resp_flags = u16::from_be_bytes([response_wire[2], response_wire[3]]);
+    let (resp_q_sec, ans_sec, auth_sec, mut add_sec) =
+        resp_msg.sections().map_err(|e| e.to_string())?;
+
+    let est_cap = response_wire
+        .len()
+        .max(usize::from(pad_block_size.unwrap_or(0)))
+        .saturating_add(32)
+        .min(65535);
+    let Ok(mut b) = MessageBuilder::from_target(StaticCompressor::new(Vec::with_capacity(est_cap)));
+    b.header_mut().set_id(query_id);
+    b.set_push_limit(65536);
+
+    let mut qb = b.question();
+    for q in resp_q_sec {
+        let q = q.map_err(|e| e.to_string())?;
+        qb.push((q.qname(), q.qtype(), q.qclass()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let strip_dnssec = !client_do && !matches!(qtype, 43 | 46 | 47 | 48 | 50 | 51 | 255);
+    let mut kept_answer_count = 0usize;
+    let mut min_answer_ttl = u32::MAX;
+
+    let mut ab = qb.answer();
+    for raw in ans_sec {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        if rr.rtype() == Rtype::OPT {
+            return Err("OPT only allowed in additional section".into());
+        }
+        match rr.data() {
+            AllRecordData::Svcb(s) => svcb::validate_wire(s.priority(), s.params().as_slice())?,
+            AllRecordData::Https(h) => svcb::validate_wire(h.priority(), h.params().as_slice())?,
+            _ => {}
+        }
+        if strip_dnssec && matches!(rr.rtype().to_int(), 46 | 47 | 50) {
+            continue;
+        }
+        kept_answer_count += 1;
+        min_answer_ttl = min_answer_ttl.min(rr.ttl().as_secs().min(0x7fff_ffff));
+        ab.push((rr.owner(), rr.class(), rr.ttl(), rr.data()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut soa_cache_ttl: Option<u32> = None;
+    let mut auth_b = ab.authority();
+    for raw in auth_sec {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        if rr.rtype() == Rtype::OPT {
+            return Err("OPT only allowed in additional section".into());
+        }
+        match rr.data() {
+            AllRecordData::Svcb(s) => svcb::validate_wire(s.priority(), s.params().as_slice())?,
+            AllRecordData::Https(h) => svcb::validate_wire(h.priority(), h.params().as_slice())?,
+            _ => {}
+        }
+        if strip_dnssec && matches!(rr.rtype().to_int(), 46 | 47 | 50) {
+            continue;
+        }
+        if let AllRecordData::Soa(soa) = rr.data() {
+            let soa_rr_ttl = rr.ttl().as_secs().min(0x7fff_ffff);
+            let soa_minimum = soa.minimum().as_secs().min(0x7fff_ffff);
+            let candidate = soa_rr_ttl.min(soa_minimum);
+            soa_cache_ttl = Some(soa_cache_ttl.map_or(candidate, |prev| prev.min(candidate)));
+        }
+        auth_b
+            .push((rr.owner(), rr.class(), rr.ttl(), rr.data()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut add_b = auth_b.additional();
+    let mut resp_opt_count = 0usize;
+    let mut resp_opt_udp_size: Option<u16> = None;
+    let mut resp_opt_ext_rcode: u8 = 0;
+    let mut resp_had_ecs = false;
+    let mut kept_opt_bytes = Vec::new();
+
+    for raw in add_sec.by_ref() {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        let rtype = rr.rtype();
+        if rtype == Rtype::TSIG {
+            continue;
+        }
+        if rtype.to_int() == 24 {
+            let composed = crate::rdata::compose(rr.data())?;
+            if composed.starts_with(&[0, 0]) {
+                continue;
+            }
+        }
+        if rtype == Rtype::OPT {
+            resp_opt_count += 1;
+            if resp_opt_count > 1 || !rr.owner().is_root() {
+                return Err("invalid OPT record".into());
+            }
+            resp_opt_udp_size = Some(rr.class().to_int());
+            resp_opt_ext_rcode = (rr.ttl().as_secs() >> 24) as u8;
+            if let AllRecordData::Opt(opt) = rr.data() {
+                let slice_opt = opt.for_slice_ref();
+                edns::validate_options(&slice_opt)?;
+                for item in slice_opt.iter::<UnknownOptData<_>>() {
+                    let item = item.map_err(|e| e.to_string())?;
+                    let code = item.code().to_int();
+                    // Drop hop-by-hop options COOKIE (10), TCP_KEEPALIVE (11), PADDING (12), CHAIN (13).
+                    if matches!(code, 10 | 11 | 12 | 13) {
+                        continue;
+                    }
+                    if code == 8 {
+                        if !client_had_ecs {
+                            continue;
+                        }
+                        resp_had_ecs = true;
+                    }
+                    kept_opt_bytes.extend_from_slice(&code.to_be_bytes());
+                    kept_opt_bytes.extend_from_slice(&item.compose_len().to_be_bytes());
+                    kept_opt_bytes.extend_from_slice(item.data());
+                }
+            }
+            continue;
+        }
+        match rr.data() {
+            AllRecordData::Svcb(s) => svcb::validate_wire(s.priority(), s.params().as_slice())?,
+            AllRecordData::Https(h) => svcb::validate_wire(h.priority(), h.params().as_slice())?,
+            _ => {}
+        }
+        add_b
+            .push((rr.owner(), rr.class(), rr.ttl(), rr.data()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    if add_sec.pos() != response_wire.len() {
+        return Err("trailing bytes after DNS message".into());
+    }
+
+    let header_rcode = resp_flags & 0x000f;
+    let ext_rcode = (u16::from(resp_opt_ext_rcode) << 4) | header_rcode;
+
+    if client_had_opt || ext_rcode > 15 {
+        let out_udp_size = resp_opt_udp_size.filter(|&s| s >= 512).unwrap_or(1232);
+        let out_opt_ttl =
+            (u32::from(ext_rcode >> 4) << 24) | (if client_do { 0x8000 } else { 0 });
+
+        if client_had_ecs
+            && !resp_had_ecs
+            && let Some(ref raw_opt_out) = client_ecs_opt_out_raw
+        {
+            kept_opt_bytes.extend_from_slice(&8u16.to_be_bytes());
+            kept_opt_bytes.extend_from_slice(&(raw_opt_out.len() as u16).to_be_bytes());
+            kept_opt_bytes.extend_from_slice(raw_opt_out);
+        }
+
+        if client_had_opt && let Some(block) = pad_block_size.filter(|&b| b > 0) {
+            let unpadded_len = add_b.as_slice().len() + 11 + kept_opt_bytes.len();
+            let min_with_pad_hdr = unpadded_len + 4;
+            let blk = usize::from(block);
+            let rem = min_with_pad_hdr % blk;
+            let target = if rem == 0 {
+                min_with_pad_hdr
+            } else {
+                min_with_pad_hdr + (blk - rem)
+            };
+            let max_allowed = usize::from(client_udp_size).min(65535);
+            let pad_len_opt = if target <= max_allowed {
+                Some(target - min_with_pad_hdr)
+            } else if max_allowed >= min_with_pad_hdr {
+                Some(max_allowed - min_with_pad_hdr)
+            } else {
+                None
+            };
+            if let Some(pad_len) = pad_len_opt
+                && kept_opt_bytes.len() + 4 + pad_len <= 65535
+            {
+                kept_opt_bytes.reserve(4 + pad_len);
+                kept_opt_bytes.extend_from_slice(&12u16.to_be_bytes());
+                kept_opt_bytes.extend_from_slice(&(pad_len as u16).to_be_bytes());
+                kept_opt_bytes.resize(kept_opt_bytes.len() + pad_len, 0);
+            }
+        }
+
+        let opt_data = UnknownRecordData::from_octets(Rtype::OPT, kept_opt_bytes)
+            .map_err(|e| e.to_string())?;
+        add_b
+            .push((
+                Name::root_slice(),
+                Class::from_int(out_udp_size),
+                Ttl::from_secs(out_opt_ttl),
+                &opt_data,
+            ))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut out = add_b.finish().into_target();
+    let mut out_flags = (resp_flags & !(0x0100 | 0x0010)) | 0x8000;
+    if query_rd {
+        out_flags |= 0x0100;
+    }
+    if query_cd {
+        out_flags |= 0x0010;
+    }
+    out[2..4].copy_from_slice(&out_flags.to_be_bytes());
+    if out.len() > 65535 {
+        return Err("DNS message exceeds 65535 bytes".into());
+    }
+
+    let tc = (resp_flags & 0x0200) != 0;
+    let cache_ttl = if tc || (ext_rcode != 0 && ext_rcode != 3) {
+        None
+    } else if ext_rcode == 0 && kept_answer_count > 0 {
+        Some(min_answer_ttl)
+    } else {
+        soa_cache_ttl.map(|s| {
+            if kept_answer_count > 0 {
+                s.min(min_answer_ttl)
+            } else {
+                s
+            }
+        })
+    };
+
+    Ok(SanitizedDohResponse {
+        wire: out,
+        rcode: ext_rcode,
+        cache_ttl,
+    })
 }

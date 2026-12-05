@@ -45,7 +45,7 @@ function collectExportPaths(node, acc = []) {
 }
 
 const CONSUMER_APP_SOURCE = `
-import { TYPES, FLAGS, query, inspect, reply, edit, parse, rr, ip, toDnsJson } from '@superdoh/dns';
+import { TYPES, FLAGS, query, inspect, reply, edit, parse, rr, ip, toDnsJson, sanitizeDohResponseWire } from '@superdoh/dns';
 import { createDohRequest, parseDohRequest, createDohResponse, finalizeResponse, serveDoh } from '@superdoh/dns/doh';
 import { frameTcpMessage, unframeTcpMessage, createTcpFramer } from '@superdoh/dns/tcp';
 import { parseEchConfigList, applyHttpsEch, getHttpsEch, inspectHttps, rewriteHttpsEch } from '@superdoh/dns/ech';
@@ -74,6 +74,8 @@ export async function runSmoke() {
   const finalWire = finalizeResponse(edited.message, parsedReq.query, parsedReq.wire, {
     invalidateRrsets: edited.invalidatedRrsets,
   });
+  const sanitized = sanitizeDohResponseWire(finalWire, parsedReq.wire, { padBlockSize: 468 });
+  void sanitized;
   const dohRes = createDohResponse(finalWire, { format: 'json' });
   const json = await dohRes.json();
   const ips = ip.extract(finalWire);

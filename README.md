@@ -14,7 +14,7 @@
   [概览](#概览) • [核心特性](#核心特性) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
 </div>
 
-**SuperDoH** 是一个专为 Cloudflare Workers（原生 `workerd` 运行时，零 `nodejs_compat` 依赖）设计的无状态 DNS-over-HTTPS（DoH）服务与跨运行时协议工具工作区。它通过双路上游并发竞速、声明式 `ServiceProfile` 地区分流策略以及实时 `HTTPS(65)` ECH（Encrypted Client Hello）配置注入，在保持极低延迟的同时提供精准的边缘解析体验。
+**SuperDoH** 是一个专为 Cloudflare Workers（原生 `workerd` 运行时，零 `nodejs_compat` 依赖）设计的无状态 DNS-over-HTTPS（DoH）服务与跨运行时协议工具工作区。它通过双路上游并发竞速、声明式 `ServiceProfile` 地区分流策略、实时 `HTTPS(65)` ECH（Encrypted Client Hello）配置注入以及全栈 RFC 抗侧信道加固，在保持极低延迟的同时提供高隐私边缘解析体验。
 
 > [!TIP]
 > 仓库已内置预编译的 Rust/WASM 二进制与离线网段区间常量。本地开发、测试与部署全程**无需安装 Rust 工具链**，也不会在构建期发起任何外部网络请求。
@@ -38,19 +38,19 @@ flowchart LR
 
 | 路径 | 职责说明 |
 | --- | --- |
-| [`src/`](./src) | Cloudflare Worker 核心入口：单路径路由、双路上游调度器、`ServiceProfile` 分流与动态 ECH 引擎 |
+| [`src/`](./src) | Cloudflare Worker 核心入口：单路径路由、双路上游调度器、`ServiceProfile` 分流、动态 ECH 引擎与抗指纹响应封装 |
 | [`packages/dns`](./packages/dns) | [`@superdoh/dns`](./packages/dns/README.md) — 基于 Rust `domain 0.13.1` + WASM 的人性化 Sans-I/O DNS 协议工具库 |
 | [`packages/ech-probe`](./packages/ech-probe) | [`@superdoh/ech-probe`](./packages/ech-probe/README.md) — 跨运行时零 PKI（及可选 X.509 认证）TLS 1.3 ECH `retry_configs` 探测器 |
 | [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需离线同步 GeoIP 网段与 Cealing-Host 规则并预编译为紧凑区间常量的 CLI 工具 |
-| [`CONTEXT.md`](./CONTEXT.md) / [`docs/adr/`](./docs/adr) | 统一领域词汇表、模块边界不变量与架构决策记录（ADR） |
+| [`CONTEXT.md`](./CONTEXT.md) / [`docs/`](./docs) | 统一领域词汇表、架构决策记录（[`docs/adr/`](./docs/adr)）与 [DoH RFC 合规参考手册](./docs/research-doh-rfc-compliance.md) |
 
 ## 核心特性
 
-- **极简纯 API 与隐藏入口**：无前端页面与冗余反代逻辑，仅暴露 DoH 端点与健康检查端点；支持通过 `ENTRANCE` 环境变量挂载私有路径，非法配置自动触发 **fail-closed** 全站 `404` 保护。
+- **极简纯 API 与零子请求隐藏入口**：默认仅暴露 `/dns-query` 与 `/health`；配置私有 `ENTRANCE` 时挂载私有端点并对根路径 `GET /` 返回零外部请求的静态 HTML 伪装页（`200 OK`）以抵御主动探测，其余路径统一返回无差别静态 `404`；非法配置自动触发 **fail-closed** 全站 `404` 保护。
 - **多协议双路上游并发竞速**：统一调度原语 `queryDualPath` 同时支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。每次查询最多并发 2 路，内置 `60ms` ECS 保护窗优先保障就近调度精度，任一路径胜出后立即同步中断其余在途流或套接字。
-- **声明式 `ServiceProfile` 分流**：核心代码无硬编码服务商分支，按 `request.cf.country` 激活策略，支持域名精确/后缀匹配、`O(log N)` 预编译 CIDR 二分查找、`AAAA` 按需屏蔽（`blockIpv6`）、海外优选域名解析（`preferred` + `verifyCidrs` 归属校验）以及静态地址策略（`prepend` / `merge-cidr` / `replace`）。
-- **零额外查询优先的动态 ECH 引擎**：处理 `HTTPS(65)` 响应时，依次按域名规则、应答自带的 `ipv4hint` / `ipv6hint` 参数（零额外查询）与 256 项 LRU `A` 记录探测匹配画像；支持 `dns` 查询与 `tls-probe` 实时 TLS 1.3 握手提取两种 ECH 获取源，内置并发单飞合并（Single-Flight）与 10 分钟新鲜 / 1 小时陈旧回退两级缓存。
-- **严谨的协议与 DNSSEC 安全边界**：完整支持 RFC 8484 Wire（`GET` / `POST`）与 `application/dns-json`、全部 38 种原生 DNS 记录类型、公网 IP `/24`（IPv4）与 `/56`（IPv6）ECS 注入、`BLOCKED_CIDRS` 防 DNS 重绑定过滤，并在改写记录时自动清除 `AD` 标志与失效的 `RRSIG` 签名。
+- **声明式 `ServiceProfile` 分流与 Chromium CNAME 同步**：核心代码无硬编码服务商分支，按 `request.cf.country` 激活策略，支持域名精确/后缀匹配、`O(log N)` 预编译 CIDR 二分查找、`AAAA` 按需屏蔽（`blockIpv6`）、海外优选域名解析（`preferred` + `verifyCidrs` 归属校验）及静态地址策略（`prepend` / `merge-cidr` / `replace`）；在展平 `A`/`AAAA` CNAME 时同步扁平化 `HTTPS(65)` CNAME，确保 Chromium 跨查询 `canonical_name` 对齐而不丢弃 ECH。
+- **零额外查询优先的动态 ECH 引擎**：处理 `HTTPS(65)` 响应时，依次按域名规则、应答自带的 `ipv4hint` / `ipv6hint` 参数（零额外查询）与 256 项 LRU `A` 记录探测匹配画像；支持 `dns` 查询与 `tls-probe` 实时 TLS 1.3 握手提取两种 ECH 获取源，内置并发单飞合并、10 分钟新鲜 / 1 小时陈旧两级缓存及 `waitUntil` 异步后台刷新。
+- **全栈 RFC 合规、抗流量指纹与智能私有缓存**：完整支持 `GET` / `HEAD` / `POST` / CORS `OPTIONS` 与全参数 `application/dns-json`（`name`、`type` 含 `TYPE<N>`、`cd`、`do`、`edns_client_subnet` 含 `0.0.0.0/0` 隐私退出、`ct`、`random_padding`）；单遍剥离逐跳 EDNS 选项、非显式回显 `ECS` 与 `DO=0` 未请求签名记录，实施 **RFC 8467 `468B` EDNS 块填充 + HTTP `X-Padding` 双层抗流量指纹**、**RFC 8484 §5.1 智能 TTL 私有缓存**（`Cache-Control: private, max-age=<N>`）以及全量 **RFC 6890** 防 DNS 重绑定与 `TC=1` 截断过滤。
 
 ## 快速开始
 
@@ -100,26 +100,26 @@ npx wrangler secret put ENTRANCE
 
 ### 端点映射规则
 
-| `ENTRANCE` 配置值 | DoH 端点 | 健康检查端点 | 未匹配路径 |
-| --- | --- | --- | --- |
-| 未设置 / 空字符串 / `/` | `/dns-query` | `/health` | `404 Not Found` |
-| `s3cr3t` 或 `/s3cr3t` | `/s3cr3t` | `/s3cr3t/health` | `404 Not Found` |
-| 非法非空字符串（如 `../bad`） | —（已阻断） | —（已阻断） | 全部 `404 Not Found` |
+| `ENTRANCE` 配置值 | DoH 端点 | 健康检查端点 | 根路径 `GET /` | 其余未匹配路径 |
+| --- | --- | --- | --- | --- |
+| 未设置 / 空字符串 / `/` | `/dns-query` | `/health`（完整状态） | `404 Not Found` | `404 Not Found` |
+| `s3cr3t` 或 `/s3cr3t` | `/s3cr3t` | `/s3cr3t/health`（最小状态 `{"status":"ok"}`） | 静态伪装页 `200 OK`（零子请求） | 静态 `404 Not Found` |
+| 非法非空字符串（如 `../bad`） | —（已阻断） | —（已阻断） | `404 Not Found` | 全部 `404 Not Found` |
 
 ### 调用示例
 
 **1. 使用 `curl` 发起 DNS-JSON 查询与健康检查**
 
 ```bash
-# 检查服务运行状态与已加载的策略画像
+# 检查服务运行状态
 curl -s https://your-domain.example/health
 
-# GET DNS-JSON 查询
+# GET DNS-JSON 查询（支持 type / cd / do / edns_client_subnet / ct / random_padding）
 curl -s -H "Accept: application/dns-json" \
-  "https://your-domain.example/dns-query?name=cloudflare-ech.com&type=HTTPS"
+  "https://your-domain.example/dns-query?name=cloudflare-ech.com&type=HTTPS&do=false"
 ```
 
-**2. 使用 RFC 8484 二进制线格式查询**
+**2. 使用 RFC 8484 二进制线格式查询（`GET` / `HEAD` / `POST`）**
 
 ```bash
 # GET Base64url 线格式查询（example.com A）
@@ -178,7 +178,7 @@ export const UPSTREAMS: readonly UpstreamEndpoint[] = [
     kind: 'dns',
     domain: 'cloudflare-ech.com',
     defaultAlpn: ['h2'],
-    stripCname: false,
+    stripCname: true,
     stripHints: true,
   },
 }

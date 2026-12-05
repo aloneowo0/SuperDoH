@@ -28,13 +28,15 @@ export type {
   ParseDohRequestOptions,
   ParsedDohRequest,
   ReadDohResponseOptions,
+  SanitizeDohResponseOptions,
+  SanitizedDohResponse,
   ServeDohOptions,
 } from './doh.js';
 
 export { EDNS_OPTIONS, FLAGS, SVC_PARAMS, TYPES } from './core.js';
 export { encode, inspect, pad, parse, query, reply, toDnsJson } from './core.js';
 export { DnsEditor, edit } from './editor.js';
-export { serveDoh } from './doh.js';
+export { sanitizeDohResponseWire, serveDoh } from './doh.js';
 export { edns, ip, svcb } from './core.js';
 export { rr } from './rr.js';
 export { doh, DohHttpError } from './doh.js';

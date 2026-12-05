@@ -166,7 +166,8 @@ fn edns_padding_cookie_keepalive_round_trip() {
     let pad = edns::encode_padding(16).unwrap();
     assert_eq!(pad, vec![0u8; 16]);
     assert_eq!(edns::decode_padding(&pad).unwrap(), 16);
-    assert!(edns::decode_padding(&[0, 1, 0]).is_err());
+    assert_eq!(edns::decode_padding(&[0, 1, 0]).unwrap(), 3);
+    assert_eq!(edns::decode_padding(&[0xde, 0xad, 0xbe, 0xef]).unwrap(), 4);
 
     let client = vec![1, 2, 3, 4, 5, 6, 7, 8];
     let server = vec![9, 10, 11, 12, 13, 14, 15, 16];
@@ -510,14 +511,36 @@ fn rejects_duplicate_opt_bad_owner_and_bad_rdata_variant() {
 
 #[test]
 fn validate_and_dns_json_reject_malformed_opt_and_svcb_wire() {
-    // Craft a raw packet with a valid-framed OPT record carrying non-zero Padding (invalid).
+    // RFC 7830 §3.1: non-zero Padding bytes MUST be accepted in received messages.
+    let mut q_nonzero_pad = message::query("example.com", 1, 0x1234, 0x0100, 1).unwrap();
+    q_nonzero_pad[11] = 1; // ARCOUNT = 1
+    // root ".", type 41, class 1232, ttl 0, rdlen 6, option code 12, len 2, data [0, 1]
+    q_nonzero_pad
+        .extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 1]);
+    assert!(message::parse(&q_nonzero_pad, false).is_ok());
+    assert!(validation::validate(&q_nonzero_pad, None).is_ok());
+    assert!(validation::dns_json(&q_nonzero_pad).is_ok());
+
+    // Craft a raw packet with a valid-framed OPT record carrying short EDE (invalid).
     let mut q = message::query("example.com", 1, 0x1234, 0x0100, 1).unwrap();
     q[11] = 1; // ARCOUNT = 1
-    // root ".", type 41, class 1232, ttl 0, rdlen 6, option code 12, len 2, data [0, 1]
-    q.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 1]);
+    // root ".", type 41, class 1232, ttl 0, rdlen 5, option code 15 (EDE), len 1, data [0]
+    q.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 5, 0, 15, 0, 1, 0]);
     assert!(message::parse(&q, false).is_err());
     assert!(validation::validate(&q, None).is_err());
-    assert!(validation::dns_json(&q).is_err());
+    assert!(validation::dns_json(&q, ).is_err());
+
+    // Craft a raw packet with duplicate ECS options in a single OPT record (RFC 7871 §6 invalid).
+    let mut q_dup_ecs = message::query("example.com", 1, 0x1234, 0x0100, 1).unwrap();
+    q_dup_ecs[11] = 1;
+    q_dup_ecs.extend_from_slice(&[
+        0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 16, // OPT header, rdlen = 16
+        0, 8, 0, 4, 0, 1, 0, 0, // ECS #1: 0.0.0.0/0
+        0, 8, 0, 4, 0, 1, 0, 0, // ECS #2: 0.0.0.0/0
+    ]);
+    assert!(message::parse(&q_dup_ecs, false).is_err());
+    assert!(validation::validate(&q_dup_ecs, None).is_err());
+    assert!(validation::dns_json(&q_dup_ecs).is_err());
 
     // Craft a raw packet with an HTTPS record containing no-default-alpn (2) without alpn (1).
     let mut h = message::query("example.com", 65, 0x1234, 0x8180, 1).unwrap();
@@ -1249,4 +1272,588 @@ fn ech_wire_parse_inspect_and_rewrite() {
     let over_summary = ech::inspect_https_wire(&overridden.wire.unwrap()).unwrap();
     assert_eq!(over_summary.alpn, vec!["h2".to_string()]);
     assert_eq!(over_summary.ech_configs, vec![parsed.base64]);
+}
+
+#[test]
+fn prepare_query_wire_strips_hop_by_hop_clamps_ecs_and_rejects_bad_scope() {
+    use crate::wire_ops;
+
+    // 1. Reject query ECS with scope_prefix != 0 (RFC 7871 §6)
+    let mut p_bad_scope = packet();
+    p_bad_scope.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 4096,
+        ttl: 0x8000,
+        rdata: rdata_from_json(json!({"Opt":{"options":[
+            {"code": 8, "data": [0, 1, 24, 24, 203, 0, 114]}
+        ]}})),
+        data: None,
+    });
+    let q_bad_scope = message::encode(p_bad_scope, Default::default()).unwrap();
+    let scope_err =
+        wire_ops::prepare_query_wire(&q_bad_scope, Some("8.8.8.8"), 24, 56, 4096, true, false)
+            .unwrap_err();
+    assert!(scope_err.contains("scope prefix-length must be 0"), "{scope_err}");
+
+    // 2. Strip COOKIE(10), TCP_KEEPALIVE(11), PADDING(12), CHAIN(13) even when udp_size=4096 & DO=1
+    let mut p_hop = packet();
+    p_hop.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 4096,
+        ttl: 0x8000,
+        rdata: rdata_from_json(json!({"Opt":{"options":[
+            {"code": 10, "data": [1, 2, 3, 4, 5, 6, 7, 8]},
+            {"code": 11, "data": [0, 100]},
+            {"code": 12, "data": [1, 2, 3, 4]},
+            {"code": 13, "data": [0]},
+            {"code": 65001, "data": [0xaa, 0xbb]}
+        ]}})),
+        data: None,
+    });
+    let q_hop = message::encode(p_hop, Default::default()).unwrap();
+    let prep_hop =
+        wire_ops::prepare_query_wire(&q_hop, None, 24, 56, 4096, true, false).unwrap();
+    let parsed_hop = message::parse(&prep_hop, false).unwrap();
+    let hop_opts = rdata_to_json(&parsed_hop.additional[0].rdata)["Opt"]["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(hop_opts.len(), 1);
+    assert_eq!(hop_opts[0]["code"], 65001);
+
+    // 3. Preserve 0.0.0.0/0 and ::/0 privacy opt-out and NEVER overwrite with client_ip
+    for opt_out_addr in ["0.0.0.0", "::"] {
+        let ecs_raw = edns::encode_ecs(edns::Ecs {
+            address: opt_out_addr.into(),
+            source_prefix: 0,
+            scope_prefix: 0,
+        })
+        .unwrap();
+        let mut p = packet();
+        p.additional.push(message::Record {
+            name: ".".into(),
+            rtype: 41,
+            class: 4096,
+            ttl: 0x8000,
+            rdata: rdata_from_json(json!({"Opt":{"options":[{"code": 8, "data": ecs_raw}]}})),
+            data: None,
+        });
+        let q_wire = message::encode(p, Default::default()).unwrap();
+        let prep = wire_ops::prepare_query_wire(
+            &q_wire,
+            Some("203.0.114.77"),
+            24,
+            56,
+            4096,
+            true,
+            false,
+        )
+        .unwrap();
+        let parsed = message::parse(&prep, false).unwrap();
+        let opts = rdata_to_json(&parsed.additional[0].rdata)["Opt"]["options"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(opts.len(), 1);
+        let out_ecs_bytes: Vec<u8> = serde_json::from_value(opts[0]["data"].clone()).unwrap();
+        let decoded = edns::decode_ecs(&out_ecs_bytes).unwrap();
+        assert_eq!(decoded.source_prefix, 0);
+        assert_eq!(decoded.scope_prefix, 0);
+        assert_eq!(decoded.address, opt_out_addr);
+    }
+
+    // 4. Clamp /32 -> /24 and /128 -> /56 (zeroing trailing host bits) without overwriting with client_ip
+    for (in_addr, in_prefix, expected_addr, expected_prefix) in [
+        ("198.51.101.99", 32u8, "198.51.101.0", 24u8),
+        ("198.51.101.0", 16u8, "198.51.101.0", 16u8), // narrower preserved as-is
+        ("2400:cb00:2048:1::abcd", 128u8, "2400:cb00:2048::", 56u8),
+        ("2400:cb00:2048::", 48u8, "2400:cb00:2048::", 48u8), // narrower preserved as-is
+    ] {
+        let ecs_raw = edns::encode_ecs(edns::Ecs {
+            address: in_addr.into(),
+            source_prefix: in_prefix,
+            scope_prefix: 0,
+        })
+        .unwrap();
+        let mut p = packet();
+        p.additional.push(message::Record {
+            name: ".".into(),
+            rtype: 41,
+            class: 4096,
+            ttl: 0x8000,
+            rdata: rdata_from_json(json!({"Opt":{"options":[{"code": 8, "data": ecs_raw}]}})),
+            data: None,
+        });
+        let q_wire = message::encode(p, Default::default()).unwrap();
+        let prep =
+            wire_ops::prepare_query_wire(&q_wire, Some("8.8.8.8"), 24, 56, 4096, true, false)
+                .unwrap();
+        let parsed = message::parse(&prep, false).unwrap();
+        let opts = rdata_to_json(&parsed.additional[0].rdata)["Opt"]["options"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(opts.len(), 1);
+        let out_ecs_bytes: Vec<u8> = serde_json::from_value(opts[0]["data"].clone()).unwrap();
+        let decoded = edns::decode_ecs(&out_ecs_bytes).unwrap();
+        assert_eq!(decoded.source_prefix, expected_prefix);
+        assert_eq!(decoded.scope_prefix, 0);
+        let expected_canonical = edns::decode_ecs(
+            &edns::encode_ecs(edns::Ecs {
+                address: expected_addr.into(),
+                source_prefix: expected_prefix,
+                scope_prefix: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded, expected_canonical);
+    }
+}
+
+#[test]
+fn sanitize_doh_response_wire_privacy_dnssec_padding_and_cache_ttl() {
+    use crate::wire_ops;
+
+    let rows: Value = serde_json::from_str(include_str!("../../test/fixtures/records.json")).unwrap();
+    let rrsig_a_bytes: Vec<u8> = serde_json::from_value(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rtype"] == 46)
+            .unwrap()["bytes"]
+            .clone(),
+    )
+    .unwrap();
+    let nsec_bytes: Vec<u8> = serde_json::from_value(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rtype"] == 47)
+            .unwrap()["bytes"]
+            .clone(),
+    )
+    .unwrap();
+
+    // Client query with OPT(4096), DO=0, NO ECS, ID=0x7777, RD=1, CD=1
+    let mut q_opt_no_ecs = packet();
+    q_opt_no_ecs.id = 0x7777;
+    q_opt_no_ecs.flags = 0x0110; // RD | CD
+    q_opt_no_ecs.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 4096,
+        ttl: 0, // DO=0
+        rdata: rdata_from_json(json!({"Opt":{"options":[]}})),
+        data: None,
+    });
+    let q_opt_no_ecs_wire = message::encode(q_opt_no_ecs, Default::default()).unwrap();
+
+    // Upstream response with different ID, AD=1, A(ttl=120), A(ttl=45), RRSIG(ttl=10), NSEC in auth,
+    // TSIG in additional, and OPT carrying server-injected ECS + COOKIE + KEEPALIVE + PADDING + EDE
+    let server_ecs = edns::encode_ecs(edns::Ecs {
+        address: "203.0.114.0".into(),
+        source_prefix: 24,
+        scope_prefix: 24,
+    })
+    .unwrap();
+    let ede_bytes = edns::encode_ede(edns::Ede {
+        code: 15,
+        text: "Blocked".into(),
+    })
+    .unwrap();
+
+    let mut upstream = packet();
+    upstream.id = 0x1111;
+    upstream.flags = 0x80a0; // QR | RA | AD (RD=0, CD=0)
+    upstream.answers.push(message::Record {
+        name: "example.com".into(),
+        rtype: 1,
+        class: 1,
+        ttl: 120,
+        rdata: rdata_from_json(json!({"A":{"addr":"1.1.1.1"}})),
+        data: None,
+    });
+    upstream.answers.push(message::Record {
+        name: "example.com".into(),
+        rtype: 1,
+        class: 1,
+        ttl: 45,
+        rdata: rdata_from_json(json!({"A":{"addr":"1.0.0.1"}})),
+        data: None,
+    });
+    upstream.answers.push(message::Record {
+        name: "example.com".into(),
+        rtype: 46,
+        class: 1,
+        ttl: 10, // RRSIG stripped for DO=0 client -> must NOT lower min_answer_ttl to 10!
+        rdata: rdata::decode_bytes(46, &rrsig_a_bytes).unwrap(),
+        data: None,
+    });
+    upstream.authority.push(message::Record {
+        name: "example.com".into(),
+        rtype: 47,
+        class: 1,
+        ttl: 30,
+        rdata: rdata::decode_bytes(47, &nsec_bytes).unwrap(),
+        data: None,
+    });
+    upstream.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 4096,
+        ttl: 0x0000_8000, // upstream had DO=1
+        rdata: rdata_from_json(json!({"Opt":{"options":[
+            {"code": 8, "data": server_ecs},
+            {"code": 10, "data": [1,2,3,4,5,6,7,8]},
+            {"code": 11, "data": [0, 50]},
+            {"code": 12, "data": [9, 9, 9]},
+            {"code": 13, "data": [0]},
+            {"code": 15, "data": ede_bytes}
+        ]}})),
+        data: None,
+    });
+    let mut upstream_wire = message::encode(upstream.clone(), Default::default()).unwrap();
+    // Append a valid raw TSIG(250) record and SIG(0)(24, type_covered=0) record to Additional
+    let arcount = u16::from_be_bytes([upstream_wire[10], upstream_wire[11]]) + 2;
+    upstream_wire[10..12].copy_from_slice(&arcount.to_be_bytes());
+    let mut sig0_rdata = vec![0, 0, 15, 0, 0, 0, 0, 0, 0x71, 0, 0, 0, 0x65, 0, 0, 0, 0x04, 0xd2, 0];
+    sig0_rdata.extend_from_slice(&[0x42; 64]);
+    // owner ".", type 24, class 1, ttl 0, rdlen, sig0_rdata
+    upstream_wire.extend_from_slice(&[0, 0, 24, 0, 1, 0, 0, 0, 0]);
+    upstream_wire.extend_from_slice(&(sig0_rdata.len() as u16).to_be_bytes());
+    upstream_wire.extend_from_slice(&sig0_rdata);
+    // owner ".", type 250 (TSIG), class 255 (ANY), ttl 0
+    let mut tsig_rdata = vec![
+        11, b'h', b'm', b'a', b'c', b'-', b's', b'h', b'a', b'2', b'5', b'6', 0, // alg
+        0, 0, 0, 0, 0, 1, // time signed
+        0x01, 0x2c, // fudge 300
+        0, 32, // mac len
+    ];
+    tsig_rdata.extend_from_slice(&[0x42; 32]);
+    tsig_rdata.extend_from_slice(&[0x11, 0x11, 0, 0, 0, 0]); // orig id, error, other len
+    upstream_wire.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0]);
+    upstream_wire.extend_from_slice(&(tsig_rdata.len() as u16).to_be_bytes());
+    upstream_wire.extend_from_slice(&tsig_rdata);
+
+    // Sanitize with 468B padding for DO=0, !clientHadEcs client
+    let res1 = wire_ops::sanitize_doh_response_wire(&upstream_wire, &q_opt_no_ecs_wire, Some(468))
+        .unwrap();
+    assert_eq!(res1.rcode, 0);
+    assert_eq!(res1.cache_ttl, Some(45));
+    assert_eq!(res1.wire.len(), 468);
+    let p1 = message::parse(&res1.wire, false).unwrap();
+    assert_eq!(p1.id, 0x7777);
+    assert_ne!(p1.flags & 0x0100, 0); // RD aligned to query
+    assert_ne!(p1.flags & 0x0010, 0); // CD aligned to query
+    assert_ne!(p1.flags & 0x0020, 0); // AD preserved per RFC 6840 §5.7
+    assert_eq!(p1.answers.len(), 2); // RRSIG stripped!
+    assert!(p1.authority.is_empty()); // NSEC stripped!
+    assert_eq!(p1.additional.len(), 1); // TSIG stripped, only OPT kept
+    assert_eq!(p1.additional[0].ttl & 0x8000, 0); // DO=0 aligned to client
+    let p1_opts = rdata_to_json(&p1.additional[0].rdata)["Opt"]["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let p1_codes: Vec<u64> = p1_opts.iter().map(|o| o["code"].as_u64().unwrap()).collect();
+    assert_eq!(p1_codes, vec![15, 12]); // ECS/COOKIE/KEEPALIVE/CHAIN stripped; EDE + fresh PADDING kept!
+
+    // Same upstream with DO=1 + clientHadEcs=true -> RRSIG, NSEC, and ECS are KEPT!
+    let mut q_do_ecs = packet();
+    q_do_ecs.id = 0x8888;
+    q_do_ecs.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 4096,
+        ttl: 0x8000, // DO=1
+        rdata: rdata_from_json(json!({"Opt":{"options":[
+            {"code": 8, "data": [0, 1, 24, 0, 203, 0, 114]}
+        ]}})),
+        data: None,
+    });
+    let q_do_ecs_wire = message::encode(q_do_ecs, Default::default()).unwrap();
+    let res2 =
+        wire_ops::sanitize_doh_response_wire(&upstream_wire, &q_do_ecs_wire, Some(468)).unwrap();
+    assert_eq!(res2.cache_ttl, Some(10)); // RRSIG kept (ttl=10)
+    assert_eq!(res2.wire.len() % 468, 0);
+    let p2 = message::parse(&res2.wire, false).unwrap();
+    assert_eq!(p2.answers.len(), 3);
+    assert_eq!(p2.authority.len(), 1);
+    assert_ne!(p2.additional[0].ttl & 0x8000, 0);
+    let p2_codes: Vec<u64> = rdata_to_json(&p2.additional[0].rdata)["Opt"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["code"].as_u64().unwrap())
+        .collect();
+    assert_eq!(p2_codes, vec![8, 15, 12]);
+
+    // Client OPT with small UDP payload size (class=300 -> clamped to 512) and response ~490B -> pads to 512, never 936!
+    let mut q_512 = packet();
+    q_512.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 300, // clamped to 512 per RFC 6891 §6.2.3
+        ttl: 0,
+        rdata: rdata_from_json(json!({"Opt":{"options":[]}})),
+        data: None,
+    });
+    let q_512_wire = message::encode(q_512, Default::default()).unwrap();
+    let mut med_resp = packet();
+    med_resp.flags = 0x8180;
+    med_resp.answers.push(message::Record {
+        name: "example.com".into(),
+        rtype: 16,
+        class: 1,
+        ttl: 100,
+        rdata: rdata::decode_bytes(16, &{
+            let mut v = vec![220u8];
+            v.extend_from_slice(&[b'x'; 220]);
+            v.push(220);
+            v.extend_from_slice(&[b'y'; 220]);
+            v
+        })
+        .unwrap(),
+        data: None,
+    });
+    let med_resp_wire = message::encode(med_resp, Default::default()).unwrap();
+    // Notice med_resp_wire has NO OPT, so sanitize synthesizes OPT AND clamps padding to 512!
+    let res_clamped =
+        wire_ops::sanitize_doh_response_wire(&med_resp_wire, &q_512_wire, Some(468)).unwrap();
+    assert_eq!(res_clamped.wire.len(), 512);
+
+    // Client sent 0.0.0.0/0 opt-out and upstream omitted OPT -> synthesizes OPT and echoes 0.0.0.0/0 scope=0
+    let mut q_opt_out = packet();
+    q_opt_out.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 1232,
+        ttl: 0,
+        rdata: rdata_from_json(json!({"Opt":{"options":[
+            {"code": 8, "data": [0, 1, 0, 0]}
+        ]}})),
+        data: None,
+    });
+    let q_opt_out_wire = message::encode(q_opt_out, Default::default()).unwrap();
+    let res_echo =
+        wire_ops::sanitize_doh_response_wire(&med_resp_wire, &q_opt_out_wire, None).unwrap();
+    let p_echo = message::parse(&res_echo.wire, false).unwrap();
+    let echo_opts = rdata_to_json(&p_echo.additional[0].rdata)["Opt"]["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(echo_opts.len(), 1);
+    assert_eq!(echo_opts[0]["code"], 8);
+    assert_eq!(echo_opts[0]["data"], json!([0, 1, 0, 0]));
+
+    // Negative NXDOMAIN response with SOA in Authority -> cache_ttl = min(soa_rr_ttl, soa_minimum)
+    let q_plain = message::query("missing.example.com", 1, 0x3333, 0x0100, 1).unwrap();
+    let soa_rdata = rdata::encode_json(
+        6,
+        &json!({
+            "Soa": {
+                "mname": "ns1.example.com",
+                "rname": "admin.example.com",
+                "serial": 1,
+                "refresh": 3600,
+                "retry": 600,
+                "expire": 86400,
+                "minimum": 180
+            }
+        }),
+    )
+    .unwrap();
+    let mut nx_resp = message::parse(&q_plain, false).unwrap();
+    nx_resp.flags = 0x8183; // NXDOMAIN
+    nx_resp.authority.push(message::Record {
+        name: "example.com".into(),
+        rtype: 6,
+        class: 1,
+        ttl: 600,
+        rdata: rdata::decode_bytes(6, &soa_rdata).unwrap(),
+        data: None,
+    });
+    nx_resp.additional.push(message::Record {
+        name: ".".into(),
+        rtype: 41,
+        class: 4096,
+        ttl: 0,
+        rdata: rdata_from_json(json!({"Opt":{"options":[]}})),
+        data: None,
+    });
+    let nx_wire = message::encode(nx_resp, Default::default()).unwrap();
+
+    // Notice q_plain has clientHadOpt = false and rcode = 3 <= 15 -> OPT MUST be stripped and NO padding added!
+    let res_nx = wire_ops::sanitize_doh_response_wire(&nx_wire, &q_plain, Some(468)).unwrap();
+    assert_eq!(res_nx.rcode, 3);
+    assert_eq!(res_nx.cache_ttl, Some(180)); // min(600, 180)
+    let p_nx = message::parse(&res_nx.wire, false).unwrap();
+    assert!(p_nx.additional.is_empty()); // OPT stripped for non-EDNS client!
+
+    // BADVERS = 16 with clientHadOpt = false -> OPT MUST be kept to carry extended RCODE 16 (unpadded), cache_ttl = None!
+    let badvers_wire =
+        wire_ops::build_error_response_wire(&q_plain, 16, None, None, 1232, true).unwrap();
+    let res_bv =
+        wire_ops::sanitize_doh_response_wire(&badvers_wire, &q_plain, Some(468)).unwrap();
+    assert_eq!(res_bv.rcode, 16);
+    assert_eq!(res_bv.cache_ttl, None);
+    let p_bv = message::parse(&res_bv.wire, false).unwrap();
+    assert_eq!(p_bv.additional.len(), 1);
+    assert_eq!(p_bv.additional[0].rtype, 41);
+    assert_ne!(res_bv.wire.len() % 468, 0);
+}
+
+#[test]
+fn ech_rewrite_preserves_alias_skips_third_party_targets_and_cleans_no_default_alpn() {
+    use crate::ech;
+
+    let pub_name = b"cloudflare-ech.com";
+    let mut contents = Vec::new();
+    contents.push(1);
+    contents.extend_from_slice(&0x0020u16.to_be_bytes());
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(&[0x42u8; 32]);
+    contents.extend_from_slice(&4u16.to_be_bytes());
+    contents.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    contents.push(64);
+    contents.push(pub_name.len() as u8);
+    contents.extend_from_slice(pub_name);
+    contents.extend_from_slice(&0u16.to_be_bytes());
+    let mut cfg = Vec::new();
+    cfg.extend_from_slice(&0xfe0du16.to_be_bytes());
+    cfg.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    cfg.extend_from_slice(&contents);
+    let mut ech_list = Vec::new();
+    ech_list.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+    ech_list.extend_from_slice(&cfg);
+
+    let q = message::query("app.example.com", 65, 0x5555, 0x0100, 1).unwrap();
+
+    // 1. AliasMode (priority == 0) is preserved untouched when strip_cname == false
+    let mut alias_pkt = message::parse(&q, false).unwrap();
+    alias_pkt.flags = 0x8180;
+    alias_pkt.answers.push(record(
+        "app.example.com",
+        65,
+        json!({"Https":{"priority": 0, "target": "svc.example.net", "params": []}}),
+    ));
+    let alias_wire = message::encode(alias_pkt, Default::default()).unwrap();
+    let alias_res = ech::rewrite_https_ech_wire(
+        &alias_wire,
+        &q,
+        &ech_list,
+        &["h2".into()],
+        false,
+        false,
+        false,
+        300,
+    )
+    .unwrap();
+    assert!(!alias_res.changed);
+    assert_eq!(alias_res.status, "unchanged");
+    assert!(alias_res.wire.is_none());
+
+    // 2. Third-party-only ServiceMode record is NOT modified, changed == false, RRSIG & AD preserved
+    let rows: Value = serde_json::from_str(include_str!("../../test/fixtures/records.json")).unwrap();
+    let mut https_sig: Vec<u8> = serde_json::from_value(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rtype"] == 46)
+            .unwrap()["bytes"]
+            .clone(),
+    )
+    .unwrap();
+    https_sig[0] = 0;
+    https_sig[1] = 65; // type_covered = HTTPS (65)
+
+    let mut third_party_pkt = message::parse(&q, false).unwrap();
+    third_party_pkt.flags = 0x81a0; // AD=1
+    third_party_pkt.answers.push(record(
+        "app.example.com",
+        65,
+        json!({"Https":{"priority": 2, "target": "backup.other-cdn.example", "params": [
+            {"key": 1, "data": [2, b'h', b'2']}
+        ]}}),
+    ));
+    third_party_pkt.answers.push(message::Record {
+        name: "app.example.com".into(),
+        rtype: 46,
+        class: 1,
+        ttl: 60,
+        rdata: rdata::decode_bytes(46, &https_sig).unwrap(),
+        data: None,
+    });
+    let third_party_wire = message::encode(third_party_pkt, Default::default()).unwrap();
+    let tp_res = ech::rewrite_https_ech_wire(
+        &third_party_wire,
+        &q,
+        &ech_list,
+        &["h3".into()],
+        false,
+        true,
+        true,
+        300,
+    )
+    .unwrap();
+    assert!(!tp_res.changed);
+    assert_eq!(tp_res.status, "unchanged");
+    assert!(tp_res.wire.is_none());
+
+    // 3. Mixed self-targeted (target = "APP.EXAMPLE.COM") + third-party ServiceMode + no-default-alpn(2) in mandatory(0)
+    let mut mixed_pkt = message::parse(&q, false).unwrap();
+    mixed_pkt.flags = 0x81a0;
+    mixed_pkt.answers.push(record(
+        "app.example.com",
+        65,
+        json!({"Https":{"priority": 1, "target": "APP.EXAMPLE.COM", "params": [
+            {"key": 0, "data": [0, 1, 0, 2]},
+            {"key": 1, "data": [2, b'h', b'3']},
+            {"key": 2, "data": []}
+        ]}}),
+    ));
+    mixed_pkt.answers.push(record(
+        "app.example.com",
+        65,
+        json!({"Https":{"priority": 2, "target": "backup.other-cdn.example", "params": [
+            {"key": 1, "data": [2, b'h', b'3']},
+            {"key": 4, "data": [198, 51, 100, 9]}
+        ]}}),
+    ));
+    let mixed_wire = message::encode(mixed_pkt, Default::default()).unwrap();
+    let mixed_res = ech::rewrite_https_ech_wire(
+        &mixed_wire,
+        &q,
+        &ech_list,
+        &["h2".into()],
+        false,
+        true,
+        true,
+        300,
+    )
+    .unwrap();
+    assert!(mixed_res.changed);
+    assert_eq!(mixed_res.status, "injected");
+    let mixed_parsed = message::parse(mixed_res.wire.as_ref().unwrap(), false).unwrap();
+    assert_eq!(mixed_parsed.answers.len(), 2);
+
+    // Self-targeted record: key 2 (no-default-alpn) stripped, mandatory updated to [1], ALPN = h2, ECH injected
+    let self_params = rdata_to_json(&mixed_parsed.answers[0].rdata)["Https"]["params"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let self_keys: Vec<u64> = self_params.iter().map(|p| p["key"].as_u64().unwrap()).collect();
+    assert_eq!(self_keys, vec![0, 1, 5]);
+    assert_eq!(self_params[0]["data"], json!([0, 1]));
+    assert_eq!(self_params[1]["data"], json!([2, b'h', b'2']));
+
+    // Third-party target record: completely untouched (still ALPN=h3, still ipv4hint, no ECH)
+    let tp_params = rdata_to_json(&mixed_parsed.answers[1].rdata)["Https"]["params"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let tp_keys: Vec<u64> = tp_params.iter().map(|p| p["key"].as_u64().unwrap()).collect();
+    assert_eq!(tp_keys, vec![1, 4]);
 }

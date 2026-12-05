@@ -21,59 +21,71 @@
 
 ## 特性
 
-- **直觉化高层动词**：以 `query`、`inspect`、`reply`、`edit`、`parse`、`encode`、`pad` 与 `serveDoh` 覆盖 95% 常见场景，辅以全 `camelCase` 类型契约。
-- **全量 DNS 协议覆盖**：原生支持 38 种标准 RR 类型与无损 `Raw` 字节兜底；完整支持 EDNS(0)（`ECS`、`COOKIE`、`TCP_KEEPALIVE`、RFC 8467 `PADDING`、`EDE` 与 12 位扩展 RCODE）、SVCB / HTTPS 参数（`0..9` + 自定义键）、RFC 8484 DoH + `application/dns-json`、RFC 1035 TCP 分帧及 RFC 9849 `ECHConfigList`。
-- **单遍 `wire -> wire` 快路径**：内置无需序列化完整 AST 的 WASM 原语（`query.prepare`、`reply.ips`、`inspect`、`inspectHttps`、`rewriteHttpsEch`），兼顾 `StaticCompressor` 域名指针压缩与微秒级延迟。
+- **直觉化高层动词**：以 `query`、`inspect`、`reply`、`edit`、`parse`、`encode`、`pad`、`serveDoh` 与 `sanitizeDohResponseWire` 覆盖常见场景，辅以全 `camelCase` 类型契约。
+- **全量 DNS 与 DoH 协议覆盖**：原生支持 38 种标准 RR 类型、RFC 3597 `TYPE<N>` 与无损 `Raw` 字节兜底；完整支持 EDNS(0)（`ECS` 含 `0.0.0.0/0` 与 `::/0` 隐私退出、`COOKIE`、`TCP_KEEPALIVE`、RFC 7830/8467 `PADDING`、`EDE` 与 12 位扩展 RCODE）、SVCB / HTTPS 参数（`0..9` + 自定义键）、RFC 8484 DoH（`GET` / `HEAD` / `POST` / CORS `OPTIONS`）+ 全参数 `application/dns-json`（`name`、`type`、`cd`、`do`、`edns_client_subnet`、`ct`、`random_padding`）、RFC 1035 TCP 分帧及 RFC 9849 `ECHConfigList`。
+- **单遍 `wire -> wire` 快路径与响应隐私清洗**：内置无需序列化完整 AST 的 WASM 原语（`query.prepare`、`reply.ips`、`inspect`、`inspectHttps`、`rewriteHttpsEch`、`sanitizeDohResponseWire`），单遍完成逐跳选项剥离、非显式回显 `ECS` 与 `DO=0` 签名清理、`468B` 块对齐填充及 RFC 8484 §5.1 / RFC 2308 缓存 `cacheTtl` 推导。
 - **DNSSEC 与消息认证保护**：`edit()` 自动追踪被修改的 RRset，编码时清除 `AD` 标志并仅剥离受影响的 `RRSIG`；对携带 `TSIG` / `SIG(0)` 的报文默认阻止静默重编码，避免输出损坏签名。
 
 ## 子路径导出
 
 | 导入路径 | 运行时加载行为 | 包含内容 |
 | --- | --- | --- |
-| `@superdoh/dns` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | 核心动词（`query`、`inspect`、`reply`、`edit`、`serveDoh` 等）及 `rr`、`edns`、`svcb`、`ip`、`doh`、`ech` 工具箱 |
-| `@superdoh/dns/doh` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | `serveDoh` 与纯 Sans-I/O RFC 8484 DoH / DNS-JSON 请求响应编解码 |
+| `@superdoh/dns` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | 核心动词（`query`、`inspect`、`reply`、`edit`、`serveDoh`、`sanitizeDohResponseWire` 等）及 `rr`、`edns`、`svcb`、`ip`、`doh`、`ech` 工具箱 |
+| `@superdoh/dns/doh` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | `serveDoh`、`sanitizeDohResponseWire` 与纯 Sans-I/O RFC 8484 DoH / DNS-JSON 请求响应编解码 |
 | `@superdoh/dns/ech` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | RFC 9849 `ECHConfigList` 解析、单遍 `inspectHttps` 与 `rewriteHttpsEch` |
 | `@superdoh/dns/tcp` | 纯 JS（零 WASM 依赖） | RFC 1035 DNS-over-TCP 双字节大端长度帧编解码与流式拆包状态机 |
 | `@superdoh/dns/init` | 显式初始化入口 | 供浏览器与自定义打包器调用的 `init(source?)`、`initSync(module)` 与 `isInitialized()` |
 
 ## 快速上手
 
-### 1. Cloudflare Workers 构建 DoH 服务（`serveDoh`）
+### 1. Cloudflare Workers 构建 DoH 服务（`serveDoh` + `sanitizeDohResponseWire`）
 
-`serveDoh` 自动完成 `GET ?dns=`、`POST application/dns-message`、`GET ?name=` DNS-JSON、`Accept` 内容协商及 RFC 错误状态码映射：
+`serveDoh` 自动完成 `GET` / `HEAD ?dns=`、`POST application/dns-message`、`GET` / `HEAD` 全参数 DNS-JSON（`name`、`type` 含 `TYPE<N>`、`cd`、`do`、`edns_client_subnet`、`ct`、`random_padding`）、可选 CORS `OPTIONS` 预检（`cors: true`）、`Accept` 内容协商及 RFC 错误状态码映射：
 
 ```ts
-import { TYPES, edit, reply, serveDoh } from '@superdoh/dns';
+import { TYPES, reply, sanitizeDohResponseWire, serveDoh } from '@superdoh/dns';
 import { createDohRequest, readDohResponse } from '@superdoh/dns/doh';
 import { rewriteHttpsEch } from '@superdoh/dns/ech';
 
 export default {
   async fetch(request: Request): Promise<Response> {
-    return serveDoh(request, async (ctx) => {
-      // 1. Canary 域名或自定义拦截规则一键响应
-      if (ctx.name === 'use-application-dns.net') {
-        return reply.nxdomain(ctx.wire);
-      }
+    return serveDoh(
+      request,
+      async (ctx) => {
+        // 1. 高版本 EDNS 探测返回 BADVERS(16)，Canary 域名一键返回 NXDOMAIN
+        if (ctx.ednsVersion !== null && ctx.ednsVersion > 0) {
+          return reply.error(ctx.wire, 16);
+        }
+        if (ctx.name === 'use-application-dns.net') {
+          return reply.nxdomain(ctx.wire);
+        }
 
-      // 2. 生成携带 EDNS(0) 与公网掩码 ECS 的上游查询报文
-      const upstreamQuery = ctx.prepare({
-        clientIp: request.headers.get('CF-Connecting-IP'),
-      });
-      const res = await fetch(createDohRequest('https://dns.google/dns-query', upstreamQuery));
-      const upstreamWire = await readDohResponse(res);
+        // 2. 生成携带 EDNS(0) 与公网掩码 ECS 的上游查询报文（尊重客户端 /0 隐私退出）
+        const upstreamQuery = ctx.prepare({
+          clientIp: ctx.clientEcsOptOut ? null : request.headers.get('CF-Connecting-IP'),
+        });
+        const res = await fetch(createDohRequest('https://dns.google/dns-query', upstreamQuery));
+        let upstreamWire = await readDohResponse(res);
 
-      // 3. 单遍注入 HTTPS(65) ECH 参数，或使用 edit() 安全改写记录
-      if (ctx.rtype === TYPES.HTTPS) {
-        return rewriteHttpsEch(upstreamWire, ctx.wire, 'AEX+DQBB...', { alpn: ['h2', 'h3'] }).wire;
-      }
+        // 3. 单遍注入 HTTPS(65) ECH 参数
+        if (ctx.rtype === TYPES.HTTPS) {
+          upstreamWire = rewriteHttpsEch(upstreamWire, ctx.wire, 'AEX+DQBB...', {
+            alpn: ['h2', 'h3'],
+          }).wire;
+        }
 
-      const edited = edit(upstreamWire).ttl(60, { rtype: TYPES.A });
-      return {
-        wire: edited.message,
-        invalidateRrsets: edited.invalidatedRrsets,
-        cacheControl: 'max-age=60',
-      };
-    });
+        // 4. 单遍剥离逐跳选项 / 未请求回显 ECS / DO=0 签名，按 468B 填充并推导缓存 TTL
+        const sanitized = sanitizeDohResponseWire(upstreamWire, ctx.wire, { padBlockSize: 468 });
+        return {
+          wire: sanitized.wire,
+          cacheControl:
+            sanitized.cacheTtl !== null
+              ? `private, max-age=${sanitized.cacheTtl}`
+              : 'private, no-store',
+        };
+      },
+      { cors: true, allowBadEdnsVersion: true },
+    );
   },
 };
 ```
@@ -142,15 +154,17 @@ console.log(pkt.id, pkt.questionCount);
 
 | 函数 | 说明 |
 | --- | --- |
-| `query(name, rtype?, options?)` | 构建查询报文（支持 `id`、`flags`、`class`、`edns`、`clientIp`、`ecs`、`pad`、`tcp`） |
-| `query.prepare(wire, options?)` | 单遍 `wire -> wire` 附加 EDNS(0)、公网掩码 ECS 及可选 `StreamTarget` TCP 双字节帧头 |
+| `query(name, rtype?, options?)` | 构建查询报文（支持 `id`、`flags`、`class`、`edns`、`clientIp`、`ecs`、`pad`、`tcp` 及 `TYPE<N>`） |
+| `query.prepare(wire, options?)` | 单遍 `wire -> wire` 附加 EDNS(0)、公网掩码 ECS、剥离逐跳选项及可选 `StreamTarget` TCP 双字节帧头 |
 | `inspect(wire, expectedQuery?)` | 单遍校验报文并可选核对查询一致性，返回惰性 `DnsPacketView`（`.ok`、`.rcode`、`.ips`、`.ipStrings`、`.ech`、`.https()`、`.json()`、`.parse()`、`.edit()`） |
 | `reply(query, answersOrIps?, options?)` | 构建响应报文，附带 `reply.{ips, nodata, nxdomain, servfail, error}` 快捷构造器 |
 | `edit(input, options?)` | 创建 DNSSEC 安全的链式 `DnsEditor`（支持 `.a` / `.aaaa` / `.cname` / `.txt` / `.https` / `.svcb` / `.ech` / `.ttl` / `.rename` / `.rcode` / `.edns` / `.ecs` / `.ede` / `.pad` / `.bytes` / `.toResponseWire`） |
 | `parse(wire, { includeDisplay? })` | 解码完整 38 种原生 RR 结构；默认省略展示字符串 `data` 以节省开销 |
 | `encode(msg, options?)` | 单遍编码 `DnsMessage`（附带带尺寸上限与请求一致性核验的 `encode.response`） |
 | `pad(wire \| msg, blockSize?, udpSize?)` | 统一对线格式字节或 `DnsMessage` 执行 RFC 8467 块对齐填充（查询默认 `128B`，响应默认 `468B`） |
-| `toDnsJson(wire)` | 将二进制 DNS 报文转换为标准 Google / Cloudflare `application/dns-json` 对象 |
+| `serveDoh(request, handler, options?)` | 高阶 DoH 处理器（别名 `doh.serve`），支持 `GET` / `HEAD` / `POST`、可选 `cors`（`OPTIONS` `204` 预检）、全参数 `dns-json` 与 `allowBadEdnsVersion` |
+| `sanitizeDohResponseWire(resWire, reqWire, opts?)` | 单遍 WASM 响应清洗器（别名 `doh.sanitizeResponse`）：剥离逐跳选项、非请求回显 `ECS` 与 `DO=0` 签名，执行客户端 `OPT` 上限内的块填充并推导 `cacheTtl` |
+| `toDnsJson(wire)` | 将二进制 DNS 报文单遍转换为标准 Google / Cloudflare `application/dns-json` 对象（剔除伪记录 `OPT`） |
 
 > [!IMPORTANT]
 > `encode()` 与 `edit().bytes()` 默认启用 `TSIG` / `SIG(0)` 消息认证保护：若输入报文携带认证记录，直接重编码会抛出异常；在代理转发场景下可传入 `{ stripAuth: true }` 或使用默认剥离认证记录的 `encode.response()` / `finalizeResponse()`。
@@ -165,7 +179,7 @@ console.log(pkt.id, pkt.questionCount);
   - 子命名空间：`edns.{ecs, ede, cookie, keepalive, padding}.{encode, decode, get, set}`。
 - **`svcb`（RFC 9460 服务绑定参数）**：`svcb.{encodeParam, decodeParam, getParam, setParam, removeParam}`。
 - **`ip`（原生地址解析与扫描）**：`ip.parseBytes(addr)`、`ip.isPublic(addr)`、`ip.extract(wire, rtype?)`。
-- **`doh`（`@superdoh/dns/doh`）**：`serveDoh`（`doh.serve`）、`createDohRequest`、`parseDohRequest`、`readDohResponse`、`cancelDohBody`、`createDohResponse`、`finalizeResponse`、`encodeDnsBase64Url`、`decodeDnsBase64Url`、`DohHttpError`。
+- **`doh`（`@superdoh/dns/doh`）**：`serveDoh`（`doh.serve`）、`sanitizeDohResponseWire`（`doh.sanitizeResponse`）、`createDohRequest`（支持 `POST` / `GET` / `HEAD`）、`parseDohRequest`（支持 `GET` / `HEAD` 及全参数 `dns-json`：`name` / `type` 含 `TYPE<N>` / `cd` / `do` / `edns_client_subnet` / `ct` / `random_padding`）、`readDohResponse`、`cancelDohBody`、`createDohResponse`（支持 `isHead`）、`finalizeResponse`、`encodeDnsBase64Url`、`decodeDnsBase64Url`、`DohHttpError`。
 - **`ech`（`@superdoh/dns/ech`）**：`parseEchConfigList`、`inspectHttps`（`ech.inspect`）、`rewriteHttpsEch`（`ech.rewrite`）、`getHttpsEch`、`setHttpsEch`、`extractHttpsEch`、`applyHttpsEch`、`EchConfigError`。
 - **`tcp`（`@superdoh/dns/tcp`）**：`frameTcpMessage`（`tcp.frame`）、`unframeTcpMessage`（`tcp.unframe`）、`createTcpFramer`（`tcp.createFramer`）。
 

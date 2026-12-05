@@ -8,13 +8,16 @@ import {
   FLAGS,
   TYPES,
   encode,
+  getEcs,
   getEdns,
   isDnsMessage,
   normalizeDomainName,
   pad,
   parse,
+  parseIpBytes,
   query,
   toDnsJson,
+  toError,
   typeCode,
   typeName,
 } from './core.js';
@@ -22,6 +25,7 @@ import type {
   DnsJson,
   DnsMessage,
   DnsQuestion,
+  Ecs,
   EncodeOptions,
   ParsedMessage,
   PrepareQueryOptions,
@@ -84,7 +88,7 @@ export class DohHttpError extends Error {
 
 export interface CreateDohRequestOptions {
   /** HTTP method to use. Default `'POST'`. */
-  method?: 'POST' | 'GET' | undefined;
+  method?: 'POST' | 'GET' | 'HEAD' | undefined;
   /** Optional extra headers to merge onto the constructed `Request`. */
   headers?: HeadersInit | undefined;
 }
@@ -92,15 +96,21 @@ export interface CreateDohRequestOptions {
 export interface ParseDohRequestOptions {
   /** Maximum DNS query wire size in bytes (1..65535). Default 4096. */
   maxQueryBytes?: number | undefined;
-  /** Opt in to GET DNS-JSON (`?name=&type=&cd=`) requests. Default `false` (`true` in `serveDoh`). */
+  /** Opt in to GET/HEAD DNS-JSON (`?name=&type=&cd=&do=&edns_client_subnet=&ct=&random_padding=`) requests. Default `false` (`true` in `serveDoh`). */
   allowJson?: boolean | undefined;
   /**
-   * When `true` (and `allowJson: true`), allow wire-format requests (`POST` or `GET ?dns=`)
+   * When `true` (and `allowJson: true`), allow wire-format requests (`POST` or `GET`/`HEAD` `?dns=`)
    * carrying `Accept: application/dns-json` and report `format: 'json'` as the negotiated output format.
    */
   negotiateResponseFormat?: boolean | undefined;
-  /** Assign a random 16-bit DNS transaction ID to GET DNS-JSON queries instead of `0`. Default `false` (`true` in `serveDoh`). */
+  /** Assign a random 16-bit DNS transaction ID to GET/HEAD DNS-JSON queries instead of `0`. Default `false` (`true` in `serveDoh`). */
   randomizeJsonId?: boolean | undefined;
+  /**
+   * When `true`, allow client EDNS `OPT` records with `version !== 0` instead of rejecting with HTTP `400`,
+   * surfacing `ednsVersion` on `ParsedDohRequest` so callers can reply with DNS `BADVERS (16)`.
+   * Default `false`.
+   */
+  allowBadEdnsVersion?: boolean | undefined;
   /** Optional `AbortSignal` to cancel streaming POST body reads. */
   signal?: AbortSignal | undefined;
 }
@@ -119,6 +129,14 @@ export interface ParsedDohRequest {
   format: DohFormat;
   /** Parsed DNS query message. */
   query: ParsedMessage;
+  /** `true` when the incoming HTTP method was `'HEAD'`. */
+  readonly isHead?: boolean | undefined;
+  /** Client EDNS `OPT` version (`0..255`), or `null` when no `OPT` record was present. */
+  readonly ednsVersion: number | null;
+  /** `true` when the client query carried an EDNS Client Subnet (`ECS`, Option `8`). */
+  readonly hasClientEcs: boolean;
+  /** `true` when the client sent an `ECS` privacy opt-out (`sourcePrefix === 0`, e.g. `0.0.0.0/0` or `::/0`). */
+  readonly clientEcsOptOut: boolean;
 }
 
 export interface CreateDohResponseOptions {
@@ -130,6 +148,22 @@ export interface CreateDohResponseOptions {
   cacheControl?: string | undefined;
   /** Optional extra headers to merge onto the constructed `Response`. */
   headers?: HeadersInit | undefined;
+  /** When `true`, emit `Content-Type`, `Cache-Control`, and `Content-Length` with a `null` HTTP `HEAD` body (RFC 9110 §9.3.2). */
+  isHead?: boolean | undefined;
+}
+
+export interface SanitizeDohResponseOptions {
+  /** Optional RFC 8467 response block padding size (`1..65535`, e.g. `468`), or `null`/`undefined` to disable padding. */
+  padBlockSize?: number | null | undefined;
+}
+
+export interface SanitizedDohResponse {
+  /** Sanitized (and optionally RFC 8467 padded) DNS response wire bytes. */
+  readonly wire: Uint8Array;
+  /** Full 12-bit extended DNS RCODE (`0..4095`). */
+  readonly rcode: number;
+  /** RFC 8484 §5.1 / RFC 2308 §5 HTTP cache TTL in seconds, or `null` when uncacheable. */
+  readonly cacheTtl: number | null;
 }
 
 export interface FinalizeResponseOptions {
@@ -160,8 +194,16 @@ export interface DohContext {
   readonly rtype: number;
   /** Question RR type mnemonic (e.g. `'A'`, `'AAAA'`, `'HTTPS'`). */
   readonly typeName: string;
-  /** `true` if the client query included an EDNS(0) `OPT` record. */
+  /** `true` if the client query included an EDNS `OPT` record. */
   readonly hasEdns: boolean;
+  /** `true` when the incoming HTTP method was `'HEAD'`. */
+  readonly isHead: boolean;
+  /** Client EDNS `OPT` version (`0..255`), or `null` when no `OPT` record was present. */
+  readonly ednsVersion: number | null;
+  /** `true` when the client query carried an EDNS Client Subnet (`ECS`, Option `8`). */
+  readonly hasClientEcs: boolean;
+  /** `true` when the client sent an `ECS` privacy opt-out (`sourcePrefix === 0`). */
+  readonly clientEcsOptOut: boolean;
   /** Prepare upstream query wire (EDNS(0) + optional masked public ECS + optional TCP framing). */
   prepare(options?: PrepareQueryOptions): Uint8Array;
 }
@@ -189,6 +231,10 @@ export interface ServeDohOptions extends ParseDohRequestOptions {
   headers?: HeadersInit | undefined;
   /** Align returned `DnsMessage` responses against the client query via `finalizeResponse`. Default `true`. */
   finalizeMessages?: boolean | undefined;
+  /** Override `HEAD` response body omission (`null` body + `Content-Length`). Defaults to `request.method === 'HEAD'`. */
+  isHead?: boolean | undefined;
+  /** Enable CORS (`OPTIONS` `204` preflight + `Access-Control-Allow-Origin: *` on responses). Default `false`. */
+  cors?: boolean | undefined;
   /** Custom error handler invoked when `parseDohRequest` throws `DohHttpError` or `handler` throws. */
   onError?: ((error: unknown, request: Request) => Response | Promise<Response>) | undefined;
 }
@@ -253,8 +299,8 @@ export function createDohRequest(
     throw new RangeError('DNS query wire message must be in 12..65535 bytes.');
   }
   const method = options.method ?? 'POST';
-  if (method !== 'POST' && method !== 'GET') {
-    throw new RangeError("DoH request method must be 'POST' or 'GET'.");
+  if (method !== 'POST' && method !== 'GET' && method !== 'HEAD') {
+    throw new RangeError("DoH request method must be 'POST', 'GET', or 'HEAD'.");
   }
 
   const headers = new Headers(options.headers);
@@ -262,11 +308,11 @@ export function createDohRequest(
     headers.set('Accept', DNS_MEDIA_TYPE);
   }
 
-  if (method === 'GET') {
+  if (method === 'GET' || method === 'HEAD') {
     const target = url instanceof URL ? new URL(url.href) : new URL(url);
     headers.delete('Content-Type');
     target.searchParams.set('dns', encodeDnsBase64Url(queryWire));
-    return new Request(target.toString(), { method: 'GET', headers });
+    return new Request(target.toString(), { method, headers });
   }
 
   const targetUrl = url instanceof URL ? url.href : url;
@@ -321,18 +367,37 @@ function acceptsMediaType(accept: string | null, expected: string): boolean {
   return quality > 0;
 }
 
+const ALLOWED_JSON_PARAMS = new Set([
+  'name',
+  'type',
+  'cd',
+  'do',
+  'edns_client_subnet',
+  'ct',
+  'random_padding',
+]);
+
 function hasJsonIntent(request: Request, url: URL): boolean {
-  if (url.searchParams.has('name') || url.searchParams.has('type') || url.searchParams.has('cd')) {
+  if (url.searchParams.has('dns')) return false;
+  if (
+    url.searchParams.has('name') ||
+    url.searchParams.has('type') ||
+    url.searchParams.has('cd') ||
+    url.searchParams.has('do') ||
+    url.searchParams.has('edns_client_subnet') ||
+    url.searchParams.has('ct') ||
+    url.searchParams.has('random_padding')
+  ) {
     return true;
   }
-  if (request.method !== 'GET') return false;
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
   const accept = request.headers.get('Accept');
   if (!accept) return false;
   const mentionsJson = accept.split(',').some((part) => {
     const media = part.split(';', 1)[0];
     return media !== undefined && toAsciiLowerCase(media.trim()) === DNS_JSON_MEDIA_TYPE;
   });
-  return mentionsJson && !url.searchParams.has('dns');
+  return mentionsJson;
 }
 
 function combineSignals(
@@ -478,24 +543,81 @@ async function readBoundedBody(
   }
 }
 
-function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | null): Uint8Array {
+function parseJsonBooleanParam(raw: string, name: string): boolean {
+  const lower = toAsciiLowerCase(raw);
+  if (lower === 'true' || lower === '1') return true;
+  if (lower === 'false' || lower === '0' || lower === '') return false;
+  throw new DohHttpError(
+    400,
+    'INVALID_PARAMETER',
+    `The ${name} parameter must be true, false, 1, or 0.`,
+    { format: 'json' },
+  );
+}
+
+function parseJsonEcsParam(raw: string): Ecs {
+  if (raw.length === 0 || /\s/.test(raw)) {
+    throw new DohHttpError(400, 'INVALID_PARAMETER', 'Invalid edns_client_subnet parameter.', {
+      format: 'json',
+    });
+  }
+  const slashIdx = raw.indexOf('/');
+  if (slashIdx !== -1 && raw.indexOf('/', slashIdx + 1) !== -1) {
+    throw new DohHttpError(400, 'INVALID_PARAMETER', 'Invalid edns_client_subnet parameter.', {
+      format: 'json',
+    });
+  }
+  const addrPart = slashIdx === -1 ? raw : raw.slice(0, slashIdx);
+  const prefixPart = slashIdx === -1 ? undefined : raw.slice(slashIdx + 1);
+  if (addrPart.length === 0) {
+    throw new DohHttpError(400, 'INVALID_PARAMETER', 'Invalid edns_client_subnet parameter.', {
+      format: 'json',
+    });
+  }
+  const ipBytes = parseIpBytes(addrPart);
+  if (ipBytes === null) {
+    throw new DohHttpError(400, 'INVALID_PARAMETER', 'Invalid edns_client_subnet IP address.', {
+      format: 'json',
+    });
+  }
+  const maxPrefix = ipBytes.byteLength === 4 ? 32 : 128;
+  let sourcePrefix = maxPrefix;
+  if (prefixPart !== undefined) {
+    if (!/^\d+$/.test(prefixPart)) {
+      throw new DohHttpError(
+        400,
+        'INVALID_PARAMETER',
+        'Invalid edns_client_subnet prefix length.',
+        { format: 'json' },
+      );
+    }
+    sourcePrefix = Number(prefixPart);
+    if (!Number.isSafeInteger(sourcePrefix) || sourcePrefix < 0 || sourcePrefix > maxPrefix) {
+      throw new DohHttpError(
+        400,
+        'INVALID_PARAMETER',
+        'edns_client_subnet prefix length exceeds address width.',
+        { format: 'json' },
+      );
+    }
+  }
+  return { address: addrPart, sourcePrefix, scopePrefix: 0 };
+}
+
+function buildJsonQueryWire(
+  url: URL,
+  maxQueryBytes: number,
+  accept: string | null,
+): { wire: Uint8Array; format: DohFormat } {
   if (url.search.length > Math.min(2048, Math.ceil((maxQueryBytes * 4) / 3) + 16)) {
     throw new DohHttpError(414, 'URI_TOO_LONG', 'DNS JSON query parameters exceed the allowed size.', {
       format: 'json',
     });
   }
-  if (!acceptsMediaType(accept, DNS_JSON_MEDIA_TYPE)) {
-    throw new DohHttpError(
-      406,
-      'NOT_ACCEPTABLE',
-      'The requested JSON response format is not acceptable.',
-      { format: 'json' },
-    );
-  }
 
   const values = new Map<string, string>();
   for (const [key, value] of url.searchParams) {
-    if (key !== 'name' && key !== 'type' && key !== 'cd') {
+    if (!ALLOWED_JSON_PARAMS.has(key)) {
       throw new DohHttpError(400, 'INVALID_PARAMETER', 'Unknown DNS JSON query parameter.', {
         format: 'json',
       });
@@ -508,6 +630,34 @@ function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | nu
     values.set(key, value);
   }
 
+  let outFormat: DohFormat = 'json';
+  const rawCt = values.get('ct');
+  if (rawCt !== undefined && rawCt !== '') {
+    const normCt = toAsciiLowerCase(rawCt.trim());
+    if (normCt === DNS_JSON_MEDIA_TYPE) {
+      outFormat = 'json';
+    } else if (normCt === DNS_MEDIA_TYPE) {
+      outFormat = 'wire';
+    } else {
+      throw new DohHttpError(
+        415,
+        'UNSUPPORTED_MEDIA_TYPE',
+        'Unsupported ct content type parameter.',
+        { format: 'json' },
+      );
+    }
+  }
+
+  const expectedMedia = outFormat === 'wire' ? DNS_MEDIA_TYPE : DNS_JSON_MEDIA_TYPE;
+  if (!acceptsMediaType(accept, expectedMedia)) {
+    throw new DohHttpError(
+      406,
+      'NOT_ACCEPTABLE',
+      'The requested response format is not acceptable.',
+      { format: outFormat },
+    );
+  }
+
   const name = values.get('name');
   if (
     typeof name !== 'string' ||
@@ -516,7 +666,7 @@ function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | nu
     /[\s\x00-\x1f\x7f]/.test(name)
   ) {
     throw new DohHttpError(400, 'INVALID_NAME', 'A valid DNS name is required.', {
-      format: 'json',
+      format: outFormat,
     });
   }
 
@@ -525,12 +675,12 @@ function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | nu
   if (rawType !== undefined) {
     if (/^\d+$/.test(rawType)) {
       rtype = Number(rawType);
-      if (!Number.isSafeInteger(rtype) || rtype > 65535) {
+      if (!Number.isSafeInteger(rtype) || rtype < 1 || rtype > 65535) {
         throw new DohHttpError(
           400,
           'INVALID_TYPE',
-          'DNS type must be a valid decimal code or type name.',
-          { format: 'json' },
+          'DNS type must be a valid decimal code (1..65535) or type name.',
+          { format: outFormat },
         );
       }
     } else {
@@ -541,45 +691,66 @@ function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | nu
           400,
           'INVALID_TYPE',
           'DNS type must be a valid decimal code or type name.',
-          { format: 'json', cause: error },
+          { format: outFormat, cause: error },
+        );
+      }
+      if (rtype < 1 || rtype > 65535) {
+        throw new DohHttpError(
+          400,
+          'INVALID_TYPE',
+          'DNS type must be in 1..65535.',
+          { format: outFormat },
         );
       }
     }
   }
 
-  let cd = false;
   const rawCd = values.get('cd');
-  if (rawCd !== undefined) {
-    if (rawCd !== 'true' && rawCd !== 'false') {
-      throw new DohHttpError(400, 'INVALID_PARAMETER', 'The cd parameter must be true or false.', {
-        format: 'json',
-      });
-    }
-    cd = rawCd === 'true';
-  }
+  const cd = rawCd !== undefined ? parseJsonBooleanParam(rawCd, 'cd') : false;
+
+  const rawDo = values.get('do');
+  const doFlag = rawDo !== undefined ? parseJsonBooleanParam(rawDo, 'do') : false;
+
+  const rawEcs = values.get('edns_client_subnet');
+  const ecsOption = rawEcs !== undefined ? parseJsonEcsParam(rawEcs) : undefined;
+
+  const needOpt = doFlag || ecsOption !== undefined;
 
   let wire: Uint8Array;
   try {
     wire = query(toAsciiLowerCase(name), rtype, {
       id: 0,
       flags: FLAGS.RD | (cd ? FLAGS.CD : 0),
+      ...(needOpt ? { edns: { udpPayloadSize: 4096, dnssecOk: doFlag } } : {}),
+      ...(ecsOption !== undefined ? { ecs: ecsOption } : {}),
     });
   } catch (error) {
     throw new DohHttpError(400, 'INVALID_NAME', 'DNS JSON query name or type is invalid.', {
-      format: 'json',
+      format: outFormat,
       cause: error,
     });
   }
 
   if (wire.byteLength > maxQueryBytes) {
     throw new DohHttpError(414, 'URI_TOO_LONG', 'DNS JSON query exceeds the configured query size.', {
-      format: 'json',
+      format: outFormat,
     });
   }
-  return wire;
+  return { wire, format: outFormat };
 }
 
-function validateQueryWire(wire: Uint8Array, format: DohFormat): ParsedMessage {
+interface ValidatedQueryInfo {
+  readonly parsed: ParsedMessage;
+  readonly ednsVersion: number | null;
+  readonly hasClientEcs: boolean;
+  readonly clientEcsOptOut: boolean;
+}
+
+function validateQueryWire(
+  wire: Uint8Array,
+  format: DohFormat,
+  allowBadEdnsVersion: boolean,
+): ValidatedQueryInfo {
   let parsed: ParsedMessage;
   try {
     parsed = parse(wire);
@@ -591,8 +762,10 @@ function validateQueryWire(wire: Uint8Array, format: DohFormat): ParsedMessage {
   }
 
   const ednsInfo = getEdns(parsed);
+  const badVersion = ednsInfo !== null && ednsInfo.version !== 0 && !allowBadEdnsVersion;
   if (
-    (ednsInfo !== null && (ednsInfo.version !== 0 || ednsInfo.extendedRcode !== 0)) ||
+    badVersion ||
+    (ednsInfo !== null && ednsInfo.extendedRcode !== 0) ||
     parsed.isResponse ||
     parsed.opcode !== 0 ||
     parsed.truncated ||
@@ -606,7 +779,23 @@ function validateQueryWire(wire: Uint8Array, format: DohFormat): ParsedMessage {
       format,
     });
   }
-  return parsed;
+
+  const clientEcs = ednsInfo !== null ? getEcs(parsed) : null;
+  if (clientEcs !== null && clientEcs.scopePrefix !== 0) {
+    throw new DohHttpError(
+      400,
+      'INVALID_DNS_QUERY',
+      'ECS query scope prefix-length must be 0.',
+      { format },
+    );
+  }
+
+  return {
+    parsed,
+    ednsVersion: ednsInfo !== null ? ednsInfo.version : null,
+    hasClientEcs: clientEcs !== null,
+    clientEcsOptOut: clientEcs !== null && clientEcs.sourcePrefix === 0,
+  };
 }
 
 function prefersDnsJson(accept: string | null): boolean {
@@ -649,6 +838,7 @@ export async function parseDohRequest(
   }
   const allowJson = options.allowJson === true;
   const negotiate = allowJson && options.negotiateResponseFormat === true;
+  const allowBadEdnsVersion = options.allowBadEdnsVersion === true;
   if (options.signal?.aborted) {
     throw new DohHttpError(408, 'REQUEST_TIMEOUT', 'DoH request was cancelled.');
   }
@@ -660,7 +850,10 @@ export async function parseDohRequest(
     throw new DohHttpError(400, 'INVALID_HTTP', 'Invalid request URL.', { cause: error });
   }
 
-  if (request.method === 'GET' && url.searchParams.has('dns') && url.searchParams.has('name')) {
+  const isHead = request.method === 'HEAD';
+  const isGetOrHead = request.method === 'GET' || isHead;
+
+  if (isGetOrHead && url.searchParams.has('dns') && url.searchParams.has('name')) {
     throw new DohHttpError(400, 'INVALID_PARAMETER', 'Ambiguous DoH query parameters.');
   }
 
@@ -674,12 +867,12 @@ export async function parseDohRequest(
         format: 'json',
       });
     }
-    if (request.method !== 'GET') {
-      throw new DohHttpError(405, 'METHOD_NOT_ALLOWED', 'DNS JSON queries require GET.', {
+    if (!isGetOrHead) {
+      throw new DohHttpError(405, 'METHOD_NOT_ALLOWED', 'DNS JSON queries require GET or HEAD.', {
         format: 'json',
       });
     }
-    const wire = buildJsonQueryWire(url, maxQueryBytes, acceptHeader);
+    const { wire, format: jsonOutFormat } = buildJsonQueryWire(url, maxQueryBytes, acceptHeader);
     if (options.randomizeJsonId === true) {
       const idBuf = new Uint16Array(1);
       crypto.getRandomValues(idBuf);
@@ -687,12 +880,20 @@ export async function parseDohRequest(
       wire[0] = (id >>> 8) & 0xff;
       wire[1] = id & 0xff;
     }
-    const parsedQuery = validateQueryWire(wire, 'json');
-    return { wire, format: 'json', query: parsedQuery };
+    const info = validateQueryWire(wire, jsonOutFormat, allowBadEdnsVersion);
+    return {
+      wire,
+      format: jsonOutFormat,
+      query: info.parsed,
+      isHead,
+      ednsVersion: info.ednsVersion,
+      hasClientEcs: info.hasClientEcs,
+      clientEcsOptOut: info.clientEcsOptOut,
+    };
   }
 
-  if (request.method !== 'GET' && request.method !== 'POST') {
-    throw new DohHttpError(405, 'METHOD_NOT_ALLOWED', 'DoH requests require GET or POST.');
+  if (!isGetOrHead && request.method !== 'POST') {
+    throw new DohHttpError(405, 'METHOD_NOT_ALLOWED', 'DoH requests require GET, HEAD, or POST.');
   }
   const acceptableWireOrNegotiated =
     acceptsMediaType(acceptHeader, DNS_MEDIA_TYPE) ||
@@ -706,7 +907,7 @@ export async function parseDohRequest(
   }
 
   let wire: Uint8Array;
-  if (request.method === 'GET') {
+  if (isGetOrHead) {
     if (url.search.length > Math.ceil((maxQueryBytes * 4) / 3) + 5) {
       throw new DohHttpError(414, 'URI_TOO_LONG', 'DoH GET query exceeds the allowed size.');
     }
@@ -770,8 +971,16 @@ export async function parseDohRequest(
   }
 
   const outFormat: DohFormat = wantsJsonOutput ? 'json' : 'wire';
-  const parsedQuery = validateQueryWire(wire, outFormat);
-  return { wire, format: outFormat, query: parsedQuery };
+  const info = validateQueryWire(wire, outFormat, allowBadEdnsVersion);
+  return {
+    wire,
+    format: outFormat,
+    query: info.parsed,
+    isHead,
+    ednsVersion: info.ednsVersion,
+    hasClientEcs: info.hasClientEcs,
+    clientEcsOptOut: info.clientEcsOptOut,
+  };
 }
 
 /** Safely cancel an unread HTTP `Response` body stream without unhandled rejections. */
@@ -844,9 +1053,58 @@ export function createDohResponse(
   }
 
   if (format === 'json') {
-    return new Response(JSON.stringify(toDnsJson(wire)), { status, headers });
+    const jsonBody = JSON.stringify(toDnsJson(wire));
+    if (options.isHead === true) {
+      const byteLength = new TextEncoder().encode(jsonBody).byteLength;
+      headers.set('Content-Length', String(byteLength));
+      return new Response(null, { status, headers });
+    }
+    return new Response(jsonBody, { status, headers });
+  }
+  if (options.isHead === true) {
+    headers.set('Content-Length', String(wire.byteLength));
+    return new Response(null, { status, headers });
   }
   return new Response(toBodyInit(wire), { status, headers });
+}
+
+/**
+ * Single-pass WASM DoH response wire sanitizer, DNSSEC `DO=0` stripper, EDNS/ECS privacy filter,
+ * RFC 8467 block padder, and RFC 8484 §5.1 + RFC 2308 §5 `cacheTtl` calculator.
+ */
+export function sanitizeDohResponseWire(
+  responseWire: Uint8Array,
+  queryWire: Uint8Array,
+  options?: SanitizeDohResponseOptions,
+): SanitizedDohResponse {
+  if (!(responseWire instanceof Uint8Array)) {
+    throw new TypeError('responseWire must be a Uint8Array.');
+  }
+  if (!(queryWire instanceof Uint8Array)) {
+    throw new TypeError('queryWire must be a Uint8Array.');
+  }
+  const rawPad = options?.padBlockSize;
+  let padBlock: number | undefined;
+  if (rawPad !== undefined && rawPad !== null) {
+    if (!Number.isInteger(rawPad) || rawPad < 0 || rawPad > MAX_DNS_WIRE_BYTES) {
+      throw new RangeError('padBlockSize must be an integer in 0..65535.');
+    }
+    padBlock = rawPad > 0 ? rawPad : undefined;
+  }
+  try {
+    const res = getWasm().sanitizeDohResponseWire(responseWire, queryWire, padBlock) as {
+      wire: Uint8Array;
+      rcode: number;
+      cacheTtl: number | null | undefined;
+    };
+    return {
+      wire: res.wire,
+      rcode: res.rcode,
+      cacheTtl: res.cacheTtl ?? null,
+    };
+  } catch (error) {
+    throw toError(error);
+  }
 }
 
 function questionsEqual(a: readonly DnsQuestion[], b: readonly DnsQuestion[]): boolean {
@@ -929,15 +1187,30 @@ export function finalizeResponse(
   return wire;
 }
 
+function applyCorsHeader(headers: Headers, cors: boolean): Headers {
+  if (cors && !headers.has('Access-Control-Allow-Origin')) {
+    headers.set('Access-Control-Allow-Origin', '*');
+  }
+  return headers;
+}
+
 function defaultDohHttpErrorResponse(
   error: DohHttpError,
   baseHeaders?: HeadersInit | undefined,
+  cors: boolean = false,
+  isHead: boolean = false,
 ): Response {
-  const headers = new Headers(baseHeaders);
+  const headers = applyCorsHeader(new Headers(baseHeaders), cors);
   headers.set('Cache-Control', 'no-store');
   headers.set('Content-Type', 'text/plain; charset=utf-8');
   if (error.status === 405 && !headers.has('Allow')) {
-    headers.set('Allow', error.format === 'json' ? 'GET' : 'GET, POST');
+    const allow = error.format === 'json' ? 'GET, HEAD' : 'GET, HEAD, POST';
+    headers.set('Allow', cors ? `${allow}, OPTIONS` : allow);
+  }
+  if (isHead) {
+    const byteLength = new TextEncoder().encode(error.message).byteLength;
+    headers.set('Content-Length', String(byteLength));
+    return new Response(null, { status: error.status, headers });
   }
   return new Response(error.message, { status: error.status, headers });
 }
@@ -945,20 +1218,21 @@ function defaultDohHttpErrorResponse(
 function mergeHeaders(
   baseHeaders?: HeadersInit | undefined,
   overrideHeaders?: HeadersInit | undefined,
+  cors: boolean = false,
 ): Headers | undefined {
-  if (baseHeaders === undefined && overrideHeaders === undefined) return undefined;
+  if (baseHeaders === undefined && overrideHeaders === undefined && !cors) return undefined;
   const merged = new Headers(baseHeaders);
   if (overrideHeaders !== undefined) {
     const extra = new Headers(overrideHeaders);
     extra.forEach((v, k) => merged.set(k, v));
   }
-  return merged;
+  return applyCorsHeader(merged, cors);
 }
 
 /**
  * High-level Fetch handler for RFC 8484 DoH + Google/Cloudflare DNS-JSON endpoints.
  *
- * Parses GET (`?dns=` or `?name=`), POST (`application/dns-message`), negotiates `Accept`,
+ * Parses GET/HEAD (`?dns=` or `?name=`), POST (`application/dns-message`), negotiates `Accept`,
  * passes a rich `DohContext` to `handler`, and serializes `Uint8Array`, `DnsMessage`, or `Response` results.
  */
 export async function serveDoh(
@@ -966,6 +1240,21 @@ export async function serveDoh(
   handler: (ctx: DohContext) => DohHandlerResult | Promise<DohHandlerResult>,
   options: ServeDohOptions = {},
 ): Promise<Response> {
+  const cors = options.cors === true;
+  if (cors && request.method === 'OPTIONS') {
+    const preflightHeaders = applyCorsHeader(new Headers(options.headers), true);
+    if (!preflightHeaders.has('Access-Control-Allow-Methods')) {
+      preflightHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+    }
+    if (!preflightHeaders.has('Access-Control-Allow-Headers')) {
+      preflightHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Accept');
+    }
+    if (!preflightHeaders.has('Access-Control-Max-Age')) {
+      preflightHeaders.set('Access-Control-Max-Age', '86400');
+    }
+    return new Response(null, { status: 204, headers: preflightHeaders });
+  }
+
   let parsed: ParsedDohRequest;
   try {
     parsed = await parseDohRequest(request, {
@@ -973,18 +1262,34 @@ export async function serveDoh(
       allowJson: options.allowJson ?? true,
       negotiateResponseFormat: options.negotiateResponseFormat ?? true,
       randomizeJsonId: options.randomizeJsonId ?? true,
+      allowBadEdnsVersion: options.allowBadEdnsVersion,
       signal: options.signal,
     });
   } catch (error) {
     if (options.onError !== undefined) {
-      return await options.onError(error, request);
+      const custom = await options.onError(error, request);
+      if (cors && !custom.headers.has('Access-Control-Allow-Origin')) {
+        const h = applyCorsHeader(new Headers(custom.headers), true);
+        return new Response(custom.body, {
+          status: custom.status,
+          statusText: custom.statusText,
+          headers: h,
+        });
+      }
+      return custom;
     }
     if (error instanceof DohHttpError) {
-      return defaultDohHttpErrorResponse(error, options.headers);
+      return defaultDohHttpErrorResponse(
+        error,
+        options.headers,
+        cors,
+        options.isHead ?? request.method === 'HEAD',
+      );
     }
     throw error;
   }
 
+  const effectiveIsHead = options.isHead ?? parsed.isHead === true;
   const q0 = parsed.query.questions[0]!;
   const ctx: DohContext = {
     request,
@@ -994,7 +1299,11 @@ export async function serveDoh(
     name: normalizeDomainName(q0.name),
     rtype: q0.rtype,
     typeName: typeName(q0.rtype),
-    hasEdns: getEdns(parsed.query) !== null,
+    hasEdns: parsed.ednsVersion !== null,
+    isHead: effectiveIsHead,
+    ednsVersion: parsed.ednsVersion,
+    hasClientEcs: parsed.hasClientEcs,
+    clientEcsOptOut: parsed.clientEcsOptOut,
     prepare(prepOptions?: PrepareQueryOptions): Uint8Array {
       return query.prepare(parsed.wire, prepOptions);
     },
@@ -1005,16 +1314,43 @@ export async function serveDoh(
     result = await handler(ctx);
   } catch (error) {
     if (options.onError !== undefined) {
-      return await options.onError(error, request);
+      const custom = await options.onError(error, request);
+      if (cors && !custom.headers.has('Access-Control-Allow-Origin')) {
+        const h = applyCorsHeader(new Headers(custom.headers), true);
+        return new Response(custom.body, {
+          status: custom.status,
+          statusText: custom.statusText,
+          headers: h,
+        });
+      }
+      return custom;
     }
     if (error instanceof DohHttpError) {
-      return defaultDohHttpErrorResponse(error, options.headers);
+      return defaultDohHttpErrorResponse(error, options.headers, cors, effectiveIsHead);
     }
     throw error;
   }
 
   if (result instanceof Response) {
-    return result;
+    if (!cors && !effectiveIsHead) {
+      return result;
+    }
+    const h = applyCorsHeader(new Headers(result.headers), cors);
+    if (effectiveIsHead && result.body !== null) {
+      cancelDohBody(result);
+      return new Response(null, {
+        status: result.status,
+        statusText: result.statusText,
+        headers: h,
+      });
+    }
+    return cors !== result.headers.has('Access-Control-Allow-Origin')
+      ? new Response(result.body, {
+          status: result.status,
+          statusText: result.statusText,
+          headers: h,
+        })
+      : result;
   }
 
   const finalizeMessages = options.finalizeMessages ?? true;
@@ -1023,7 +1359,8 @@ export async function serveDoh(
     return createDohResponse(result, {
       format: parsed.format,
       cacheControl: options.cacheControl,
-      headers: options.headers,
+      headers: mergeHeaders(options.headers, undefined, cors),
+      isHead: effectiveIsHead,
     });
   }
 
@@ -1036,7 +1373,8 @@ export async function serveDoh(
     return createDohResponse(wire, {
       format: parsed.format,
       cacheControl: options.cacheControl,
-      headers: options.headers,
+      headers: mergeHeaders(options.headers, undefined, cors),
+      isHead: effectiveIsHead,
     });
   }
 
@@ -1063,7 +1401,8 @@ export async function serveDoh(
     format: parsed.format,
     status: result.status,
     cacheControl: result.cacheControl ?? options.cacheControl,
-    headers: mergeHeaders(options.headers, result.headers),
+    headers: mergeHeaders(options.headers, result.headers, cors),
+    isHead: effectiveIsHead,
   });
 }
 
@@ -1078,6 +1417,7 @@ export const doh = Object.freeze({
   cancel: cancelDohBody,
   response: createDohResponse,
   finalize: finalizeResponse,
+  sanitizeResponse: sanitizeDohResponseWire,
   encodeBase64Url: encodeDnsBase64Url,
   decodeBase64Url: decodeDnsBase64Url,
   toJson: toDnsJson,

@@ -67,6 +67,8 @@ export function prepareQueryWire(query_wire: Uint8Array, client_ip: string | nul
 
 export function rewriteHttpsEchWireJson(response_wire: Uint8Array, query_wire: Uint8Array, ech_bytes: Uint8Array, alpn_json: string, strip_cname: boolean, strip_hints: boolean, override_alpn: boolean, ttl: number): string;
 
+export function sanitizeDohResponseWire(response_wire: Uint8Array, query_wire: Uint8Array, pad_block_size?: number | null): any;
+
 export function toDnsJson(bytes: Uint8Array): string;
 
 export function typeCode(name: string): number;
@@ -112,14 +114,15 @@ export interface InitOutput {
     readonly parseMessageJson: (a: number, b: number, c: number, d: number) => void;
     readonly prepareQueryWire: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly rewriteHttpsEchWireJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
+    readonly sanitizeDohResponseWire: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly toDnsJson: (a: number, b: number, c: number) => void;
     readonly typeCode: (a: number, b: number, c: number) => void;
     readonly typeName: (a: number, b: number) => void;
     readonly validateMessageJson: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export: (a: number, b: number, c: number) => void;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
-    readonly __wbindgen_export: (a: number, b: number) => number;
-    readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export2: (a: number, b: number) => number;
+    readonly __wbindgen_export3: (a: number, b: number, c: number, d: number) => number;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

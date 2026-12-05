@@ -15,6 +15,7 @@ import {
   query,
   reply,
   rr,
+  sanitizeDohResponseWire,
   serveDoh,
   svcb,
   toDnsJson,
@@ -22,6 +23,7 @@ import {
   type DnsPacketView,
   type DnsRecord,
   type ParsedMessage,
+  type SanitizedDohResponse,
 } from '@superdoh/dns';
 import {
   DNS_JSON_MEDIA_TYPE,
@@ -212,15 +214,31 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
   void DohHttpError;
   void EchConfigError;
 
-  const served: Response = await serveDoh(request, (ctx) => {
-    void ctx.name;
-    void ctx.typeName;
-    void ctx.prepare({ clientIp: '8.8.8.8' });
-    return reply(ctx.wire, ['93.184.216.34']);
-  });
+  const served: Response = await serveDoh(
+    request,
+    (ctx) => {
+      void ctx.name;
+      void ctx.typeName;
+      void ctx.isHead;
+      void ctx.ednsVersion;
+      void ctx.hasClientEcs;
+      void ctx.clientEcsOptOut;
+      void ctx.prepare({ clientIp: '8.8.8.8' });
+      return reply(ctx.wire, ['93.184.216.34']);
+    },
+    { cors: true, allowBadEdnsVersion: true },
+  );
   void served;
 
-  return createDohResponse(finalWire, { format: parsedReq.format });
+  const sanitized: SanitizedDohResponse = sanitizeDohResponseWire(finalWire, parsedReq.wire, {
+    padBlockSize: 468,
+  });
+  void doh.sanitizeResponse(sanitized.wire, parsedReq.wire, { padBlockSize: null });
+
+  return createDohResponse(sanitized.wire, {
+    format: parsedReq.format,
+    isHead: parsedReq.isHead,
+  });
 }
 
 void verifyTypes;

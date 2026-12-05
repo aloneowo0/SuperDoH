@@ -91,6 +91,17 @@ export function evaluateUpstreamResponse(
     };
   }
 
+  if ((responseWire[2]! & 0x02) !== 0) {
+    return {
+      passed: false,
+      classification: 'invalid',
+      reason: 'truncated',
+      rcode: pkt.rcode,
+      answerCount: pkt.answerCount,
+      ips: [],
+    };
+  }
+
   const rcode = pkt.rcode;
   const answerCount = pkt.answerCount;
 
