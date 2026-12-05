@@ -256,12 +256,15 @@ pub fn inspect_https_wire_json(bytes: &[u8]) -> Result<String, JsValue> {
 }
 
 #[wasm_bindgen(js_name = rewriteHttpsEchWireJson)]
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_https_ech_wire_json(
     response_wire: &[u8],
     query_wire: &[u8],
     ech_bytes: &[u8],
     alpn_json: &str,
     strip_cname: bool,
+    strip_hints: bool,
+    override_alpn: bool,
     ttl: u32,
 ) -> Result<String, JsValue> {
     let alpn: Vec<String> = input(alpn_json)?;
@@ -271,6 +274,8 @@ pub fn rewrite_https_ech_wire_json(
         ech_bytes,
         &alpn,
         strip_cname,
+        strip_hints,
+        override_alpn,
         ttl,
     ))
 }

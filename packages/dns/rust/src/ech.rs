@@ -484,6 +484,8 @@ pub fn rewrite_https_ech_wire(
     ech_bytes: &[u8],
     fallback_alpn: &[String],
     strip_cname: bool,
+    strip_hints: bool,
+    override_alpn: bool,
     ttl: u32,
 ) -> Result<HttpsRewriteResultDto, String> {
     if response_wire.len() > 65535 || query_wire.len() > 65535 {
@@ -682,14 +684,38 @@ pub fn rewrite_https_ech_wire(
                         if key == 5 {
                             continue;
                         }
+                        if strip_hints && (key == 4 || key == 6) {
+                            continue;
+                        }
+                        if strip_hints && key == 0 {
+                            let mut kept = Vec::with_capacity(val.len());
+                            for chunk in val.as_chunks::<2>().0 {
+                                let mkey = u16::from_be_bytes(*chunk);
+                                if mkey != 4 && mkey != 6 {
+                                    kept.extend_from_slice(chunk);
+                                }
+                            }
+                            if !kept.is_empty() {
+                                let param =
+                                    UnknownSvcParam::new(SvcParamKey::MANDATORY, &kept)
+                                        .map_err(|e| e.to_string())?;
+                                pb.push(&param).map_err(|e| e.to_string())?;
+                            }
+                            continue;
+                        }
                         if key == 1 {
+                            if override_alpn && fallback_alpn_wire.is_some() {
+                                continue;
+                            }
                             has_alpn = true;
                         }
                         let param = UnknownSvcParam::new(SvcParamKey::from_int(key), val)
                             .map_err(|e| e.to_string())?;
                         pb.push(&param).map_err(|e| e.to_string())?;
                     }
-                    if !has_alpn && let Some(ref alpn_bytes) = fallback_alpn_wire {
+                    if (!has_alpn || override_alpn)
+                        && let Some(ref alpn_bytes) = fallback_alpn_wire
+                    {
                         let param = UnknownSvcParam::new(SvcParamKey::ALPN, alpn_bytes)
                             .map_err(|e| e.to_string())?;
                         pb.push(&param).map_err(|e| e.to_string())?;

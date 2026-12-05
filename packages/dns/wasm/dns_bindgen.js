@@ -902,10 +902,12 @@ export function prepareQueryWire(query_wire, client_ip, v4_prefix, v6_prefix, ud
  * @param {Uint8Array} ech_bytes
  * @param {string} alpn_json
  * @param {boolean} strip_cname
+ * @param {boolean} strip_hints
+ * @param {boolean} override_alpn
  * @param {number} ttl
  * @returns {string}
  */
-export function rewriteHttpsEchWireJson(response_wire, query_wire, ech_bytes, alpn_json, strip_cname, ttl) {
+export function rewriteHttpsEchWireJson(response_wire, query_wire, ech_bytes, alpn_json, strip_cname, strip_hints, override_alpn, ttl) {
     let deferred6_0;
     let deferred6_1;
     try {
@@ -918,7 +920,7 @@ export function rewriteHttpsEchWireJson(response_wire, query_wire, ech_bytes, al
         const len2 = WASM_VECTOR_LEN;
         const ptr3 = passStringToWasm0(alpn_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
         const len3 = WASM_VECTOR_LEN;
-        wasm.rewriteHttpsEchWireJson(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, strip_cname, ttl);
+        wasm.rewriteHttpsEchWireJson(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, strip_cname, strip_hints, override_alpn, ttl);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);

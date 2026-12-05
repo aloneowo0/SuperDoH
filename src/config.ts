@@ -21,8 +21,8 @@ export const UPSTREAMS: readonly UpstreamEndpoint[] = [
 export const ECS_PREFIX4 = 24;
 export const ECS_PREFIX6 = 56;
 export const ECS_PROTECT_MS = 60;
-export const HARD_TIMEOUT_MS = 800;
-export const PREFERRED_TIMEOUT_MS = 350;
+export const HARD_TIMEOUT_MS = 2500;
+export const PREFERRED_TIMEOUT_MS = 1500;
 
 /** Precompiled blocked response CIDRs: 0.0.0.0/32, 127.0.0.0/8, ::/128, ::1/128. */
 export const BLOCKED_CIDRS: CompiledCidrs = {
@@ -35,10 +35,13 @@ export const META_DOMAINS: readonly string[] = [
   'fbcdn.net',
   'instagram.com',
   'cdninstagram.com',
+  'instagr.am',
+  'ig.me',
   'messenger.com',
   'whatsapp.com',
   'whatsapp.net',
   'threads.net',
+  'threads.com',
   'meta.com',
   'oculus.com',
   'fbsbx.com',
@@ -47,45 +50,75 @@ export const META_DOMAINS: readonly string[] = [
   'fb.com',
 ];
 
+const META_IG_IPS = ['157.240.26.174', '157.240.27.174', '157.240.241.35'] as const;
+const META_FB_IPS = ['157.240.241.35', '163.70.151.35', '157.240.26.169'] as const;
+
 export const META_STATIC_EXACT: Readonly<Record<string, readonly string[]>> = {
-  'facebook.com': ['57.144.44.1'],
-  'www.facebook.com': ['57.144.44.1'],
-  'm.facebook.com': ['57.144.44.1'],
-  'b-graph.facebook.com': ['57.144.44.1'],
-  'fbsbx.com': ['57.144.44.1'],
-  'instagram.com': ['57.144.44.34'],
-  'www.instagram.com': ['57.144.44.34'],
-  'i.instagram.com': ['57.144.44.192'],
-  'lookaside.facebook.com': ['57.144.44.128'],
-  'connect.facebook.net': ['57.144.44.128'],
-  'graph.facebook.com': ['157.240.31.16'],
-  'edge-mqtt.facebook.com': ['157.240.31.7'],
-  'messenger.com': ['57.144.44.141'],
-  'www.messenger.com': ['57.144.44.141'],
-  'threads.net': ['57.144.44.192'],
-  'www.threads.net': ['57.144.44.192'],
-  'meta.com': ['57.144.44.141'],
-  'whatsapp.com': ['57.144.45.32'],
-  'web.whatsapp.com': ['57.144.45.32'],
-  'oculus.com': ['57.144.45.141'],
-  'thefacebook.com': ['57.144.44.141'],
+  'instagram.com': META_IG_IPS,
+  'www.instagram.com': META_IG_IPS,
+  'i.instagram.com': META_IG_IPS,
+  'cdninstagram.com': META_IG_IPS,
+  'instagr.am': META_IG_IPS,
+  'ig.me': META_IG_IPS,
+  'threads.net': META_IG_IPS,
+  'www.threads.net': META_IG_IPS,
+  'threads.com': META_IG_IPS,
+  'www.threads.com': META_IG_IPS,
+  'facebook.com': META_FB_IPS,
+  'www.facebook.com': META_FB_IPS,
+  'm.facebook.com': META_FB_IPS,
+  'b-graph.facebook.com': META_FB_IPS,
+  'fbsbx.com': META_FB_IPS,
+  'lookaside.facebook.com': META_FB_IPS,
+  'connect.facebook.net': META_FB_IPS,
+  'graph.facebook.com': META_FB_IPS,
+  'edge-mqtt.facebook.com': META_FB_IPS,
+  'messenger.com': META_FB_IPS,
+  'www.messenger.com': META_FB_IPS,
+  'meta.com': META_FB_IPS,
+  'whatsapp.com': META_FB_IPS,
+  'web.whatsapp.com': META_FB_IPS,
+  'oculus.com': META_FB_IPS,
+  'thefacebook.com': META_FB_IPS,
+  'fb.com': META_FB_IPS,
 };
 
 export const META_STATIC_WILD: readonly StaticAddressRule[] = [
-  { domains: ['fbcdn.net'], ips: ['57.144.44.128'] },
-  { domains: ['xx.fbcdn.net'], ips: ['57.144.44.128'] },
-  { domains: ['cdninstagram.com'], ips: ['57.144.44.192'] },
-  { domains: ['facebook.com'], ips: ['57.144.44.141'] },
-  { domains: ['fb.com'], ips: ['57.144.44.141'] },
-  { domains: ['whatsapp.com'], ips: ['57.144.45.32'] },
-  { domains: ['whatsapp.net'], ips: ['57.144.45.32'] },
-  { domains: ['fbsbx.com'], ips: ['57.144.44.128'] },
+  {
+    domains: [
+      'instagram.com',
+      'cdninstagram.com',
+      'instagr.am',
+      'ig.me',
+      'threads.net',
+      'threads.com',
+    ],
+    ips: META_IG_IPS,
+  },
+  {
+    domains: [
+      'facebook.com',
+      'fbcdn.net',
+      'xx.fbcdn.net',
+      'fb.com',
+      'fbsbx.com',
+      'connect.facebook.net',
+      'thefacebook.com',
+      'messenger.com',
+      'whatsapp.com',
+      'whatsapp.net',
+      'meta.com',
+      'oculus.com',
+    ],
+    ips: META_FB_IPS,
+  },
+  { domains: ['*'], ips: META_FB_IPS },
 ];
 
 export const META_ECH_PROBE_TARGETS: readonly EchProbeTarget[] = [
-  { hostname: '57.144.44.128', serverName: 'scontent.xx.fbcdn.net' },
-  { hostname: '57.144.44.1', serverName: 'scontent.xx.fbcdn.net' },
-  { hostname: 'scontent.xx.fbcdn.net', serverName: 'scontent.xx.fbcdn.net' },
+  { hostname: '157.240.241.35', serverName: 'www.meta.com' },
+  { hostname: '163.70.151.35', serverName: 'www.meta.com' },
+  { hostname: '157.240.26.174', serverName: 'www.meta.com' },
 ];
 
 export const REMAP_DOMAINS: readonly string[] = [
@@ -112,6 +145,8 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
       kind: 'dns',
       domain: 'cloudflare-ech.com',
       stripCname: false,
+      stripHints: true,
+      defaultAlpn: ['h2'],
     },
   },
   {
@@ -121,17 +156,17 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
     blockIpv6: true,
     address: {
       kind: 'static',
-      mode: 'merge-cidr',
+      mode: 'replace',
       exactRules: META_STATIC_EXACT,
       rules: META_STATIC_WILD,
-      allowedCidrs: META_CIDRS,
-      maxIps: 4,
       ttl: 300,
     },
     ech: {
       kind: 'tls-probe',
       targets: META_ECH_PROBE_TARGETS,
       stripCname: true,
+      defaultAlpn: ['h2'],
+      preferredPublicNames: ['ech-public.atmeta.com'],
     },
   },
   {
@@ -159,6 +194,8 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
       kind: 'dns',
       domain: 'cloudflare-ech.com',
       stripCname: false,
+      stripHints: true,
+      defaultAlpn: ['h2'],
     },
   },
   {

@@ -65,7 +65,7 @@ export function parseMessageJson(packet: Uint8Array, include_display: boolean): 
 
 export function prepareQueryWire(query_wire: Uint8Array, client_ip: string | null | undefined, v4_prefix: number, v6_prefix: number, udp_payload_size: number, dnssec_ok: boolean, tcp_framed: boolean): Uint8Array;
 
-export function rewriteHttpsEchWireJson(response_wire: Uint8Array, query_wire: Uint8Array, ech_bytes: Uint8Array, alpn_json: string, strip_cname: boolean, ttl: number): string;
+export function rewriteHttpsEchWireJson(response_wire: Uint8Array, query_wire: Uint8Array, ech_bytes: Uint8Array, alpn_json: string, strip_cname: boolean, strip_hints: boolean, override_alpn: boolean, ttl: number): string;
 
 export function toDnsJson(bytes: Uint8Array): string;
 
@@ -111,7 +111,7 @@ export interface InitOutput {
     readonly parseIpBytes: (a: number, b: number, c: number) => void;
     readonly parseMessageJson: (a: number, b: number, c: number, d: number) => void;
     readonly prepareQueryWire: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
-    readonly rewriteHttpsEchWireJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+    readonly rewriteHttpsEchWireJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly toDnsJson: (a: number, b: number, c: number) => void;
     readonly typeCode: (a: number, b: number, c: number) => void;
     readonly typeName: (a: number, b: number) => void;

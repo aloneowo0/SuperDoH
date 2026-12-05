@@ -12,8 +12,9 @@ import { inspectHttps } from '@superdoh/dns/ech';
 import { matchCompiledBytes } from './cidr.js';
 import { getEchConfig, injectHttpsEch } from './ech.js';
 import { buildIpResponseWire, buildServfailWire, prepareQuery } from './edns.js';
-import { queryDualPath } from './upstream.js';
+import { queryDualPath, type DualPathResult } from './upstream.js';
 import type {
+  AddressPolicy,
   DnsFlowResult,
   EchPolicy,
   Env,
@@ -34,6 +35,7 @@ interface ProbeCacheEntry {
 
 const probeCache = new Map<string, ProbeCacheEntry>();
 const probeInFlight = new Map<string, Promise<readonly ExtractedIp[]>>();
+const preferredInFlight = new Map<string, Promise<DualPathResult>>();
 let probeGeneration = 0;
 
 function randomQueryId(): number {
@@ -49,6 +51,7 @@ export function normalizeDomain(raw: string): string {
 
 /**
  * Match a hostname against a domain pattern:
+ * - Wildcard pattern (`*`): matches any non-empty hostname.
  * - Leading-dot pattern (`.example.com`): suffix match (`host.endsWith(pattern)`).
  * - Plain pattern (`example.com`): exact or subdomain match (`host === pattern || host.endsWith('.' + pattern)`).
  */
@@ -56,6 +59,7 @@ export function matchesDomainPattern(host: string, pattern: string): boolean {
   const h = normalizeDomain(host);
   const p = normalizeDomain(pattern);
   if (h.length === 0 || p.length === 0) return false;
+  if (p === '*') return h.length > 0;
   if (p.startsWith('.')) {
     return h.endsWith(p);
   }
@@ -216,6 +220,52 @@ function parseIpToBytes(ipStr: string, expectedFamily: 4 | 6): Uint8Array | null
   return bytes !== null && bytes.byteLength === expectedLen ? bytes : null;
 }
 
+function ecsSubnetKey(
+  clientIP: string | null | undefined,
+  ecsPrefix4: number,
+  ecsPrefix6: number,
+): string {
+  if (!clientIP || !ip.isPublic(clientIP)) {
+    return 'noecs';
+  }
+  const bytes = ip.parseBytes(clientIP);
+  if (!bytes || (bytes.byteLength !== 4 && bytes.byteLength !== 16)) {
+    return 'noecs';
+  }
+  const maxBits = bytes.byteLength === 4 ? 32 : 128;
+  const rawPrefix = bytes.byteLength === 4 ? ecsPrefix4 : ecsPrefix6;
+  const prefix = Math.min(Math.max(Math.trunc(rawPrefix), 0), maxBits);
+  const fullBytes = prefix >>> 3;
+  const remBits = prefix & 7;
+  let out = `${bytes.byteLength === 4 ? 'v4' : 'v6'}/${prefix}:`;
+  for (let i = 0; i < fullBytes; i++) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  if (remBits > 0) {
+    const mask = (0xff << (8 - remBits)) & 0xff;
+    out += (bytes[fullBytes]! & mask).toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function lookupStaticIpTargets(
+  qname: string,
+  address: Extract<AddressPolicy, { kind: 'static' }>,
+): readonly string[] {
+  if (address.exactRules && Object.prototype.hasOwnProperty.call(address.exactRules, qname)) {
+    return address.exactRules[qname] ?? [];
+  }
+  for (let i = 0; i < address.rules.length; i++) {
+    const rule = address.rules[i]!;
+    for (let j = 0; j < rule.domains.length; j++) {
+      if (matchesDomainPattern(qname, rule.domains[j]!)) {
+        return rule.ips;
+      }
+    }
+  }
+  return [];
+}
+
 function matchBytesAgainstEchProfiles<T extends ServiceProfile>(
   bytes: readonly number[] | Uint8Array,
   echProfiles: readonly T[],
@@ -291,12 +341,16 @@ export async function applyHttpsEchPolicy(
     return flow;
   }
 
+  const forceStripHints =
+    matchedProfile.ech.stripHints !== false &&
+    (matchedProfile.address !== undefined || matchedProfile.blockIpv6 === true);
   const injected = injectHttpsEch(
     flow.wire,
     clientReq.query,
     clientReq.wire,
     matchedProfile.ech,
     echConfig,
+    forceStripHints,
   );
   if (!injected.changed) {
     return flow;
@@ -330,6 +384,42 @@ export async function resolveWithProfiles(
         rcode: 0,
         answerCount: 0,
       };
+    }
+  }
+
+  // Pre-Stage-1: fast pure-IP static replace for domain-matched profiles (0 upstream calls).
+  if ((clientReq.qtype === TYPES.A || clientReq.qtype === TYPES.AAAA) && activeProfiles.length > 0) {
+    const domainProfile = matchDomainProfiles(clientReq.qname, activeProfiles);
+    if (domainProfile?.address?.kind === 'static' && domainProfile.address.mode === 'replace') {
+      const qname = normalizeDomain(clientReq.qname);
+      const expectedFamily: 4 | 6 = clientReq.qtype === TYPES.A ? 4 : 6;
+      const matchedIpStrings = lookupStaticIpTargets(qname, domainProfile.address);
+      if (matchedIpStrings.length > 0) {
+        const directBytes: Uint8Array[] = [];
+        let allDirect = true;
+        for (let i = 0; i < matchedIpStrings.length; i++) {
+          const parsedBytes = parseIpToBytes(matchedIpStrings[i]!, expectedFamily);
+          if (parsedBytes === null) {
+            allDirect = false;
+            break;
+          }
+          directBytes.push(parsedBytes);
+        }
+        if (allDirect && directBytes.length > 0) {
+          const deduped = deduplicateBytes(directBytes);
+          return {
+            wire: buildIpResponseWire(
+              clientReq.wire,
+              clientReq.qtype,
+              deduped,
+              domainProfile.address.ttl ?? 300,
+              0,
+            ),
+            rcode: 0,
+            answerCount: deduped.length,
+          };
+        }
+      }
     }
   }
 
@@ -409,28 +499,40 @@ export async function resolveWithProfiles(
 
   if (address.kind === 'preferred') {
     const verifyCidrs = address.verifyCidrs;
-    const rawPrefWire = query(address.domain, clientReq.qtype, { id: randomQueryId() });
-    const prefQueryWire = prepareQuery(
-      null,
-      rawPrefWire,
-      clientIP,
-      config.ecsPrefix4,
-      config.ecsPrefix6,
-    );
+    const prefKey = `${config.upstreams[0]?.url ?? ''}:${normalizeDomain(address.domain)}:${clientReq.qtype}:${ecsSubnetKey(clientIP, config.ecsPrefix4, config.ecsPrefix6)}`;
+    let prefTask = preferredInFlight.get(prefKey);
+    if (!prefTask) {
+      const rawPrefWire = query(address.domain, clientReq.qtype, { id: randomQueryId() });
+      const prefQueryWire = prepareQuery(
+        null,
+        rawPrefWire,
+        clientIP,
+        config.ecsPrefix4,
+        config.ecsPrefix6,
+      );
 
-    const prefRes = await queryDualPath(prefQueryWire, config.upstreams, {
-      timeoutMs: address.timeoutMs ?? config.preferredTimeoutMs,
-      ecsProtectMs: config.ecsProtectMs,
-      blockedCidrs: config.blockedCidrs,
-      foreignOnly: true,
-      connectFn: env?.__DNS_CONNECT__,
-      accept: (evalRes) =>
-        evalRes.ips.some(
-          (ip) =>
-            ip.rtype === clientReq.qtype &&
-            (!verifyCidrs || matchCompiledBytes(ip.bytes, verifyCidrs)),
-        ),
-    });
+      const promise = queryDualPath(prefQueryWire, config.upstreams, {
+        timeoutMs: address.timeoutMs ?? config.preferredTimeoutMs,
+        ecsProtectMs: config.ecsProtectMs,
+        blockedCidrs: config.blockedCidrs,
+        foreignOnly: true,
+        connectFn: env?.__DNS_CONNECT__,
+        accept: (evalRes) =>
+          evalRes.ips.some(
+            (entry) =>
+              entry.rtype === clientReq.qtype &&
+              (!verifyCidrs || matchCompiledBytes(entry.bytes, verifyCidrs)),
+          ),
+      }).finally(() => {
+        if (preferredInFlight.get(prefKey) === promise) {
+          preferredInFlight.delete(prefKey);
+        }
+      });
+      preferredInFlight.set(prefKey, promise);
+      prefTask = promise;
+    }
+
+    const prefRes = await prefTask;
 
     if (prefRes.ok && prefRes.classification === 'positive') {
       const validBytes: Uint8Array[] = [];
@@ -466,26 +568,7 @@ export async function resolveWithProfiles(
   // Static address policy (`prepend` | `replace` | `merge-cidr`).
   const qname = normalizeDomain(clientReq.qname);
   const expectedFamily: 4 | 6 = clientReq.qtype === TYPES.A ? 4 : 6;
-
-  let matchedIpStrings: readonly string[] = [];
-  if (address.exactRules && Object.prototype.hasOwnProperty.call(address.exactRules, qname)) {
-    matchedIpStrings = address.exactRules[qname] ?? [];
-  } else {
-    for (let i = 0; i < address.rules.length; i++) {
-      const rule = address.rules[i]!;
-      let ruleMatched = false;
-      for (let j = 0; j < rule.domains.length; j++) {
-        if (matchesDomainPattern(qname, rule.domains[j]!)) {
-          ruleMatched = true;
-          break;
-        }
-      }
-      if (ruleMatched) {
-        matchedIpStrings = rule.ips;
-        break;
-      }
-    }
-  }
+  const matchedIpStrings = lookupStaticIpTargets(qname, address);
 
   const staticBytes: Uint8Array[] = [];
   for (let i = 0; i < matchedIpStrings.length; i++) {
@@ -579,4 +662,5 @@ export function __resetProbeCacheForTests(): void {
   probeGeneration++;
   probeCache.clear();
   probeInFlight.clear();
+  preferredInFlight.clear();
 }

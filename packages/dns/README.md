@@ -1,28 +1,46 @@
-# `@superdoh/dns`
+<div align="center">
+  <img src="../../assets/logo.svg" width="84" height="84" alt="@superdoh/dns logo" />
 
-**DNS for Humans** — a clean, Python-`requests`-inspired **Sans-I/O** TypeScript DNS packet parser, DNSSEC-safe editor, and protocol toolkit backed by Rust/WASM (`domain 0.13.1`).
+  # `@superdoh/dns`
 
-- **Human-first ergonomics, zero feature loss**: Cohesive verbs (`query`, `inspect`, `reply`, `edit`, `parse`, `encode`, `pad`, `serveDoh`) and focused toolkits (`rr`, `edns`, `svcb`, `ip`, `doh`, `ech`, `tcp`) with 100% `camelCase` types.
-- **Zero network I/O**: Pure packet transformation and wire framing — never calls `fetch()` or opens sockets.
-- **Zero-config sync startup** across **Cloudflare Workers (`workerd` with `no_nodejs_compat`)**, **Node.js**, **Bun**, and **Deno** via `package.json` conditional exports; explicit browser init via `@superdoh/dns/init`.
-- **Full DNS protocol coverage**: All 38 native RR types + lossless `Raw` fallback, EDNS(0) (`ECS`, `COOKIE`, `TCP_KEEPALIVE`, `PADDING` / RFC 8467, `EDE`, 12-bit extended RCODE), SVCB/HTTPS (`mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ech`, `ipv6hint`, `dohpath`, `ohttp`, `tls-supported-groups`), RFC 8484 DoH + DNS-JSON, RFC 1035 DNS-over-TCP framing, and RFC 9849 `ECHConfigList` parsing & injection.
-- **DNSSEC & TSIG safety**: Automatic `AD` bit clearing and selective covered `RRSIG` stripping via `edit()`, plus a hard guard preventing accidental re-encoding of `TSIG` / `SIG(0)` records.
+  *DNS for Humans — 基于 Rust `domain 0.13` + WASM 的人性化 Sans-I/O DNS 协议工具库*
 
-## Subpath Exports
+  [![Version](https://img.shields.io/badge/version-0.2.0-0EA5E9?style=flat-square)](./package.json)
+  [![Runtimes](https://img.shields.io/badge/runtimes-Workers_%7C_Node_%7C_Deno_%7C_Bun_%7C_Browser-F38020?style=flat-square&logo=cloudflare&logoColor=white)](#子路径导出)
+  [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?style=flat-square&logo=typescript&logoColor=white)](./tsconfig.json)
+  [![WASM Core](https://img.shields.io/badge/Rust_WASM-domain_0.13.1-000000?style=flat-square&logo=rust&logoColor=white)](./rust/Cargo.toml)
+  [![License](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](./LICENSE)
 
-| Import Path | Runtime Behavior | Contents |
+  [特性](#特性) • [子路径导出](#子路径导出) • [快速上手](#快速上手) • [核心接口](#核心接口) • [源码构建](#源码构建)
+</div>
+
+`@superdoh/dns` 是一个**零网络 I/O（Sans-I/O）**的跨运行时 DNS 线格式解析、DNSSEC 安全编辑与 DoH / DoT / ECH 协议工具包。它在保留 Rust `domain 0.13.1` 完整协议能力的同时，提供类 Python `requests` 风格的简洁动词与分组工具箱。
+
+> [!TIP]
+> 在 **Cloudflare Workers**（`workerd`，无需 `nodejs_compat`）、**Node.js**、**Bun** 与 **Deno** 中导入即可同步使用，无需手动调用异步初始化函数；浏览器端可通过 `@superdoh/dns/init` 按需加载 `.wasm` 模块。
+
+## 特性
+
+- **直觉化高层动词**：以 `query`、`inspect`、`reply`、`edit`、`parse`、`encode`、`pad` 与 `serveDoh` 覆盖 95% 常见场景，辅以全 `camelCase` 类型契约。
+- **全量 DNS 协议覆盖**：原生支持 38 种标准 RR 类型与无损 `Raw` 字节兜底；完整支持 EDNS(0)（`ECS`、`COOKIE`、`TCP_KEEPALIVE`、RFC 8467 `PADDING`、`EDE` 与 12 位扩展 RCODE）、SVCB / HTTPS 参数（`0..9` + 自定义键）、RFC 8484 DoH + `application/dns-json`、RFC 1035 TCP 分帧及 RFC 9849 `ECHConfigList`。
+- **单遍 `wire -> wire` 快路径**：内置无需序列化完整 AST 的 WASM 原语（`query.prepare`、`reply.ips`、`inspect`、`inspectHttps`、`rewriteHttpsEch`），兼顾 `StaticCompressor` 域名指针压缩与微秒级延迟。
+- **DNSSEC 与消息认证保护**：`edit()` 自动追踪被修改的 RRset，编码时清除 `AD` 标志并仅剥离受影响的 `RRSIG`；对携带 `TSIG` / `SIG(0)` 的报文默认阻止静默重编码，避免输出损坏签名。
+
+## 子路径导出
+
+| 导入路径 | 运行时加载行为 | 包含内容 |
 | --- | --- | --- |
-| `@superdoh/dns` | Sync auto-init (`workerd`, `node`, `default`); uninitialized (`browser`) | `query`, `inspect`, `reply`, `edit`, `parse`, `encode`, `pad`, `serveDoh`, plus `rr`, `edns`, `svcb`, `ip`, `doh`, `ech` |
-| `@superdoh/dns/doh` | Sync auto-init (`workerd`, `node`, `default`); uninitialized (`browser`) | `serveDoh` (`doh.serve`) & Sans-I/O RFC 8484 DoH + DNS-JSON helpers |
-| `@superdoh/dns/ech` | Sync auto-init (`workerd`, `node`, `default`); uninitialized (`browser`) | RFC 9849 `ECHConfigList` parser, zero-AST `inspectHttps`, & `rewriteHttpsEch` |
-| `@superdoh/dns/tcp` | Pure JS (zero WASM) | RFC 1035 DNS-over-TCP 2-byte length-prefixed framing & incremental stream deframer |
-| `@superdoh/dns/init` | Explicit init | `init(source?)`, `initSync(module)`, `isInitialized()` for browsers and custom bundlers |
+| `@superdoh/dns` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | 核心动词（`query`、`inspect`、`reply`、`edit`、`serveDoh` 等）及 `rr`、`edns`、`svcb`、`ip`、`doh`、`ech` 工具箱 |
+| `@superdoh/dns/doh` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | `serveDoh` 与纯 Sans-I/O RFC 8484 DoH / DNS-JSON 请求响应编解码 |
+| `@superdoh/dns/ech` | `workerd` / `node` 自动同步初始化；`browser` 待初始化 | RFC 9849 `ECHConfigList` 解析、单遍 `inspectHttps` 与 `rewriteHttpsEch` |
+| `@superdoh/dns/tcp` | 纯 JS（零 WASM 依赖） | RFC 1035 DNS-over-TCP 双字节大端长度帧编解码与流式拆包状态机 |
+| `@superdoh/dns/init` | 显式初始化入口 | 供浏览器与自定义打包器调用的 `init(source?)`、`initSync(module)` 与 `isInitialized()` |
 
-## Quick Start
+## 快速上手
 
-### 1. Cloudflare Workers DoH Server in Seconds (`serveDoh`)
+### 1. Cloudflare Workers 构建 DoH 服务（`serveDoh`）
 
-No async WASM init step and no Node.js compatibility flags are required on Cloudflare Workers:
+`serveDoh` 自动完成 `GET ?dns=`、`POST application/dns-message`、`GET ?name=` DNS-JSON、`Accept` 内容协商及 RFC 错误状态码映射：
 
 ```ts
 import { TYPES, edit, reply, serveDoh } from '@superdoh/dns';
@@ -32,19 +50,19 @@ import { rewriteHttpsEch } from '@superdoh/dns/ech';
 export default {
   async fetch(request: Request): Promise<Response> {
     return serveDoh(request, async (ctx) => {
-      // 1. Block Firefox DoH canary or custom rules in one line
+      // 1. Canary 域名或自定义拦截规则一键响应
       if (ctx.name === 'use-application-dns.net') {
         return reply.nxdomain(ctx.wire);
       }
 
-      // 2. Prepare upstream wire (EDNS0 + masked public ECS from CF-Connecting-IP)
+      // 2. 生成携带 EDNS(0) 与公网掩码 ECS 的上游查询报文
       const upstreamQuery = ctx.prepare({
         clientIp: request.headers.get('CF-Connecting-IP'),
       });
       const res = await fetch(createDohRequest('https://dns.google/dns-query', upstreamQuery));
       const upstreamWire = await readDohResponse(res);
 
-      // 3. Inject ECH on HTTPS(65) answers in a single zero-AST WASM pass, or edit records
+      // 3. 单遍注入 HTTPS(65) ECH 参数，或使用 edit() 安全改写记录
       if (ctx.rtype === TYPES.HTTPS) {
         return rewriteHttpsEch(upstreamWire, ctx.wire, 'AEX+DQBB...', { alpn: ['h2', 'h3'] }).wire;
       }
@@ -60,98 +78,105 @@ export default {
 };
 ```
 
-### 2. Node.js, Bun & Deno ("Requests for DNS")
+### 2. Node.js / Bun / Deno 客户端查询、检视与编辑
 
 ```ts
 import * as dns from '@superdoh/dns';
 import { createTcpFramer, frameTcpMessage } from '@superdoh/dns/tcp';
 
-// 1. Build a DNS query wire packet (with optional EDNS0, public ECS, RFC 8467 padding, or TCP framing)
+// 1. 构建查询报文（可选自动注入公网 ECS、RFC 8467 块填充或 TCP 长度帧头）
 const queryWire = dns.query('example.com', 'A', {
   id: 0x1234,
   clientIp: '203.0.113.42',
-  pad: true, // pads query to 128-byte blocks
+  pad: true,
 });
 
-// 2. Frame / deframe DNS-over-TCP streams (pure JS, zero WASM)
+// 2. DNS-over-TCP 帧封装与流式拆包（纯 JS，零 WASM 开销）
 const framed = frameTcpMessage(queryWire);
 const framer = createTcpFramer();
 const [unframed] = framer.push(framed);
 if (!unframed) throw new Error('incomplete TCP frame');
 
-// 3. Build a pointer-compressed IP response or rich multi-record response
+// 3. 构建指针压缩的 IP 响应并通过惰性视图检视
 const responseWire = dns.reply(unframed, ['93.184.216.34', '93.184.216.35'], { ttl: 120 });
-
-// 4. Inspect wire responses lazily without allocating a full 38-RR AST unless needed
 const pkt = dns.inspect(responseWire, unframed);
-console.log(pkt.ok, pkt.rcode, pkt.ipStrings); // true, 0, ['93.184.216.34', '93.184.216.35']
-const dnsJson = pkt.json();
+console.log(pkt.ok, pkt.rcode, pkt.ipStrings);
 
-// 5. Fluent DNSSEC-safe packet editing + ergonomic `rr.*` builders + 468-byte response padding
+// 4. 从视图直接进入链式 DNSSEC 安全编辑器并应用 468 字节响应填充
 const customWire = pkt
   .edit()
-  .txt('example.com', 'hello-dns', 300)
+  .txt('example.com', 'v=spf1 -all', 300)
   .https('example.com', { alpn: ['h2', 'h3'], ipv4Hint: ['93.184.216.34'] })
   .pad()
   .bytes();
-void dnsJson;
+
 void customWire;
 ```
 
-### 3. Browser / Custom Bundlers
+### 3. 浏览器与自定义打包器
 
-In browser environments, the `"browser"` export condition points to the uninitialized core so you control how `.wasm` is loaded:
+在 `"browser"` 导出条件下，包本体不会发起静态 `.wasm` 导入，由调用方显式控制二进制加载时机：
 
 ```ts
 import { init } from '@superdoh/dns/init';
 import { inspect, query } from '@superdoh/dns';
 
-// Loads bundled `dns_bindgen_bg.wasm` automatically, or pass URL / Response / BufferSource / WebAssembly.Module
+// 默认加载同目录打包产物，也可传入 URL / Response / BufferSource / WebAssembly.Module
 await init();
 
 const wire = query('cloudflare.com', 'HTTPS', { id: 42 });
 const pkt = inspect(wire);
-void pkt.id;
+console.log(pkt.id, pkt.questionCount);
 ```
 
-## Complete API Overview
+## 核心接口
 
-### Constants
-- `FLAGS`: `QR`, `AA`, `TC`, `RD`, `RA`, `AD`, `CD`
-- `TYPES`: `A`, `NS`, `CNAME`, `SOA`, `PTR`, `MX`, `TXT`, `SIG`, `AAAA`, `SRV`, `DNAME`, `OPT`, `DS`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3`, `TLSA`, `SVCB`, `HTTPS`, `TSIG`, `ANY`, `CAA`
-- `EDNS_OPTIONS`: `ECS` (8), `COOKIE` (10), `TCP_KEEPALIVE` (11), `PADDING` (12), `EDE` (15)
-- `SVC_PARAMS`: `MANDATORY` (0), `ALPN` (1), `NO_DEFAULT_ALPN` (2), `PORT` (3), `IPV4HINT` (4), `ECH` (5), `IPV6HINT` (6), `DOHPATH` (7), `OHTTP` (8), `TLS_SUPPORTED_GROUPS` (9)
+### 常量表
 
-### Core Intent Verbs
-- **`query(name, rtype?, options?)`**: Build query wire (`id`, `flags`, `class`, `edns`, `clientIp`, `ipv4Prefix`, `ipv6Prefix`, `ecs`, `pad`, `tcp`).
-  - **`query.prepare(queryWire, options?)`**: Zero-JSON `wire -> wire` EDNS(0) + public-unicast ECS + optional `StreamTarget` 2-byte TCP framing.
-- **`inspect(wire, expectedQuery?)`**: Single-pass wire validation & query matching returning `DnsPacketView` (`.bytes`, `.ok`, `.id`, `.isResponse`, `.rcode`, `.questionCount`, `.answerCount`, `.ips`, `.ipStrings`, `.ipv4s()`, `.ipv6s()`, `.https()`, `.ech`, `.json()`, `.parse()`, `.edit()`).
-- **`reply(query, answersOrIps?, options?)`**: Build DNS response wire echoing query ID/flags/questions.
-  - **`reply.ips(query, ips, options?)`**: `StaticCompressor` pointer-compressed `A` / `AAAA` fast path.
-  - **`reply.nodata(query, options?)`**, **`reply.nxdomain(query)`**, **`reply.servfail(query, options?)`**, **`reply.error(query, rcode, options?)`** (with optional RFC 8914 `EDE` + 12-byte header fallback).
-- **`edit(input, options?)` / `class DnsEditor`**: Fluent DNSSEC-safe editor accepting `Bytes | DnsPacketView | DnsMessage`, with shorthands `.a()`, `.aaaa()`, `.cname()`, `.txt()`, `.https()`, `.svcb()`, `.add()`, `.remove()`, `.replace()`, `.ttl()`, `.rename()`, `.rewriteQuery()`, `.rcode()`, `.edns()`, `.removeEdns()`, `.ednsOption()`, `.removeEdnsOption()`, `.ecs()`, `.ede()`, `.cookie()`, `.keepalive()`, `.padding()`, `.ech()`, `.pad()`, `.invalidateRrset()`, `.mutate()`, `.bytes()` / `.encode()` / `.toWire()`, and `.toResponseWire()`.
-- **`parse(wire, { includeDisplay? })`**, **`encode(msg, options?)`**, **`encode.response(msg, queryWire, maxBytes?, options?)`**, **`pad(wire | msg, blockSize?, udpPayloadSize?)`**, **`toDnsJson(wire)`**.
-- **`typeCode(name)`**, **`typeName(code)`**, **`normalizeDomainName(name)`**.
+- **`FLAGS`**：`QR`、`AA`、`TC`、`RD`、`RA`、`AD`、`CD`
+- **`TYPES`**：`A`、`NS`、`CNAME`、`SOA`、`PTR`、`MX`、`TXT`、`SIG`、`AAAA`、`SRV`、`DNAME`、`OPT`、`DS`、`RRSIG`、`NSEC`、`DNSKEY`、`NSEC3`、`TLSA`、`SVCB`、`HTTPS`、`TSIG`、`ANY`、`CAA`
+- **`EDNS_OPTIONS`**：`ECS` (`8`)、`COOKIE` (`10`)、`TCP_KEEPALIVE` (`11`)、`PADDING` (`12`)、`EDE` (`15`)
+- **`SVC_PARAMS`**：`MANDATORY` (`0`)、`ALPN` (`1`)、`NO_DEFAULT_ALPN` (`2`)、`PORT` (`3`)、`IPV4HINT` (`4`)、`ECH` (`5`)、`IPV6HINT` (`6`)、`DOHPATH` (`7`)、`OHTTP` (`8`)、`TLS_SUPPORTED_GROUPS` (`9`)
 
-### Cohesive Toolkits
-- **`rr`**:
-  - Builders: `rr.a`, `rr.aaaa`, `rr.cname`, `rr.ns`, `rr.ptr`, `rr.dname`, `rr.txt`, `rr.mx`, `rr.srv`, `rr.soa`, `rr.caa`, `rr.https`, `rr.svcb`, `rr.tlsa`, `rr.ds`, `rr.dnskey`, `rr.sshfp`, `rr.naptr`, `rr.raw`, and `rr.record` (typed across all 38 native RR types via `NativeRdataMap`).
-  - Codecs & mutators: `rr.value`, `rr.createMessage`, `rr.decodeRdata`, `rr.encodeRdata`, `rr.add`, `rr.remove`, `rr.replace`, `rr.setTtl`, `rr.rename`, `rr.rewriteQuery`.
-- **`edns`**:
-  - `edns.get`, `edns.set`, `edns.remove`, `edns.getOption`, `edns.setOption`, `edns.removeOption`, `edns.getRcode`, `edns.setRcode`.
-  - Typed sub-namespaces: `edns.ecs.{encode,decode,get,set}`, `edns.ede.{encode,decode,get,set}`, `edns.cookie.{encode,decode,get,set}`, `edns.keepalive.{encode,decode,get,set}`, `edns.padding.{encode,decode,get,set}`.
-- **`svcb`**: `svcb.encodeParam`, `svcb.decodeParam`, `svcb.getParam`, `svcb.setParam`, `svcb.removeParam` (typed overloads for keys `0`–`9` + custom keys).
-- **`ip`**: `ip.parseBytes(addr)`, `ip.isPublic(addr)`, `ip.extract(wire, rtype?)`.
-- **`doh` (`@superdoh/dns/doh`)**: `serveDoh` (`doh.serve`), `createDohRequest`, `parseDohRequest`, `readDohResponse`, `cancelDohBody`, `createDohResponse`, `finalizeResponse`, `encodeDnsBase64Url`, `decodeDnsBase64Url`, `toDnsJson`, `DohHttpError`.
-- **`ech` (`@superdoh/dns/ech`)**: `parseEchConfigList`, `inspectHttps` (`ech.inspect`), `rewriteHttpsEch` (`ech.rewrite`), `getHttpsEch`, `setHttpsEch`, `extractHttpsEch`, `applyHttpsEch`, `EchConfigError`, `ECH_VERSION_DRAFT_18`.
-- **`tcp` (`@superdoh/dns/tcp`)**: `frameTcpMessage` (`tcp.frame`), `unframeTcpMessage` (`tcp.unframe`), `createTcpFramer` (`tcp.createFramer`).
+### 顶层动词
 
-## Building from Source
+| 函数 | 说明 |
+| --- | --- |
+| `query(name, rtype?, options?)` | 构建查询报文（支持 `id`、`flags`、`class`、`edns`、`clientIp`、`ecs`、`pad`、`tcp`） |
+| `query.prepare(wire, options?)` | 单遍 `wire -> wire` 附加 EDNS(0)、公网掩码 ECS 及可选 `StreamTarget` TCP 双字节帧头 |
+| `inspect(wire, expectedQuery?)` | 单遍校验报文并可选核对查询一致性，返回惰性 `DnsPacketView`（`.ok`、`.rcode`、`.ips`、`.ipStrings`、`.ech`、`.https()`、`.json()`、`.parse()`、`.edit()`） |
+| `reply(query, answersOrIps?, options?)` | 构建响应报文，附带 `reply.{ips, nodata, nxdomain, servfail, error}` 快捷构造器 |
+| `edit(input, options?)` | 创建 DNSSEC 安全的链式 `DnsEditor`（支持 `.a` / `.aaaa` / `.cname` / `.txt` / `.https` / `.svcb` / `.ech` / `.ttl` / `.rename` / `.rcode` / `.edns` / `.ecs` / `.ede` / `.pad` / `.bytes` / `.toResponseWire`） |
+| `parse(wire, { includeDisplay? })` | 解码完整 38 种原生 RR 结构；默认省略展示字符串 `data` 以节省开销 |
+| `encode(msg, options?)` | 单遍编码 `DnsMessage`（附带带尺寸上限与请求一致性核验的 `encode.response`） |
+| `pad(wire \| msg, blockSize?, udpSize?)` | 统一对线格式字节或 `DnsMessage` 执行 RFC 8467 块对齐填充（查询默认 `128B`，响应默认 `468B`） |
+| `toDnsJson(wire)` | 将二进制 DNS 报文转换为标准 Google / Cloudflare `application/dns-json` 对象 |
+
+> [!IMPORTANT]
+> `encode()` 与 `edit().bytes()` 默认启用 `TSIG` / `SIG(0)` 消息认证保护：若输入报文携带认证记录，直接重编码会抛出异常；在代理转发场景下可传入 `{ stripAuth: true }` 或使用默认剥离认证记录的 `encode.response()` / `finalizeResponse()`。
+
+### 分组工具箱
+
+- **`rr`（记录构建与 RDATA 编解码）**：
+  - 构建器：`rr.a`、`rr.aaaa`、`rr.cname`、`rr.ns`、`rr.ptr`、`rr.dname`、`rr.txt`、`rr.mx`、`rr.srv`、`rr.soa`、`rr.caa`、`rr.https`、`rr.svcb`、`rr.tlsa`、`rr.ds`、`rr.dnskey`、`rr.sshfp`、`rr.naptr`、`rr.raw` 以及支持全部 38 种原生类型的泛型 `rr.record`。
+  - 工具函数：`rr.value(record)`、`rr.createMessage`、`rr.decodeRdata`、`rr.encodeRdata`、`rr.add`、`rr.remove`、`rr.replace`、`rr.setTtl`、`rr.rename`、`rr.rewriteQuery`。
+- **`edns`（EDNS0 与扩展选项）**：
+  - `edns.get`、`edns.set`、`edns.remove`、`edns.getOption`、`edns.setOption`、`edns.removeOption`、`edns.getRcode`、`edns.setRcode`。
+  - 子命名空间：`edns.{ecs, ede, cookie, keepalive, padding}.{encode, decode, get, set}`。
+- **`svcb`（RFC 9460 服务绑定参数）**：`svcb.{encodeParam, decodeParam, getParam, setParam, removeParam}`。
+- **`ip`（原生地址解析与扫描）**：`ip.parseBytes(addr)`、`ip.isPublic(addr)`、`ip.extract(wire, rtype?)`。
+- **`doh`（`@superdoh/dns/doh`）**：`serveDoh`（`doh.serve`）、`createDohRequest`、`parseDohRequest`、`readDohResponse`、`cancelDohBody`、`createDohResponse`、`finalizeResponse`、`encodeDnsBase64Url`、`decodeDnsBase64Url`、`DohHttpError`。
+- **`ech`（`@superdoh/dns/ech`）**：`parseEchConfigList`、`inspectHttps`（`ech.inspect`）、`rewriteHttpsEch`（`ech.rewrite`）、`getHttpsEch`、`setHttpsEch`、`extractHttpsEch`、`applyHttpsEch`、`EchConfigError`。
+- **`tcp`（`@superdoh/dns/tcp`）**：`frameTcpMessage`（`tcp.frame`）、`unframeTcpMessage`（`tcp.unframe`）、`createTcpFramer`（`tcp.createFramer`）。
+
+## 源码构建
+
+仓库已提交预编译 WASM 产物；若修改了 `rust/src/` 下的 Rust 源码，可按如下步骤重新编译：
 
 ```bash
-# 1. Build Rust WASM bindings into packages/dns/wasm/ (runs wasm-opt -Oz automatically if available)
+# 1. 编译 Rust WASM 绑定（若环境已安装 wasm-opt 会自动执行 -Oz 体积优化）
 node packages/dns/scripts/build-wasm.mjs
 
-# 2. Compile TypeScript and stage dist/ + dist/wasm/
+# 2. 编译 TypeScript 并生成 dist/ 多条件导出产物
 node packages/dns/scripts/build.mjs
 ```

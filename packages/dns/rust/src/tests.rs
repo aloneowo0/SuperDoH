@@ -1221,6 +1221,8 @@ fn ech_wire_parse_inspect_and_rewrite() {
         &ech_list,
         &["h2".into(), "h3".into()],
         false,
+        false,
+        false,
         300,
     )
     .unwrap();
@@ -1229,5 +1231,22 @@ fn ech_wire_parse_inspect_and_rewrite() {
     let summary = ech::inspect_https_wire(&built_wire).unwrap();
     assert_eq!(summary.service_mode_count, 1);
     assert_eq!(summary.alpn, vec!["h2".to_string(), "h3".to_string()]);
-    assert_eq!(summary.ech_configs, vec![parsed.base64]);
+    assert_eq!(summary.ech_configs, vec![parsed.base64.clone()]);
+
+    // Verify strip_hints + override_alpn on existing ServiceMode HTTPS record
+    let overridden = ech::rewrite_https_ech_wire(
+        &built_wire,
+        &q,
+        &ech_list,
+        &["h2".into()],
+        false,
+        true,
+        true,
+        300,
+    )
+    .unwrap();
+    assert_eq!(overridden.status, "injected");
+    let over_summary = ech::inspect_https_wire(&overridden.wire.unwrap()).unwrap();
+    assert_eq!(over_summary.alpn, vec!["h2".to_string()]);
+    assert_eq!(over_summary.ech_configs, vec![parsed.base64]);
 }

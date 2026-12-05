@@ -1538,5 +1538,35 @@ describe('@superdoh/dns/ech (zero-network ECH config & HTTPS helpers)', () => {
     assert.equal(summary.serviceModeCount, 1);
     assert.deepEqual(summary.alpn, ['h2', 'h3']);
     assert.deepEqual(summary.echConfigs, [cfEch]);
+
+    const hintedHttps = dns.reply(hQuery, [
+      dns.rr.https('https.example.com', {
+        alpn: ['h3', 'h2'],
+        ipv4Hint: ['104.16.0.1'],
+        ipv6Hint: ['2606:4700::1'],
+        port: 8443,
+      }),
+    ]);
+    const hintedBefore = ech.inspectHttps(hintedHttps);
+    assert.equal(hintedBefore.ipv4Hints.length, 1);
+    assert.equal(hintedBefore.ipv6Hints.length, 1);
+    assert.deepEqual(hintedBefore.alpn, ['h3', 'h2']);
+
+    const rewrittenHintStripped = ech.rewriteHttpsEch(hintedHttps, hQuery, cfEch, {
+      alpn: ['h2'],
+      stripHints: true,
+      overrideAlpn: true,
+    });
+    assert.equal(rewrittenHintStripped.changed, true);
+    assert.equal(rewrittenHintStripped.status, 'injected');
+    const hintedAfter = ech.inspectHttps(rewrittenHintStripped.wire);
+    assert.equal(hintedAfter.ipv4Hints.length, 0);
+    assert.equal(hintedAfter.ipv6Hints.length, 0);
+    assert.deepEqual(hintedAfter.alpn, ['h2']);
+    assert.deepEqual(hintedAfter.echConfigs, [cfEch]);
+    assert.equal(
+      dns.svcb.getParam(dns.parse(rewrittenHintStripped.wire).answers[0], dns.SVC_PARAMS.PORT),
+      8443,
+    );
   });
 });

@@ -106,10 +106,14 @@ export interface ApplyHttpsEchResult {
 }
 
 export interface RewriteHttpsEchOptions {
-  /** Fallback ALPN list injected when synthesizing or when an HTTPS answer lacks ALPN. */
+  /** Fallback ALPN list injected when synthesizing or when an HTTPS answer lacks ALPN (or replacing ALPN when `overrideAlpn: true`). */
   alpn?: readonly string[] | undefined;
   /** Strip CNAME chains and synthesize a single clean ServiceMode HTTPS record (`priority = 1, target = "."`). */
   stripCname?: boolean | undefined;
+  /** Strip `ipv4hint` (key 4) and `ipv6hint` (key 6) from ServiceMode HTTPS records so clients use rewritten A/AAAA answers. */
+  stripHints?: boolean | undefined;
+  /** Replace existing `alpn` (key 1) on ServiceMode HTTPS records with `options.alpn`. */
+  overrideAlpn?: boolean | undefined;
   /** TTL (seconds) used when synthesizing a fresh ServiceMode HTTPS record. Default `300`. */
   ttl?: number | undefined;
 }
@@ -251,6 +255,8 @@ export function rewriteHttpsEch(
       : parseEchConfigList(echConfig).bytes;
   const alpnJson = JSON.stringify(options.alpn ?? []);
   const stripCname = options.stripCname === true;
+  const stripHints = options.stripHints === true;
+  const overrideAlpn = options.overrideAlpn === true;
   const ttl = options.ttl ?? 300;
 
   let jsonStr: string;
@@ -261,6 +267,8 @@ export function rewriteHttpsEch(
       echBytes,
       alpnJson,
       stripCname,
+      stripHints,
+      overrideAlpn,
       ttl >>> 0,
     );
   } catch (error) {

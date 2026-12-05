@@ -43,13 +43,89 @@ function randomQueryId(): number {
 }
 
 function policyCacheKey(policy: EchPolicy): string {
+  const alpnSuffix =
+    policy.defaultAlpn && policy.defaultAlpn.length > 0
+      ? `:alpn=${policy.defaultAlpn.join('|')}`
+      : '';
   if (policy.kind === 'dns') {
-    return `dns:${normalizeDomainName(policy.domain)}`;
+    return `dns:${normalizeDomainName(policy.domain)}${alpnSuffix}`;
   }
   const targetsKey = policy.targets
     .map((t) => `${t.hostname}:${t.port ?? 443}:${t.serverName}`)
     .join(',');
-  return `tls:${targetsKey}`;
+  const preferredSuffix =
+    policy.preferredPublicNames && policy.preferredPublicNames.length > 0
+      ? `:${policy.preferredPublicNames.join('|')}`
+      : '';
+  return `tls:${targetsKey}${preferredSuffix}${alpnSuffix}`;
+}
+
+/**
+ * Filter and reorder an RFC 9849 `ECHConfigList` so entries matching `preferredPublicNames`
+ * (case-insensitive, in `preferredPublicNames` priority order) are kept.
+ * Falls back to the canonical full list when `preferredPublicNames` is empty or 0 entries match.
+ */
+export function filterEchConfigListBase64(
+  base64OrBytes: string | Uint8Array,
+  preferredPublicNames?: readonly string[],
+): string {
+  const parsed = parseEchConfigList(base64OrBytes);
+  if (!preferredPublicNames || preferredPublicNames.length === 0) {
+    return parsed.base64;
+  }
+
+  const rawEntries: Uint8Array[] = [];
+  let offset = 2;
+  for (let i = 0; i < parsed.configs.length; i++) {
+    if (offset + 4 > parsed.bytes.byteLength) {
+      return parsed.base64;
+    }
+    const entryLen = (parsed.bytes[offset + 2]! << 8) | parsed.bytes[offset + 3]!;
+    const nextOffset = offset + 4 + entryLen;
+    if (nextOffset > parsed.bytes.byteLength) {
+      return parsed.base64;
+    }
+    rawEntries.push(parsed.bytes.subarray(offset, nextOffset));
+    offset = nextOffset;
+  }
+
+  const matchedSlices: Uint8Array[] = [];
+  const used = new Uint8Array(parsed.configs.length);
+  let totalMatchedBytes = 0;
+
+  for (let p = 0; p < preferredPublicNames.length; p++) {
+    const wanted = preferredPublicNames[p]!.trim().toLowerCase().replace(/\.+$/, '');
+    if (wanted.length === 0) continue;
+
+    for (let i = 0; i < parsed.configs.length; i++) {
+      if (used[i] === 1) continue;
+      const cfg = parsed.configs[i]!;
+      if (!cfg.known) continue;
+      const pubName = cfg.publicName.trim().toLowerCase().replace(/\.+$/, '');
+      if (pubName === wanted) {
+        used[i] = 1;
+        const slice = rawEntries[i]!;
+        matchedSlices.push(slice);
+        totalMatchedBytes += slice.byteLength;
+      }
+    }
+  }
+
+  if (matchedSlices.length === 0) {
+    return parsed.base64;
+  }
+
+  const filteredBytes = new Uint8Array(2 + totalMatchedBytes);
+  filteredBytes[0] = (totalMatchedBytes >>> 8) & 0xff;
+  filteredBytes[1] = totalMatchedBytes & 0xff;
+  let writeOffset = 2;
+  for (let i = 0; i < matchedSlices.length; i++) {
+    const slice = matchedSlices[i]!;
+    filteredBytes.set(slice, writeOffset);
+    writeOffset += slice.byteLength;
+  }
+
+  return parseEchConfigList(filteredBytes).base64;
 }
 
 async function refreshDnsEch(
@@ -82,7 +158,12 @@ async function refreshDnsEch(
     const base64 = summary.echConfigs[0];
     if (!base64) return null;
 
-    const alpn = summary.alpn.length > 0 ? summary.alpn : (policy.defaultAlpn ?? DEFAULT_ALPN);
+    const alpn =
+      policy.defaultAlpn !== undefined && policy.defaultAlpn.length > 0
+        ? policy.defaultAlpn
+        : summary.alpn.length > 0
+          ? summary.alpn
+          : DEFAULT_ALPN;
     const data: CachedEchConfig = { base64, alpn };
     if (gen === cacheGeneration) {
       echCache.set(cacheKey, { ts: Date.now(), data });
@@ -105,7 +186,10 @@ async function refreshTlsProbeEch(
   const timeoutMs = connectFn
     ? config.hardTimeoutMs
     : Math.min(Math.max(config.hardTimeoutMs, 1500), 3000);
-  const alpn = policy.defaultAlpn ?? DEFAULT_ALPN;
+  const alpn =
+    policy.defaultAlpn !== undefined && policy.defaultAlpn.length > 0
+      ? policy.defaultAlpn
+      : DEFAULT_ALPN;
 
   let lastError: unknown = null;
 
@@ -123,9 +207,9 @@ async function refreshTlsProbeEch(
         ? await probeWithConnect(connectFn, options)
         : await probeEch(options);
 
-      const parsed = parseEchConfigList(result.base64);
+      const base64 = filterEchConfigListBase64(result.base64, policy.preferredPublicNames);
       const data: CachedEchConfig = {
-        base64: parsed.base64,
+        base64,
         alpn,
       };
       if (gen === cacheGeneration) {
@@ -201,11 +285,14 @@ export function injectHttpsEch(
   clientWire: Uint8Array,
   policy: EchPolicy,
   echConfig: CachedEchConfig,
+  forceStripHints = false,
 ): InjectHttpsEchResult {
   try {
     return rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
       alpn: echConfig.alpn,
       stripCname: policy.stripCname === true,
+      stripHints: policy.stripHints === true || forceStripHints,
+      overrideAlpn: policy.defaultAlpn !== undefined && policy.defaultAlpn.length > 0,
       ttl: 300,
     });
   } catch (err) {

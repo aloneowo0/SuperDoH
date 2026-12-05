@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
+import { Duplex } from 'node:stream';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { EchProbeError, parseEchConfigList, probeEch } from '@superdoh/ech-probe';
+import { EchProbeError, parseEchConfigList, probeEch, probeWithConnect } from '@superdoh/ech-probe';
 import { parseEchConfigList as parseConfigSubpath } from '@superdoh/ech-probe/config';
 import {
   parseTrustAnchors,
@@ -304,17 +305,67 @@ describe('@superdoh/ech-probe real loopback node:net TCP tests', () => {
   });
 
   it('connects to bracketed IPv6 loopback [::1] when IPv6 loopback is available', async () => {
-    let srv;
-    try {
-      srv = await startTlsServer(async (socket) => {
+    const canUseIpv6Loopback = await new Promise((resolve) => {
+      const probeServer = net.createServer((sock) => sock.end());
+      probeServer.once('error', () => resolve(false));
+      probeServer.listen(0, '::1', () => {
+        const addr = probeServer.address();
+        const port = addr && typeof addr === 'object' ? addr.port : 0;
+        const client = net.connect({ host: '::1', port }, () => {
+          client.destroy();
+          probeServer.close(() => resolve(true));
+        });
+        client.once('error', () => {
+          client.destroy();
+          probeServer.close(() => resolve(false));
+        });
+      });
+    });
+
+    if (!canUseIpv6Loopback) {
+      // OS blocks ::1 bind or outbound connect (e.g. IPv4-only container or Windows WFP IPv6 filter);
+      // still verify bracketed IPv6 target normalization via probeWithConnect over 127.0.0.1.
+      const srv = await startTlsServer(async (socket) => {
         const { record: chWire } = await readOneTlsRecord(socket);
         const hello = readClientHello(chWire);
         const flight = await makeFlight(hello, rawEch, { certificates });
         socket.write(flight.wire);
-      }, '::1');
-    } catch {
-      return; // Skip cleanly on IPv4-only environments
+      }, '127.0.0.1');
+      try {
+        let capturedHost = '';
+        const res = await probeWithConnect(
+          ({ hostname }) => {
+            capturedHost = hostname;
+            const raw = net.connect({ host: '127.0.0.1', port: srv.port });
+            const web = Duplex.toWeb(raw);
+            return {
+              readable: web.readable,
+              writable: web.writable,
+              opened: new Promise((r, j) => {
+                raw.once('connect', () => r({}));
+                raw.once('error', j);
+              }),
+              closed: new Promise((r) => raw.once('close', () => r())),
+              close: () => raw.destroy(),
+            };
+          },
+          { hostname: '[::1]', port: srv.port, serverName: 'example.test', timeoutMs: 3000 },
+        );
+        assert.equal(capturedHost, '::1');
+        assert.equal(res.target, '::1');
+        assert.equal(res.configs.length, 10);
+      } finally {
+        await srv.close();
+      }
+      return;
     }
+
+    const srv = await startTlsServer(async (socket) => {
+      const { record: chWire } = await readOneTlsRecord(socket);
+      const hello = readClientHello(chWire);
+      const flight = await makeFlight(hello, rawEch, { certificates });
+      socket.write(flight.wire);
+    }, '::1');
 
     try {
       const res = await probeEch({

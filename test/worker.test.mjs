@@ -1351,9 +1351,10 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(allNegMsg.answers.length, 0);
     });
 
-    it('executes declarative ServiceProfiles (regions, blockIpv6, preferred + foreignOnly + verifyCidrs + fallback, static merge-cidr & prepend) in workerd', async () => {
+    it('executes declarative ServiceProfiles (regions, blockIpv6, preferred + foreignOnly + verifyCidrs + fallback, static replace & prepend) in workerd', async () => {
       const stage2PreferredHosts = new Set();
       let preferredShouldFail = false;
+      let igStage1Hits = 0;
 
       testCfgOutbound = async (req) => {
         const host = new URL(req.url).hostname;
@@ -1401,6 +1402,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['76.76.21.21'])));
         }
         if (qname === 'instagram.com') {
+          igStage1Hits++;
           if (qMsg.questions[0].rtype === dns.TYPES.AAAA) {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(qname, ['2a03:2880::1'])));
           }
@@ -1459,18 +1461,19 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.deepEqual(cfFallback.answers.map((a) => a.rdata.A.addr), ['104.16.1.1']);
       preferredShouldFail = false;
 
-      // 3. Meta profile: AAAA blocked, A merges static 57.144.44.34 + META_CIDRS, strips 198.51.100.222, caps to 4
+      // 3. Meta profile: AAAA blocked, A uses Pre-Stage-1 static replace with META_IG_IPS (0 Stage-1 upstream queries!)
+      const igHitsBeforeCn = igStage1Hits;
       const igAaaa = await queryWithCountry('instagram.com', 'AAAA', 'CN');
       assert.equal(igAaaa.rcode, 0);
       assert.equal(igAaaa.answers.length, 0);
 
       const igA = await queryWithCountry('instagram.com', 'A', 'CN');
       assert.deepEqual(igA.answers.map((a) => a.rdata.A.addr), [
-        '57.144.44.34',
-        '57.144.44.99',
-        '157.240.1.1',
-        '157.240.1.2',
+        '157.240.26.174',
+        '157.240.27.174',
+        '157.240.241.35',
       ]);
+      assert.equal(igStage1Hits, igHitsBeforeCn, 'Meta CN A/AAAA must take 0 Stage-1 upstream queries');
 
       // 4. Google profile: gemini.google.com prepends 47.102.115.14; www.google.com non-IP rule falls back to Stage 1
       const gemA = await queryWithCountry('gemini.google.com', 'A', 'CN');
@@ -1521,7 +1524,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             ttl: 120,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.svcb.setParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.ALPN, ['h3', 'h2']);
           dns.svcb.setParam(rec, dns.SVC_PARAMS.IPV4HINT, ['104.16.0.1']);
           return dnsWireResponse(
             makeDnsAnswerWire(
@@ -1601,10 +1604,21 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(metaJson.connects, 1);
       assert.equal(metaJson.body1.Answer.length, 1);
       assert.equal(metaJson.body1.Answer[0].type, dns.TYPES.HTTPS);
-      assert.ok(metaJson.body1.Answer[0].data.includes(`ech=${metaFixture.base64}`));
-      assert.ok(metaJson.body2.Answer[0].data.includes(`ech=${metaFixture.base64}`));
+      const metaAnswerData = metaJson.body1.Answer[0].data;
+      assert.match(metaAnswerData, /\balpn=(?:"h2"|h2)(?:\s|$)/);
+      assert.equal(metaAnswerData.includes('h3'), false);
+      const metaEchMatch = metaAnswerData.match(/\bech=([^\s"]+)/);
+      assert.ok(metaEchMatch, `expected ech=... in ${metaAnswerData}`);
+      const parsedMetaEch = ech.parseEchConfigList(metaEchMatch[1]);
+      assert.equal(parsedMetaEch.configs.length, 1);
+      assert.equal(parsedMetaEch.configs[0].publicName, 'ech-public.atmeta.com');
+      assert.equal(
+        parsedMetaEch.configs.some((c) => c.known && c.publicName === 'scontent.xx.fbcdn.net'),
+        false,
+      );
+      assert.ok(metaJson.body2.Answer[0].data.includes(`ech=${parsedMetaEch.base64}`));
 
-      // 2. CF ipv4hint shortcut inside workerd: injects ECH, clears AD/TC, strips RRSIG(HTTPS), preserves CNAME + RRSIG(CNAME), 0 A-probes
+      // 2. CF ipv4hint shortcut inside workerd: injects ECH, strips ipv4hint, overrides alpn to h2, clears AD/TC, strips RRSIG(HTTPS), preserves CNAME + RRSIG(CNAME), 0 A-probes
       const hintCfWireRes = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
@@ -1612,7 +1626,11 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         cf: { country: 'CN' },
       });
       assert.equal(hintCfWireRes.status, 200);
-      const hintCfMsg = dns.parse(new Uint8Array(await hintCfWireRes.arrayBuffer()));
+      const hintCfWire = new Uint8Array(await hintCfWireRes.arrayBuffer());
+      const hintCfHttps = ech.inspectHttps(hintCfWire);
+      assert.equal(hintCfHttps.ipv4Hints.length, 0);
+      assert.deepEqual(hintCfHttps.alpn, ['h2']);
+      const hintCfMsg = dns.parse(hintCfWire);
       assert.equal(hintCfMsg.flags & dns.FLAGS.AD, 0);
       assert.equal(hintCfMsg.flags & dns.FLAGS.TC, 0);
       assert.ok(hintCfMsg.answers.some((r) => r.rtype === dns.TYPES.CNAME));
@@ -1909,11 +1927,16 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
 
     const origFetch = globalThis.fetch;
     try {
-      // 1. static replace (region '*') + static merge-cidr empty (SERVFAIL EDE 22)
+      assert.equal(nodeBundle.matchesDomainPattern('sub.any.example', '*'), true);
+      assert.equal(nodeBundle.matchesDomainPattern('', '*'), false);
+
+      // 1. static replace (region '*', Pre-Stage-1 0 upstream calls!) + static merge-cidr empty (SERVFAIL EDE 22)
+      let stage1ReplaceCalls = 0;
       globalThis.fetch = async (_url, init) => {
         const qMsg = dns.parse(new Uint8Array(init.body));
         const q = qMsg.questions[0];
-        if (q.name === 'replace.test') {
+        if (q.name === 'sub.replace.test' || q.name === 'replace.test') {
+          stage1ReplaceCalls++;
           return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['93.184.216.34'])));
         }
         if (q.name === 'empty-merge.test') {
@@ -1928,9 +1951,61 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'US',
         testConfig,
       );
+      assert.equal(stage1ReplaceCalls, 0);
       const replaceMsg = dns.parse(replaceRes.wire);
       assert.deepEqual(replaceMsg.answers.map((a) => a.rdata.A.addr), ['192.0.2.10']);
       assert.equal(replaceMsg.answers[0].ttl, 180);
+
+      // Concurrent preferredInFlight single-flight deduplication across same ECS /24 subnet
+      let prefCalls = 0;
+      const prefConfig = {
+        ...testConfig,
+        upstreams: [{ name: 'ecs', url: 'https://pref-dedup.unit.test/dns-query', ecs: true }],
+        profiles: [
+          {
+            id: 'pref-dedup',
+            regions: ['CN'],
+            match: { domains: ['a.dedup.test', 'b.dedup.test'] },
+            address: {
+              kind: 'preferred',
+              domain: 'vip.dedup.test',
+              verifyCidrs: customCidrs,
+              ttl: 60,
+            },
+          },
+        ],
+      };
+      globalThis.fetch = async (_url, init) => {
+        const qMsg = dns.parse(new Uint8Array(init.body));
+        const q = qMsg.questions[0];
+        if (q.name === 'vip.dedup.test') {
+          prefCalls++;
+          await sleep(20);
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.9.9'])));
+        }
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['198.51.100.1'])));
+      };
+
+      const [dedupA, dedupB, dedupOtherSubnet] = await Promise.all([
+        nodeBundle.resolveWithProfiles(makeReqObj('a.dedup.test', dns.TYPES.A), '203.0.114.10', 'CN', prefConfig),
+        nodeBundle.resolveWithProfiles(makeReqObj('b.dedup.test', dns.TYPES.A), '203.0.114.200', 'CN', prefConfig),
+        nodeBundle.resolveWithProfiles(makeReqObj('a.dedup.test', dns.TYPES.A), '203.0.115.10', 'CN', prefConfig),
+      ]);
+      assert.equal(prefCalls, 2, 'Same /24 subnet must coalesce into 1 in-flight preferred query');
+      assert.deepEqual(dns.parse(dedupA.wire).answers.map((a) => a.rdata.A.addr), ['104.16.9.9']);
+      assert.equal(dns.parse(dedupB.wire).questions[0].name, 'b.dedup.test');
+      assert.deepEqual(dns.parse(dedupB.wire).answers.map((a) => a.rdata.A.addr), ['104.16.9.9']);
+      assert.deepEqual(dns.parse(dedupOtherSubnet.wire).answers.map((a) => a.rdata.A.addr), ['104.16.9.9']);
+
+      // Re-attach empty-merge mock for emptyMergeRes
+      globalThis.fetch = async (_url, init) => {
+        const qMsg = dns.parse(new Uint8Array(init.body));
+        const q = qMsg.questions[0];
+        if (q.name === 'empty-merge.test') {
+          return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['93.184.216.34'])));
+        }
+        return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, []));
+      };
 
       const emptyMergeRes = await nodeBundle.resolveWithProfiles(
         makeReqObj('empty-merge.test', dns.TYPES.A, true),
@@ -2068,8 +2143,28 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     }
   });
 
-  it('src/ech.ts: covers single-flight dedup, target failover, 10m fresh / 1h stale fallback, and injectHttpsEch edge cases', async () => {
+  it('src/ech.ts: covers single-flight dedup, target failover, 10m fresh / 1h stale fallback, filterEchConfigListBase64, and injectHttpsEch edge cases', async () => {
     nodeBundle.__resetEchCachesForTests();
+
+    // filterEchConfigListBase64 priority ordering, case-insensitivity, and fallback on 0 matches
+    const reorderedMeta = ech.parseEchConfigList(
+      nodeBundle.filterEchConfigListBase64(metaFixture.base64, [
+        'FACEBOOK.COM',
+        'ECH-PUBLIC.ATMETA.COM',
+      ]),
+    );
+    assert.deepEqual(
+      reorderedMeta.configs.map((c) => c.publicName),
+      ['facebook.com', 'ech-public.atmeta.com'],
+    );
+    assert.equal(
+      nodeBundle.filterEchConfigListBase64(metaFixture.base64, ['nonexistent.public.example']),
+      ech.parseEchConfigList(metaFixture.base64).base64,
+    );
+    assert.equal(
+      nodeBundle.filterEchConfigListBase64(metaFixture.base64, []),
+      ech.parseEchConfigList(metaFixture.base64).base64,
+    );
 
     const echConfigObj = {
       upstreams: [{ name: 'ecs', url: 'https://ecs.ech.test/dns-query', ecs: true }],

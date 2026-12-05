@@ -70,13 +70,16 @@ export type EchPolicy =
       readonly kind: 'dns';
       readonly domain: string;
       readonly stripCname?: boolean | undefined;
+      readonly stripHints?: boolean | undefined;
       readonly defaultAlpn?: readonly string[] | undefined;
     }
   | {
       readonly kind: 'tls-probe';
       readonly targets: readonly EchProbeTarget[];
       readonly stripCname?: boolean | undefined;
+      readonly stripHints?: boolean | undefined;
       readonly defaultAlpn?: readonly string[] | undefined;
+      readonly preferredPublicNames?: readonly string[] | undefined;
     };
 
 export interface ServiceProfile {
