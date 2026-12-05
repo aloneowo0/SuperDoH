@@ -1355,6 +1355,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       const stage2PreferredHosts = new Set();
       let preferredShouldFail = false;
       let igStage1Hits = 0;
+      let xStage1Hits = 0;
 
       testCfgOutbound = async (req) => {
         const host = new URL(req.url).hostname;
@@ -1363,7 +1364,6 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
         // Preferred domain resolution (must run on foreignOnly: never hits domestic.doh.test)
         if (
-          qname === 'cf.090227.xyz' ||
           qname === 'worker.cloudfront.182682.xyz' ||
           qname === 'worker.vercel.182682.xyz'
         ) {
@@ -1371,17 +1371,14 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           if (preferredShouldFail) {
             return new MfResponse('preferred down', { status: 503 });
           }
-          if (qname === 'cf.090227.xyz') {
+          if (qname === 'worker.cloudfront.182682.xyz') {
             if (host === 'ecs.doh.test') {
-              // Mixed CF + non-CF IP -> verifyCidrs keeps only CF IP
+              // Mixed CFT + non-CFT IP -> verifyCidrs keeps only CFT IP
               return dnsWireResponse(
-                makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.16.88.1', '198.51.100.250'])),
+                makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.32.10.10', '198.51.100.250'])),
               );
             }
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['172.67.10.2'])));
-          }
-          if (qname === 'worker.cloudfront.182682.xyz') {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.32.10.10'])));
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.32.10.11'])));
           }
           if (qname === 'worker.vercel.182682.xyz') {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['76.76.21.99'])));
@@ -1390,12 +1387,16 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
         // Stage 1 responses
         if (qname === 'x.com') {
+          xStage1Hits++;
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.244.42.1'])));
         }
-        if (qname === 'geoip-cf.example' || qname === 'geoip-cf-fallback.example') {
+        if (qname === 'geoip-cf.example') {
+          if (qMsg.questions[0].rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(qname, ['2606:4700::1'])));
+          }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['104.16.1.1'])));
         }
-        if (qname === 'geoip-cft.example') {
+        if (qname === 'geoip-cft.example' || qname === 'geoip-cft-fallback.example') {
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qname, ['13.32.1.1'])));
         }
         if (qname === 'geoip-vrc.example') {
@@ -1434,18 +1435,33 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         return dns.parse(new Uint8Array(await res.arrayBuffer()));
       };
 
-      // 1. Remap AAAA blocked immediately; A uses preferred CF verified against CF_CIDRS
+      // 1. Remap AAAA blocked immediately; A uses Pre-Stage-1 static replace with CF_PREFERRED_IPS (0 Stage-1 queries!)
+      const xHitsBeforeCn = xStage1Hits;
       const xAaaa = await queryWithCountry('x.com', 'AAAA', 'CN');
       assert.equal(xAaaa.rcode, 0);
       assert.equal(xAaaa.answers.length, 0);
 
       const xA = await queryWithCountry('x.com', 'A', 'CN');
-      assert.deepEqual(xA.answers.map((a) => a.rdata.A.addr), ['104.16.88.1']);
-      assert.equal(xA.answers[0].ttl, 60);
+      assert.deepEqual(xA.answers.map((a) => a.rdata.A.addr), [
+        '104.18.33.47',
+        '104.19.54.28',
+        '198.41.192.1',
+        '172.64.153.208',
+      ]);
+      assert.equal(xA.answers[0].ttl, 300);
+      assert.equal(xStage1Hits, xHitsBeforeCn, 'CF remap CN A/AAAA must take 0 Stage-1 upstream queries');
 
-      // 2. GeoIP CF / CFT / VRC preferred routing; domestic.doh.test excluded
+      // 2. GeoIP CF static replace + AAAA block, and CFT / VRC preferred routing; domestic.doh.test excluded
       const cfMsg = await queryWithCountry('geoip-cf.example', 'A', 'CN');
-      assert.deepEqual(cfMsg.answers.map((a) => a.rdata.A.addr), ['104.16.88.1']);
+      assert.deepEqual(cfMsg.answers.map((a) => a.rdata.A.addr), [
+        '104.18.33.47',
+        '104.19.54.28',
+        '198.41.192.1',
+        '172.64.153.208',
+      ]);
+      const cfAaaaMsg = await queryWithCountry('geoip-cf.example', 'AAAA', 'CN');
+      assert.equal(cfAaaaMsg.rcode, 0);
+      assert.equal(cfAaaaMsg.answers.length, 0);
 
       const cftMsg = await queryWithCountry('geoip-cft.example', 'A', 'CN');
       assert.deepEqual(cftMsg.answers.map((a) => a.rdata.A.addr), ['13.32.10.10']);
@@ -1457,8 +1473,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
       // Preferred fallback to Stage 1 when preferred fails
       preferredShouldFail = true;
-      const cfFallback = await queryWithCountry('geoip-cf-fallback.example', 'A', 'CN');
-      assert.deepEqual(cfFallback.answers.map((a) => a.rdata.A.addr), ['104.16.1.1']);
+      const cftFallback = await queryWithCountry('geoip-cft-fallback.example', 'A', 'CN');
+      assert.deepEqual(cftFallback.answers.map((a) => a.rdata.A.addr), ['13.32.1.1']);
       preferredShouldFail = false;
 
       // 3. Meta profile: AAAA blocked, A uses Pre-Stage-1 static replace with META_IG_IPS (0 Stage-1 upstream queries!)
@@ -1469,9 +1485,10 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
       const igA = await queryWithCountry('instagram.com', 'A', 'CN');
       assert.deepEqual(igA.answers.map((a) => a.rdata.A.addr), [
+        '57.144.20.35',
+        '31.13.89.174',
         '157.240.26.174',
-        '157.240.27.174',
-        '157.240.241.35',
+        '57.144.202.35',
       ]);
       assert.equal(igStage1Hits, igHitsBeforeCn, 'Meta CN A/AAAA must take 0 Stage-1 upstream queries');
 

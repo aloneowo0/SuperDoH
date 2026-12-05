@@ -50,8 +50,20 @@ export const META_DOMAINS: readonly string[] = [
   'fb.com',
 ];
 
-const META_IG_IPS = ['157.240.26.174', '157.240.27.174', '157.240.241.35'] as const;
-const META_FB_IPS = ['157.240.241.35', '163.70.151.35', '157.240.26.169'] as const;
+export const CF_PREFERRED_IPS = [
+  '104.18.33.47',
+  '104.19.54.28',
+  '198.41.192.1',
+  '172.64.153.208',
+] as const;
+
+const META_IG_IPS = [
+  '57.144.20.35',
+  '31.13.89.174',
+  '157.240.26.174',
+  '57.144.202.35',
+] as const;
+const META_FB_IPS = ['57.144.116.1', '163.70.151.35', '157.240.209.35'] as const;
 
 export const META_STATIC_EXACT: Readonly<Record<string, readonly string[]>> = {
   'instagram.com': META_IG_IPS,
@@ -116,9 +128,9 @@ export const META_STATIC_WILD: readonly StaticAddressRule[] = [
 ];
 
 export const META_ECH_PROBE_TARGETS: readonly EchProbeTarget[] = [
-  { hostname: '157.240.241.35', serverName: 'www.meta.com' },
   { hostname: '163.70.151.35', serverName: 'www.meta.com' },
-  { hostname: '157.240.26.174', serverName: 'www.meta.com' },
+  { hostname: '157.240.241.35', serverName: 'www.meta.com' },
+  { hostname: '157.240.209.35', serverName: 'www.meta.com' },
 ];
 
 export const REMAP_DOMAINS: readonly string[] = [
@@ -136,10 +148,10 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
     match: { domains: REMAP_DOMAINS },
     blockIpv6: true,
     address: {
-      kind: 'preferred',
-      domain: 'cf.090227.xyz',
-      verifyCidrs: CF_CIDRS,
-      ttl: 60,
+      kind: 'static',
+      mode: 'replace',
+      rules: [{ domains: ['*'], ips: CF_PREFERRED_IPS }],
+      ttl: 300,
     },
     ech: {
       kind: 'dns',
@@ -184,11 +196,12 @@ export const SERVICE_PROFILES: readonly ServiceProfile[] = [
     id: 'cf',
     regions: ['CN'],
     match: { cidrs: CF_CIDRS },
+    blockIpv6: true,
     address: {
-      kind: 'preferred',
-      domain: 'cf.090227.xyz',
-      verifyCidrs: CF_CIDRS,
-      ttl: 60,
+      kind: 'static',
+      mode: 'replace',
+      rules: [{ domains: ['*'], ips: CF_PREFERRED_IPS }],
+      ttl: 300,
     },
     ech: {
       kind: 'dns',

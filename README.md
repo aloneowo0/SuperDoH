@@ -169,10 +169,10 @@ export const UPSTREAMS: readonly UpstreamEndpoint[] = [
   match: { domains: ['x.com', 'twitter.com', 'twimg.com', 't.co', 'pixiv.net'] },
   blockIpv6: true,
   address: {
-    kind: 'preferred',
-    domain: 'cf.090227.xyz',
-    verifyCidrs: CF_CIDRS,
-    ttl: 60,
+    kind: 'static',
+    mode: 'replace',
+    rules: [{ domains: ['*'], ips: CF_PREFERRED_IPS }],
+    ttl: 300,
   },
   ech: {
     kind: 'dns',
@@ -228,7 +228,7 @@ console.log(pkt.ok, pkt.ech, pkt.https().alpn);
 import { probeEch } from '@superdoh/ech-probe';
 
 const result = await probeEch({
-  hostname: '157.240.241.35',
+  hostname: '163.70.151.35',
   serverName: 'www.meta.com',
   timeoutMs: 3000,
 });
