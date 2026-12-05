@@ -11,7 +11,7 @@
   [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-3C873A?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
   [![License](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](./LICENSE)
 
-  [概览](#概览) • [核心特性](#核心特性) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
+  [概览](#概览) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
 </div>
 
 **SuperDoH** 是一个专为 Cloudflare Workers（原生 `workerd` 运行时，零 `nodejs_compat` 依赖）设计的无状态 DNS-over-HTTPS（DoH）服务与跨运行时协议工具工作区。它通过双路上游并发竞速、声明式 `ServiceProfile` 地区分流策略、实时 `HTTPS(65)` ECH（Encrypted Client Hello）配置注入以及全栈 RFC 抗侧信道加固，在保持极低延迟的同时提供高隐私边缘解析体验。
@@ -22,19 +22,6 @@
 ## 概览
 
 SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Worker 与两个完全解耦的跨平台底层协议包组成：
-
-```mermaid
-flowchart LR
-  Client["DoH Client<br/>(Wire / DNS-JSON)"] --> Entrance["Single-Path Router<br/>(/dns-query or /ENTRANCE)"]
-  Entrance --> Stage1["EDNS(0) + Public ECS<br/>Dual-Path Scheduler"]
-  Stage1 --> UpA["Primary Upstream<br/>(ECS Capable)"]
-  Stage1 --> UpB["Fallback Upstream<br/>(No-ECS)"]
-  Stage1 --> Router{"Query Type &<br/>ServiceProfile"}
-  Router -- "A / AAAA" --> Addr["Preferred Lookup /<br/>Static CIDR Policy"]
-  Router -- "HTTPS (65)" --> Ech["Hint / Probe Match +<br/>Dynamic ECH Injection"]
-  Addr --> Resp["DNSSEC-Safe Wire /<br/>DNS-JSON Response"]
-  Ech --> Resp
-```
 
 | 路径 | 职责说明 |
 | --- | --- |
@@ -51,6 +38,131 @@ flowchart LR
 - **声明式 `ServiceProfile` 分流与 Chromium CNAME 同步**：核心代码无硬编码服务商分支，按 `request.cf.country` 激活策略，支持域名精确/后缀匹配、`O(log N)` 预编译 CIDR 二分查找、`AAAA` 按需屏蔽（`blockIpv6`）、海外优选域名解析（`preferred` + `verifyCidrs` 归属校验）及静态地址策略（`prepend` / `merge-cidr` / `replace`）；在展平 `A`/`AAAA` CNAME 时同步扁平化 `HTTPS(65)` CNAME，确保 Chromium 跨查询 `canonical_name` 对齐而不丢弃 ECH。
 - **零额外查询优先的动态 ECH 引擎**：对 `ECHConfigList` 与 `A`/`AAAA` 归属结果均采用 **L1 Isolate 内存 + L2 `caches.default` 同机房跨实例共享缓存**；处理 `HTTPS(65)` 时直接复用并发/缓存的 `A`/`AAAA` 第一阶段结果（L1 / 在途单飞 / L2），未命中再回退 `ipv4hint` / `ipv6hint` 参数与缓存 `A` 探测，实现零冗余二次探测并避免跨实例冷启动超出 Chromium `50ms` 窗口的竞态；支持 `dns` 与 `tls-probe` 两种实时获取源、10 分钟新鲜 / 1 小时陈旧窗口及 `waitUntil` 异步后台刷新。
 - **全栈 RFC 合规、抗流量指纹与智能私有缓存**：完整支持 `GET` / `HEAD` / `POST` / CORS `OPTIONS` 与全参数 `application/dns-json`（`name`、`type` 含 `TYPE<N>`、`cd`、`do`、`edns_client_subnet` 含 `0.0.0.0/0` 隐私退出、`ct`、`random_padding`）；单遍剥离逐跳 EDNS 选项、非显式回显 `ECS` 与 `DO=0` 未请求签名记录，实施 **RFC 8467 `468B` EDNS 块填充 + HTTP `X-Padding` 双层抗流量指纹**、**RFC 8484 §5.1 智能 TTL 私有缓存**（`Cache-Control: private, max-age=<N>`）以及全量 **RFC 6890** 防 DNS 重绑定与 `TC=1` 截断过滤。
+
+## 工作原理与技术架构
+
+### 1. 整体请求处理流水线
+
+从入口路由伪装、预阶段零查询快速合成、第一阶段双路上游竞速、第二阶段 `ServiceProfile` 分流与动态 ECH 注入，到最终无状态隐私清洗与块填充出口的完整生命周期如下：
+
+```mermaid
+flowchart TD
+  Client(["客户端 DoH 请求 (Wire / DNS-JSON)"])
+
+  subgraph SubIngress["1. 入口路由与抗探测伪装 (Ingress & Camouflage)"]
+    IngressRouter{"路径与入口校验 (ENTRANCE)"}
+    DecoyResp(["静态 HTML 伪装页 200 / 无差别 404 / 最小健康检查"])
+    DohParse["RFC 8484 解析与内容协商 (GET / HEAD / POST / OPTIONS / dns-json)"]
+    IngressRouter -->|"GET / 伪装或非入口路径"| DecoyResp
+    IngressRouter -->|"命中合法 DoH 端点"| DohParse
+  end
+
+  subgraph SubPre["2. 预阶段快速路径 (Pre-Stage-1 Fast Path, 0 第一阶段上游查询)"]
+    PreCheck{"命中预阶段快速路径?"}
+    FastBlock["域名 AAAA blockIpv6: 直接合成空 NOERROR (TTL 60s)"]
+    FastHttps["HTTPS(65) 命中域名或 L1 / probeInFlight / L2: 直接合成无 CNAME ECH 记录"]
+    FastStatic["域名纯 IP static replace: syncColdEchForAddress 同步 + 合成静态 IP"]
+    PreCheck -->|"命中 AAAA 屏蔽"| FastBlock
+    PreCheck -->|"命中 HTTPS 快速合成"| FastHttps
+    PreCheck -->|"命中纯静态 A / AAAA"| FastStatic
+  end
+
+  subgraph SubStage1["3. 第一阶段双路竞速与归属共享 (Stage 1 Dual-Path Scheduler)"]
+    PrepEdns["prepareQuery: 注入 EDNS(0) UDP 4096 + 公网 ECS (/24, /56, 尊重 /0)"]
+    DualRace["queryDualPath: 最多 2 路并发 (60ms ECS 保护窗 + 败者立即 AbortController)"]
+    BogonFilter["安全过滤: 全量 RFC 6890 保留网段拦截 + TC=1 截断丢弃"]
+    WriteIpCache["A / AAAA 归属落盘: 唤醒 probeInFlight 并写入 L1 Map + L2 caches.default"]
+    PrepEdns --> DualRace --> BogonFilter
+    BogonFilter -->|"A / AAAA 正向记录"| WriteIpCache
+  end
+
+  CacheStore[("两级边缘缓存 (L1 Isolate Map + L2 caches.default)")]
+
+  subgraph SubStage2["4. 第二阶段 ServiceProfile 分流与动态 ECH (Stage 2 Policy & ECH)"]
+    Stage2Https["applyHttpsEchPolicy: 域名规则 / Stage-1 ipv4hint 与 ipv6hint / 缓存 A 探测"]
+    EchEngine["getEchConfig: dns 或 tls-probe 获取 (10m 新鲜 / 1h waitUntil SWR)"]
+    InjectEch["injectHttpsEch: 注入 ECHConfigList 并执行 stripCname / stripHints 对齐"]
+    Stage2Addr{"匹配域名或 O(log N) CompiledCidrs?"}
+    AddrPolicy["地址策略: blockIpv6 / preferred 海外优选 / static (prepend, merge-cidr, replace)"]
+    ColdSync["syncColdEchForAddress: 协调冷启动时序, 守护 Chromium 50ms 窗口"]
+    Stage2Https --> EchEngine --> InjectEch
+    Stage2Addr -->|"命中分流画像"| AddrPolicy --> ColdSync
+  end
+
+  subgraph SubEgress["5. 无状态隐私清洗与双层填充出口 (Stateless Egress)"]
+    Sanitize["sanitizeDohResponseWire: 单遍剥离逐跳 EDNS / 未请求 ECS / DO=0 签名"]
+    Padding["468B 块对齐填充: 有 OPT 走 EDNS Option 12, 无 OPT 与 JSON 走 X-Padding"]
+    EgressResp(["HTTP 200 响应 (Cache-Control: private, max-age=minTtl)"])
+    Sanitize --> Padding --> EgressResp
+  end
+
+  Client --> IngressRouter
+  DohParse --> PreCheck
+  PreCheck -->|"需向上游解析"| PrepEdns
+  WriteIpCache -.->|"写入域名 IP"| CacheStore
+  CacheStore -.->|"共享 IP 归属与 ECHConfigList"| FastHttps
+  CacheStore -.->|"L1 / L2 命中与 waitUntil 回写"| EchEngine
+  BogonFilter -->|"HTTPS(65) 回退路径"| Stage2Https
+  BogonFilter -->|"其他记录类型"| Sanitize
+  WriteIpCache --> Stage2Addr
+  Stage2Addr -->|"未命中画像"| Sanitize
+  FastBlock --> Sanitize
+  FastHttps --> Sanitize
+  FastStatic --> Sanitize
+  InjectEch --> Sanitize
+  ColdSync --> Sanitize
+```
+
+### 2. 并发 `A` + `HTTPS(65)` 跨查询共享与两级边缘缓存时序
+
+当 Chromium 浏览器并发发出 `AAAA`、`A` 与 `HTTPS(65)` 查询时，Worker 通过共享 `probeInFlight`、`L1 Isolate Map` 与同机房跨实例 `L2 caches.default` 消除串行二次探测，并通过 `syncColdEchForAddress` 确保冷启动期 `A` 与 `HTTPS(65)` 始终在 Chromium `50ms` `HttpsSvcbExtraTime` 截止窗口内协同返回：
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Chromium 客户端
+  participant W as SuperDoH Worker
+  participant Cache as 两级缓存 (L1 Map 与 L2 caches.default)
+  participant Up as 双路上游与 TLS 探测器
+
+  Note over C,Up: 阶段一 冷启动并发解析 (零冗余 A 二次探测 + 50ms 窗口同步)
+  par 并发 AAAA 查询
+    C->>W: 查询 AAAA (example.cdn.tld)
+  and 并发 A 查询
+    C->>W: 查询 A (立即注册 probeInFlight)
+  and 并发 HTTPS(65) 查询
+    C->>W: 查询 HTTPS(65) (经 lookupCachedOrInFlightDomainIps 共享等待)
+  end
+
+  W->>Up: A 第一阶段 queryDualPath (60ms ECS 保护窗 + 双路竞速)
+  Up-->>W: 返回第一阶段 A 应答 IP
+  W->>Cache: 唤醒 probeInFlight 并写入域名 IP (L1 Map + L2 caches.default)
+  Cache-->>W: HTTPS(65) 直接获知归属并命中 ServiceProfile (0 二次探测)
+
+  W-->>C: AAAA 命中 blockIpv6 合成空 NOERROR (TTL 60s)
+
+  par HTTPS(65) 冷启动拉取 ECH
+    W->>Up: getEchConfig 单飞获取 (dns 查询或 tls-probe 握手)
+  and A 应答冷启动同步等待
+    W->>W: 地址策略改写后经 syncColdEchForAddress 等待在途 ECH
+  end
+
+  Up-->>W: 返回实时 ECHConfigList
+  W->>Cache: 写入 ECHConfigList (L1 Map + L2 caches.default, 10m 新鲜 / 1h SWR)
+
+  W-->>C: 返回改写后 A 应答 (展平 CNAME, 468B 块填充)
+  W-->>C: 紧随返回合成 HTTPS(65) (注入 ECH + stripCname, 处于 50ms 窗口内)
+  Note over C: canonical_name 对齐且未超 50ms, 建立 TLS 1.3 ECH 连接
+
+  Note over C,Up: 阶段二 同机房跨实例热命中与陈旧期后台刷新
+  C->>W: 后续请求或同 PoP 新 Isolate 并发查询 A + HTTPS(65)
+  W->>Cache: 查询 L1 Map 或同机房 L2 caches.default (自动回填 L1)
+  Cache-->>W: 单毫秒级命中域名归属与 ECHConfigList (0 上游探测)
+  W-->>C: 零阻塞返回合成 HTTPS(65) 与改写 A 应答
+  opt 处于 10m 至 1h 陈旧窗口 (Stale-While-Revalidate)
+    W->>Up: ctx.waitUntil 异步单飞刷新 ECHConfigList 并回写 L1 与 L2
+  end
+```
 
 ## 快速开始
 
