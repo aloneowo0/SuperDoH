@@ -3291,4 +3291,99 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     assert.equal(connectCalls[1].opts.secureTransport, 'on');
     assert.equal(closedSecond, 1);
   });
+
+  it('synchronizes Pre-Stage-1 A with cold in-flight HTTPS(65) ECH synthesis (0 Stage-1 queries, inside Chromium 50ms window)', async () => {
+    nodeBundle.__resetEchCachesForTests();
+    nodeBundle.__resetProbeCacheForTests();
+
+    const origFetch = globalThis.fetch;
+    let stage1Hits = 0;
+    let echDnsHits = 0;
+    try {
+      globalThis.fetch = async (reqOrUrl, init) => {
+        const req = reqOrUrl instanceof Request ? reqOrUrl : new Request(reqOrUrl, init);
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const qname = qMsg.questions[0].name;
+        if (qname === 'cloudflare-ech.com') {
+          echDnsHits++;
+          await sleep(120);
+          return nodeDnsWireResponse(rewriteWireId(realCaptures['cloudflare-ech.com:65'], qMsg.id));
+        }
+        stage1Hits++;
+        return new Response('unexpected stage1', { status: 500 });
+      };
+
+      const cfg = {
+        upstreams: [{ name: 'ecs', url: 'https://ecs.sync.test/dns-query', ecs: true }],
+        ecsPrefix4: 24,
+        ecsPrefix6: 56,
+        ecsProtectMs: 10,
+        hardTimeoutMs: 500,
+        preferredTimeoutMs: 300,
+        blockedCidrs: nodeBundle.BLOCKED_CIDRS,
+        profiles: [
+          {
+            id: 'sync-test',
+            regions: ['CN'],
+            match: { domains: ['sync.example'] },
+            blockIpv6: true,
+            address: {
+              kind: 'static',
+              mode: 'replace',
+              rules: [{ domains: ['*'], ips: ['104.18.33.47'] }],
+              ttl: 300,
+            },
+            ech: {
+              kind: 'dns',
+              domain: 'cloudflare-ech.com',
+              stripCname: true,
+              defaultAlpn: ['h2'],
+            },
+          },
+        ],
+      };
+
+      const buildClientReq = (rtype) => {
+        const wire = dns.query('sync.example', rtype, { id: 0x3333, edns: true });
+        return {
+          wire,
+          query: dns.parse(wire),
+          format: 'wire',
+          qname: 'sync.example',
+          qtype: rtype,
+          qclass: 1,
+          opcode: 0,
+          ednsVersion: 0,
+          hasClientEcs: false,
+          clientEcsOptOut: false,
+          isHead: false,
+          clientHadOpt: true,
+        };
+      };
+
+      let httpsDoneAt = 0;
+      let aDoneAt = 0;
+      const [httpsRes, aRes] = await Promise.all([
+        nodeBundle.resolveWithProfiles(buildClientReq(dns.TYPES.HTTPS), null, 'CN', cfg).then((r) => {
+          httpsDoneAt = performance.now();
+          return r;
+        }),
+        nodeBundle.resolveWithProfiles(buildClientReq(dns.TYPES.A), null, 'CN', cfg).then((r) => {
+          aDoneAt = performance.now();
+          return r;
+        }),
+      ]);
+
+      assert.equal(stage1Hits, 0, 'Pre-Stage-1 HTTPS + A must perform 0 Stage-1 queries');
+      assert.equal(echDnsHits, 1, 'Cold ECH refresh must run once');
+      assert.equal(httpsRes.answerCount, 1);
+      assert.equal(aRes.answerCount, 1);
+      assert.ok(
+        Math.abs(aDoneAt - httpsDoneAt) < 35,
+        `Expected A and cold HTTPS to complete within 35ms (got delta=${Math.abs(aDoneAt - httpsDoneAt).toFixed(1)}ms)`,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

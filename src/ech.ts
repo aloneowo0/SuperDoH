@@ -313,6 +313,18 @@ export function injectHttpsEch(
   }
 }
 
+/**
+ * If an ECH refresh for `policy` is currently in flight in this isolate, await it
+ * so concurrent `A` responses do not outrun cold `HTTPS(65)` synthesis past Chromium's
+ * 50ms `HttpsSvcbExtraTime` deadline (starts zero network requests if idle).
+ */
+export async function waitForInFlightEch(policy: EchPolicy): Promise<void> {
+  const pending = inFlight.get(policyCacheKey(policy));
+  if (pending) {
+    await pending;
+  }
+}
+
 /** Clear all module-level ECH caches and in-flight promises (test-only helper). */
 export function __resetEchCachesForTests(): void {
   cacheGeneration++;

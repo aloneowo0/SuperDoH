@@ -10,7 +10,7 @@ import {
 } from '@superdoh/dns';
 import { inspectHttps } from '@superdoh/dns/ech';
 import { matchCompiledBytes } from './cidr.js';
-import { getEchConfig, injectHttpsEch } from './ech.js';
+import { getEchConfig, injectHttpsEch, waitForInFlightEch } from './ech.js';
 import { buildIpResponseWire, buildServfailWire, prepareQuery } from './edns.js';
 import { queryDualPath, type DualPathResult } from './upstream.js';
 import type {
@@ -393,6 +393,39 @@ export async function resolveWithProfiles(
     }
   }
 
+  // Pre-Stage-1: fast HTTPS(65) synthesis for domain-matched profiles that strip CNAMEs
+  // (0 Stage-1 upstream queries; keeps HTTPS latency synchronized with Pre-Stage-1 A/AAAA).
+  if (clientReq.qtype === TYPES.HTTPS && activeProfiles.length > 0) {
+    const domainProfile = matchDomainProfiles(clientReq.qname, activeProfiles);
+    if (domainProfile?.ech) {
+      const willStripCname =
+        domainProfile.ech.stripCname === true ||
+        (domainProfile.ech.stripCname === undefined && domainProfile.address !== undefined);
+      if (willStripCname) {
+        const echConfig = await getEchConfig(domainProfile.ech, config, env, execCtx);
+        if (echConfig) {
+          const emptyWire = buildIpResponseWire(clientReq.wire, TYPES.HTTPS, [], 300, 0);
+          const injected = injectHttpsEch(
+            emptyWire,
+            clientReq.query,
+            clientReq.wire,
+            domainProfile.ech,
+            echConfig,
+            true,
+            true,
+          );
+          if (injected.changed) {
+            return {
+              wire: injected.wire,
+              rcode: 0,
+              answerCount: 1,
+            };
+          }
+        }
+      }
+    }
+  }
+
   // Pre-Stage-1: fast pure-IP static replace for domain-matched profiles (0 upstream calls).
   if ((clientReq.qtype === TYPES.A || clientReq.qtype === TYPES.AAAA) && activeProfiles.length > 0) {
     const domainProfile = matchDomainProfiles(clientReq.qname, activeProfiles);
@@ -412,6 +445,12 @@ export async function resolveWithProfiles(
           directBytes.push(parsedBytes);
         }
         if (allDirect && directBytes.length > 0) {
+          if (clientReq.qtype === TYPES.A && domainProfile.ech) {
+            // Yield microtask so a concurrent HTTPS(65) query registers its cold ECH fetch first,
+            // then synchronize with any in-flight ECH fetch to stay inside Chromium's 50ms window.
+            await Promise.resolve();
+            await waitForInFlightEch(domainProfile.ech);
+          }
           const deduped = deduplicateBytes(directBytes);
           return {
             wire: buildIpResponseWire(
