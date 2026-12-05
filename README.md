@@ -41,127 +41,158 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 
 ## 工作原理与技术架构
 
-### 1. 整体请求处理流水线
+### 1. 单次请求在 Cloudflare 边缘的完整处理流程图
 
-从入口路由伪装、预阶段零查询快速合成、第一阶段双路上游竞速、第二阶段 `ServiceProfile` 分流与动态 ECH 注入，到最终无状态隐私清洗与块填充出口的完整生命周期如下：
+下面按严格的时间顺序，展示**同一个客户端请求**从抵达 Cloudflare 边缘节点、进入 `Worker.fetch`，历经六道处理关卡，直至边缘节点向客户端发回 HTTP 响应的完整闭环：
 
 ```mermaid
 flowchart TD
-  Client(["客户端 DoH 请求 (Wire / DNS-JSON)"])
+  ReqIn(["客户端发出请求 → 抵达 Cloudflare 边缘节点 (TLS 终结, 注入 CF-Connecting-IP 与 cf.country)"])
+  WorkerFetch["进入 Worker.fetch(request, env, ctx)"]
+  ReqIn --> WorkerFetch
 
-  subgraph SubIngress["1. 入口路由与抗探测伪装 (Ingress & Camouflage)"]
-    IngressRouter{"路径与入口校验 (ENTRANCE)"}
-    DecoyResp(["静态 HTML 伪装页 200 / 无差别 404 / 最小健康检查"])
-    DohParse["RFC 8484 解析与内容协商 (GET / HEAD / POST / OPTIONS / dns-json)"]
-    IngressRouter -->|"GET / 伪装或非入口路径"| DecoyResp
-    IngressRouter -->|"命中合法 DoH 端点"| DohParse
+  subgraph Gate1["关卡 1: 入口路由与抗探测分流 (src/index.ts)"]
+    RouteCheck{"校验 ENTRANCE 与请求路径"}
+    ReplyDecoy(["边缘直接回复: 200 OK 静态 HTML 伪装页"])
+    ReplyHealth(["边缘直接回复: 健康检查 JSON (非 GET/HEAD 回复 405)"])
+    Reply404(["边缘直接回复: 404 静态页"])
+    ReplyCors(["边缘直接回复: 204 No Content (CORS 预检)"])
+    RouteCheck -->|"GET 或 HEAD 根路径 (已配 ENTRANCE)"| ReplyDecoy
+    RouteCheck -->|"命中 health 路径"| ReplyHealth
+    RouteCheck -->|"非合法 DoH 入口路径"| Reply404
+    RouteCheck -->|"OPTIONS 预检请求"| ReplyCors
   end
 
-  subgraph SubPre["2. 预阶段快速路径 (Pre-Stage-1 Fast Path, 0 第一阶段上游查询)"]
-    PreCheck{"命中预阶段快速路径?"}
-    FastBlock["域名 AAAA blockIpv6: 直接合成空 NOERROR (TTL 60s)"]
-    FastHttps["HTTPS(65) 命中域名或 L1 / probeInFlight / L2: 直接合成无 CNAME ECH 记录"]
-    FastStatic["域名纯 IP static replace: syncColdEchForAddress 同步 + 合成静态 IP"]
-    PreCheck -->|"命中 AAAA 屏蔽"| FastBlock
-    PreCheck -->|"命中 HTTPS 快速合成"| FastHttps
-    PreCheck -->|"命中纯静态 A / AAAA"| FastStatic
+  subgraph Gate2["关卡 2: DoH 请求解析与本地协议守卫 (0 上游查询)"]
+    ParseDoh{"parseClientDohRequest: 解析 POST Wire / GET 或 HEAD ?dns= / dns-json"}
+    ReplyHttpErr(["边缘直接回复: HTTP 400 / 405 / 406 / 408 / 413 / 414 / 415"])
+    ProtoGuard{"本地协议守卫校验"}
+    GuardWire["本地生成标准 DNS 报文 (BADVERS=16 / NOTIMP=4 / REFUSED=5 / NXDOMAIN=3)"]
+    ParseDoh -->|"HTTP 方法或格式非法"| ReplyHttpErr
+    ParseDoh -->|"合法单问题 DNS 查询"| ProtoGuard
+    ProtoGuard -->|"EDNS 非 0 / OPCODE 非 0 / 非 IN 类 / Canary 域"| GuardWire
   end
 
-  subgraph SubStage1["3. 第一阶段双路竞速与归属共享 (Stage 1 Dual-Path Scheduler)"]
-    PrepEdns["prepareQuery: 注入 EDNS(0) UDP 4096 + 公网 ECS (/24, /56, 尊重 /0)"]
-    DualRace["queryDualPath: 最多 2 路并发 (60ms ECS 保护窗 + 败者立即 AbortController)"]
-    BogonFilter["安全过滤: 全量 RFC 6890 保留网段拦截 + TC=1 截断丢弃"]
-    WriteIpCache["A / AAAA 归属落盘: 唤醒 probeInFlight 并写入 L1 Map + L2 caches.default"]
-    PrepEdns --> DualRace --> BogonFilter
-    BogonFilter -->|"A / AAAA 正向记录"| WriteIpCache
+  subgraph Gate3["关卡 3: 预阶段边缘快速短路 (Pre-Stage-1, 0 第一阶段上游查询)"]
+    PreCheck{"按 cf.country 筛选激活 ServiceProfile, 检查预阶段短路"}
+    PreBlock["合成空 NOERROR 报文 (TTL 60s)"]
+    PreHttpsFetch["读取 L1/L2 或单飞拉取 ECHConfigList"]
+    PreHttpsBuild["WASM 直接合成无 CNAME 带 ECH 的 HTTPS 报文"]
+    PreStaticSync["A 配有 ECH 时经 syncColdEchForAddress 对齐冷启动时序"]
+    PreStaticBuild["WASM 直接合成优选静态 IP 报文"]
+    PreDone["预阶段合成报文就绪"]
+    PreCheck -->|"AAAA 命中域名 blockIpv6"| PreBlock
+    PreCheck -->|"HTTPS(65) 命中域名或 L1/probeInFlight/L2 归属"| PreHttpsFetch
+    PreCheck -->|"A / AAAA 命中域名纯静态 replace"| PreStaticSync
+    PreHttpsFetch --> PreHttpsBuild
+    PreStaticSync --> PreStaticBuild
+    PreBlock --> PreDone
+    PreHttpsBuild --> PreDone
+    PreStaticBuild --> PreDone
   end
 
-  CacheStore[("两级边缘缓存 (L1 Isolate Map + L2 caches.default)")]
-
-  subgraph SubStage2["4. 第二阶段 ServiceProfile 分流与动态 ECH (Stage 2 Policy & ECH)"]
-    Stage2Https["applyHttpsEchPolicy: 域名规则 / Stage-1 ipv4hint 与 ipv6hint / 缓存 A 探测"]
-    EchEngine["getEchConfig: dns 或 tls-probe 获取 (10m 新鲜 / 1h waitUntil SWR)"]
-    InjectEch["injectHttpsEch: 注入 ECHConfigList 并执行 stripCname / stripHints 对齐"]
-    Stage2Addr{"匹配域名或 O(log N) CompiledCidrs?"}
-    AddrPolicy["地址策略: blockIpv6 / preferred 海外优选 / static (prepend, merge-cidr, replace)"]
-    ColdSync["syncColdEchForAddress: 协调冷启动时序, 守护 Chromium 50ms 窗口"]
-    Stage2Https --> EchEngine --> InjectEch
-    Stage2Addr -->|"命中分流画像"| AddrPolicy --> ColdSync
+  subgraph Gate4["关卡 4: 第一阶段双路上游并发竞速 (prepareQuery + queryDualPath)"]
+    PrepWire["prepareQuery: WASM 剥离逐跳 EDNS, 注入 UDP 4096 + DO=1 与掩码 ECS (/24, /56, 尊重 /0)"]
+    RegProbe["若为 A 查询同步注册 probeInFlight 供同实例共享"]
+    DualRace["queryDualPath: 最多 2 路并发竞速 (ECS 路 60ms 保护窗 + 无 ECS 兜底路, DoH / DoT / TCP)"]
+    EvalStage1{"校验响应并立即 abort 败者 (拦截全量 RFC 6890 保留网段与 TC=1 截断)"}
+    SfWire["构造 SERVFAIL(2) + EDE(17/22) 报文"]
+    ShareIp["唤醒 probeInFlight, 写入 L1 Map 并经 ctx.waitUntil 异步写入同机房 L2 caches.default"]
+    PrepWire --> RegProbe
+    RegProbe --> DualRace
+    DualRace --> EvalStage1
+    EvalStage1 -->|"双路均失败或被拦截"| SfWire
+    EvalStage1 -->|"正向 A / AAAA 应答"| ShareIp
   end
 
-  subgraph SubEgress["5. 无状态隐私清洗与双层填充出口 (Stateless Egress)"]
-    Sanitize["sanitizeDohResponseWire: 单遍剥离逐跳 EDNS / 未请求 ECS / DO=0 签名"]
-    Padding["468B 块对齐填充: 有 OPT 走 EDNS Option 12, 无 OPT 与 JSON 走 X-Padding"]
-    EgressResp(["HTTP 200 响应 (Cache-Control: private, max-age=minTtl)"])
-    Sanitize --> Padding --> EgressResp
+  subgraph Gate5["关卡 5: 第二阶段按记录类型改写与动态 ECH (Stage 2)"]
+    Stage2Route{"按查询记录类型分流"}
+    PassWire["原样保留第一阶段应答报文"]
+    HttpsMatch["依次匹配: 域名规则 → WASM 扫描 ipv4/v6hint → L1/L2 缓存或单飞 A 探测"]
+    HttpsInject["读取 L1/L2 ECHConfigList (10m 新鲜 / 1h ctx.waitUntil SWR), WASM 注入或合成 ECH (stripCname / stripHints)"]
+    AddrMatch["匹配域名规则或二分查找 CompiledCidrs (未命中则原样透传)"]
+    AddrRewrite["命中执行 blockIpv6 / preferred 海外双路优选 / static (prepend, merge-cidr, replace) + syncColdEchForAddress"]
+    Stage2Done["第二阶段处理完成"]
+    Stage2Route -->|"MX / TXT / NS / CAA 等或负缓存"| PassWire
+    Stage2Route -->|"HTTPS(65) 正向应答"| HttpsMatch
+    Stage2Route -->|"A / AAAA 正向应答"| AddrMatch
+    HttpsMatch --> HttpsInject
+    AddrMatch --> AddrRewrite
+    PassWire --> Stage2Done
+    HttpsInject --> Stage2Done
+    AddrRewrite --> Stage2Done
   end
 
-  Client --> IngressRouter
-  DohParse --> PreCheck
-  PreCheck -->|"需向上游解析"| PrepEdns
-  WriteIpCache -.->|"写入域名 IP"| CacheStore
-  CacheStore -.->|"共享 IP 归属与 ECHConfigList"| FastHttps
-  CacheStore -.->|"L1 / L2 命中与 waitUntil 回写"| EchEngine
-  BogonFilter -->|"HTTPS(65) 回退路径"| Stage2Https
-  BogonFilter -->|"其他记录类型"| Sanitize
-  WriteIpCache --> Stage2Addr
-  Stage2Addr -->|"未命中画像"| Sanitize
-  FastBlock --> Sanitize
-  FastHttps --> Sanitize
-  FastStatic --> Sanitize
-  InjectEch --> Sanitize
-  ColdSync --> Sanitize
+  subgraph Gate6["关卡 6: 边缘无状态清洗、468B 块填充与回复客户端 (createFinalDohResponse)"]
+    Sanitize["WASM sanitizeDohResponseWire: 对齐 ID, 剥离逐跳 EDNS 与非回显 ECS, DO=0 剥离未请求签名, 提取最小 TTL"]
+    CacheHdr["设置响应头: Cache-Control: private, max-age=minTtl (错误或零 TTL 为 private, no-store) + Vary: Accept"]
+    BlockPad["468B 抗指纹对齐: 带 OPT Wire 注入 EDNS Option 12，无 OPT Wire 或 toDnsJson 附加 X-Padding，HEAD 清空包体保留长度"]
+    Sanitize --> CacheHdr
+    CacheHdr --> BlockPad
+  end
+
+  RespOut(["Cloudflare 边缘节点向客户端发出 HTTP 响应 (完成本次请求闭环)"])
+
+  WorkerFetch --> RouteCheck
+  RouteCheck -->|"合法 DoH 查询请求"| ParseDoh
+  ProtoGuard -->|"通过协议校验"| PreCheck
+  PreCheck -->|"未短路, 进入第一阶段"| PrepWire
+  EvalStage1 -->|"正向 HTTPS / 其他类型或负缓存"| Stage2Route
+  ShareIp --> Stage2Route
+  GuardWire --> Sanitize
+  PreDone --> Sanitize
+  SfWire --> Sanitize
+  Stage2Done --> Sanitize
+  BlockPad --> RespOut
 ```
 
-### 2. 并发 `A` + `HTTPS(65)` 跨查询共享与两级边缘缓存时序
+### 2. 单次 DoH 请求在边缘节点内部的交互时序
 
-当 Chromium 浏览器并发发出 `AAAA`、`A` 与 `HTTPS(65)` 查询时，Worker 通过共享 `probeInFlight`、`L1 Isolate Map` 与同机房跨实例 `L2 caches.default` 消除串行二次探测，并通过 `syncColdEchForAddress` 确保冷启动期 `A` 与 `HTTPS(65)` 始终在 Chromium `50ms` `HttpsSvcbExtraTime` 截止窗口内协同返回：
+从单个请求视角看，请求到达 Cloudflare 边缘 Worker 后在 **Rust WASM 协议引擎**、**两级边缘缓存（`L1 Map` + `L2 caches.default`）** 与 **双路上游 / TLS 探测器** 之间的完整内部调用与返回链路如下：
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant C as Chromium 客户端
-  participant W as SuperDoH Worker
-  participant Cache as 两级缓存 (L1 Map 与 L2 caches.default)
-  participant Up as 双路上游与 TLS 探测器
+  participant Client as 客户端
+  participant Edge as Cloudflare 边缘 Worker
+  participant Wasm as Rust WASM 引擎
+  participant Cache as 边缘两级缓存 L1 与 L2
+  participant Upstream as 双路上游 DoH/DoT 与探测器
 
-  Note over C,Up: 阶段一 冷启动并发解析 (零冗余 A 二次探测 + 50ms 窗口同步)
-  par 并发 AAAA 查询
-    C->>W: 查询 AAAA (example.cdn.tld)
-  and 并发 A 查询
-    C->>W: 查询 A (立即注册 probeInFlight)
-  and 并发 HTTPS(65) 查询
-    C->>W: 查询 HTTPS(65) (经 lookupCachedOrInFlightDomainIps 共享等待)
+  Client->>Edge: 发送 DoH 请求 (POST Wire / GET ?dns= / dns-json)
+  Edge->>Edge: 校验 ENTRANCE 路由并提取 CF-Connecting-IP 与 cf.country
+  Edge->>Wasm: parseDohRequest 解析查询并执行协议守卫校验
+  Wasm-->>Edge: 返回标准化查询 Wire 与元信息
+
+  alt 命中预阶段短路与 L1 或 L2 caches.default 热缓存 (0 上游网络请求)
+    Edge->>Cache: 读取域名归属 IP 与 ECHConfigList (L1 命中或 L2 自动回填 L1)
+    Cache-->>Edge: 单毫秒级返回缓存数据
+    Edge->>Wasm: 直接合成优选 IP 报文或带 ECH 的无 CNAME HTTPS 报文
+    Wasm-->>Edge: 返回合成 DNS 线格式应答
+    opt ECHConfigList 处于 10m 至 1h 陈旧可用窗口
+      Edge->>Upstream: ctx.waitUntil 异步单飞刷新并回写 L1 与 L2 caches.default
+    end
+  else 需向上游解析 (第一阶段双路竞速 + 第二阶段策略改写)
+    Edge->>Wasm: prepareQuery 剥离逐跳选项并注入 EDNS0 UDP 4096 与掩码 ECS
+    Wasm-->>Edge: 返回待转发查询报文 (A 查询同步注册 probeInFlight)
+    Edge->>Upstream: queryDualPath 双路并发竞速 (ECS 路 60ms 保护窗 + 无 ECS 兜底路)
+    Upstream-->>Edge: 首个合法非黑名单应答胜出并立即 AbortController 取消败者
+    opt 第一阶段返回正向 A 或 AAAA 应答
+      Edge->>Cache: 唤醒 probeInFlight, 写入 L1 Map 并经 ctx.waitUntil 写 L2 caches.default
+    end
+    opt 第二阶段命中 ServiceProfile 分流或动态 ECH 策略
+      Edge->>Cache: 读取 L1 或 L2 缓存中的 ECHConfigList 或探测 IP
+      Edge->>Upstream: 缓存未命中时执行海外双路优选查询或单飞拉取 ECHConfigList
+      Upstream-->>Edge: 返回优选 IP 或实时 ECHConfigList (同步写入 L1 与 L2)
+      Edge->>Wasm: 重写优选地址或单遍注入 ECH (stripCname 与 stripHints)
+      Wasm-->>Edge: 返回策略改写后的 DNS 线格式应答
+    end
   end
 
-  W->>Up: A 第一阶段 queryDualPath (60ms ECS 保护窗 + 双路竞速)
-  Up-->>W: 返回第一阶段 A 应答 IP
-  W->>Cache: 唤醒 probeInFlight 并写入域名 IP (L1 Map + L2 caches.default)
-  Cache-->>W: HTTPS(65) 直接获知归属并命中 ServiceProfile (0 二次探测)
-
-  W-->>C: AAAA 命中 blockIpv6 合成空 NOERROR (TTL 60s)
-
-  par HTTPS(65) 冷启动拉取 ECH
-    W->>Up: getEchConfig 单飞获取 (dns 查询或 tls-probe 握手)
-  and A 应答冷启动同步等待
-    W->>W: 地址策略改写后经 syncColdEchForAddress 等待在途 ECH
-  end
-
-  Up-->>W: 返回实时 ECHConfigList
-  W->>Cache: 写入 ECHConfigList (L1 Map + L2 caches.default, 10m 新鲜 / 1h SWR)
-
-  W-->>C: 返回改写后 A 应答 (展平 CNAME, 468B 块填充)
-  W-->>C: 紧随返回合成 HTTPS(65) (注入 ECH + stripCname, 处于 50ms 窗口内)
-  Note over C: canonical_name 对齐且未超 50ms, 建立 TLS 1.3 ECH 连接
-
-  Note over C,Up: 阶段二 同机房跨实例热命中与陈旧期后台刷新
-  C->>W: 后续请求或同 PoP 新 Isolate 并发查询 A + HTTPS(65)
-  W->>Cache: 查询 L1 Map 或同机房 L2 caches.default (自动回填 L1)
-  Cache-->>W: 单毫秒级命中域名归属与 ECHConfigList (0 上游探测)
-  W-->>C: 零阻塞返回合成 HTTPS(65) 与改写 A 应答
-  opt 处于 10m 至 1h 陈旧窗口 (Stale-While-Revalidate)
-    W->>Up: ctx.waitUntil 异步单飞刷新 ECHConfigList 并回写 L1 与 L2
-  end
+  Edge->>Wasm: sanitizeDohResponseWire 单遍隐私清洗 + 对齐 ID + 提取最小 TTL
+  Wasm-->>Edge: 返回清洗后报文 (带 OPT Wire 同步完成 468B EDNS Option 12 填充)
+  Edge->>Edge: 无 OPT 或 dns-json 附加 468B X-Padding 并设置 private, max-age 缓存头
+  Edge-->>Client: 返回 HTTP 200 DoH 响应 (完成单次请求闭环)
 ```
 
 ## 快速开始
