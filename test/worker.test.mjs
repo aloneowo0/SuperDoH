@@ -234,7 +234,6 @@ before(async () => {
       },
     };
 
-    const defaultWrapperEntryPath = path.join(tmpDir, 'worker-default-entry.ts');
     const defaultBundlePath = path.join(tmpDir, 'worker-default.js');
     const testCfgEntryPath = path.join(tmpDir, 'worker-testcfg-entry.ts');
     const testCfgBundlePath = path.join(tmpDir, 'worker-testcfg.js');
@@ -244,87 +243,9 @@ before(async () => {
     const nodeBarrelBundlePath = path.join(tmpDir, 'node-barrel.mjs');
 
     const srcFsPath = (rel) => path.join(REPO_ROOT, 'src', rel).replaceAll('\\', '/');
-    const tcpFsPath = path
-      .join(REPO_ROOT, 'packages/dns/dist/tcp.js')
-      .replaceAll('\\', '/');
     const supportFsPath = path
       .join(REPO_ROOT, 'packages/ech-probe/test/support.mjs')
       .replaceAll('\\', '/');
-
-    // Default Worker wrapper: bridges DEFAULT_CONFIG's DoT sockets (`tls://dns.google:853`,
-    // `tls://dns.quad9.net:853`) over real @superdoh/dns/tcp length-prefixed streams inside workerd
-    // into Miniflare's outboundService fetch handler for deterministic offline testing.
-    fs.writeFileSync(
-      defaultWrapperEntryPath,
-      `import defaultWorker from ${JSON.stringify(srcFsPath('index.ts'))};
-import { createTcpFramer, frameTcpMessage } from ${JSON.stringify(tcpFsPath)};
-import type { ConnectFn } from '@superdoh/ech-probe';
-import type { Env } from ${JSON.stringify(srcFsPath('types.ts'))};
-
-const mockDotConnect: ConnectFn = (target, options) => {
-  if (options?.secureTransport !== 'on') {
-    throw new Error('Expected secureTransport="on" for default DoT upstreams');
-  }
-  const framer = createTcpFramer();
-  let readableCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
-  let closed = false;
-  const readable = new ReadableStream<Uint8Array>({
-    start(ctrl) {
-      readableCtrl = ctrl;
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    async write(chunk) {
-      if (closed) return;
-      const messages = framer.push(chunk);
-      for (const queryWire of messages) {
-        const res = await fetch(\`https://\${target.hostname}/dns-query\`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/dns-message' },
-          body: queryWire,
-        });
-        if (closed) return;
-        if (res.status !== 200) {
-          try { readableCtrl?.error(new Error('Upstream HTTP ' + res.status)); } catch {}
-          return;
-        }
-        const respBytes = new Uint8Array(await res.arrayBuffer());
-        if (closed) return;
-        if (respBytes.byteLength < 12 || respBytes.byteLength > 65535) {
-          // Simulate invalid/oversized raw wire rejection
-          try { readableCtrl?.close(); } catch {}
-          return;
-        }
-        readableCtrl?.enqueue(frameTcpMessage(respBytes));
-        readableCtrl?.close();
-      }
-    },
-  });
-  return {
-    opened: Promise.resolve(),
-    closed: Promise.resolve(),
-    readable,
-    writable,
-    close() {
-      closed = true;
-      try { readableCtrl?.close(); } catch {}
-      return Promise.resolve();
-    },
-  };
-};
-
-export default {
-  fetch(request: Request, env?: Env, ctx?: ExecutionContext) {
-    return defaultWorker.fetch(
-      request,
-      { ...env, __DNS_CONNECT__: env?.__DNS_CONNECT__ ?? mockDotConnect },
-      ctx,
-    );
-  },
-};
-`,
-      'utf8',
-    );
 
     // Test Worker config: deterministic mock upstreams (domestic + foreign ECS + foreign non-ECS)
     // and test-friendly timeouts while reusing real DEFAULT_CONFIG profiles & blockedCidrs.
@@ -486,7 +407,7 @@ export * from ${JSON.stringify(srcFsPath('profile.ts'))};
     await Promise.all([
       esbuild.build({
         absWorkingDir: REPO_ROOT,
-        entryPoints: [defaultWrapperEntryPath],
+        entryPoints: [path.join(REPO_ROOT, 'src/index.ts')],
         outfile: defaultBundlePath,
         bundle: true,
         format: 'esm',
@@ -657,7 +578,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(healthRes.headers.get('X-DoH-Request-ID'), null);
       const health = await healthRes.json();
       assert.equal(health.status, 'ok');
-      assert.deepEqual(health.upstreams, ['google', 'quad9']);
+      assert.deepEqual(health.upstreams, ['google', 'opendns']);
       assert.deepEqual(health.profiles, ['cf-remap', 'meta', 'google', 'cf', 'cft', 'vrc']);
       assert.equal(health.echEnabled, true);
 

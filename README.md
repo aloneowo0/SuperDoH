@@ -10,7 +10,7 @@
   - 通过 `wrangler.jsonc` 原生 `observability`（`enabled: true`）进行请求观测，代码中仅在真实异常或降级路径输出精简 `console.warn` / `console.error`，不分配逐请求日志对象。
 - **统一多传输双路上游调度器（`src/upstream.ts`）**：
   - 全项目唯一的上游 DNS 传输调度原语（`queryDualPath`），原生支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`，默认端口 `853`）** 与 **DNS-over-TCP（`tcp://`，默认端口 `53`）**，流式传输底层基于 `@superdoh/dns/tcp`（RFC 1035 双字节长度前缀分片/粘包状态机）与 `cloudflare:sockets` 实现。
-  - 每次查询默认最多并发 **2 路**，内置默认采用 DoT 双上游（主力支持 ECS 的 `google` `tls://dns.google:853` + 无 ECS 兜底 `quad9` `tls://dns.quad9.net:853`），保留起始 `ecsProtectMs`（默认 `180ms`，适配 DoT 握手 + GeoDNS 往返）ECS 保护窗：窗口期内 `google` 正向应答零延迟立即胜出，暂存 `quad9` 早期正向应答并在 `google` 异常或超时后立即放行。任一路径确定胜出或超时后，立即同步 `abort()` 另一在途请求（关闭未完成套接字或释放 DoH 响应流 `cancelDnsResponseBody`），全程单次有界读取（上限 65,535 字节），不使用 `Response.clone()`。
+  - 每次查询默认最多并发 **2 路**，内置默认采用 DoH 双上游（主力支持 ECS 的 `google` `https://dns.google/dns-query` + 无 ECS 兜底 `opendns` `https://dns.opendns.com/dns-query`，兼容 Workers 出站 HTTP/1.1 Keep-Alive 连接池复用），保留起始 `ecsProtectMs`（默认 `60ms`）ECS 保护窗：窗口期内 `google` 正向应答零延迟立即胜出，暂存 `opendns` 早期正向应答并在 `google` 异常或超时后立即放行。任一路径确定胜出或超时后，立即同步 `abort()` 另一在途请求（释放 DoH 响应流 `cancelDnsResponseBody` 或关闭未完成套接字），全程单次有界读取（上限 65,535 字节），不使用 `Response.clone()`。
 - **声明式 `ServiceProfile` 分流引擎（`src/config.ts`、`src/profile.ts`）**：
   - 核心引擎无硬编码服务商分支，所有分流、地址改写与 ECH 行为均由 `SERVICE_PROFILES` 声明式驱动，并在客户端 `request.cf.country` 命中 `regions`（默认 `['CN']`，可设为 `['*']` 全局生效）时激活：
     - `match`：支持域名精确/后缀匹配（`domains`）与预编译 `O(log N)` 合并区间 CIDR 匹配（`cidrs`）。
