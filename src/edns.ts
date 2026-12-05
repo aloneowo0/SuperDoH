@@ -1,13 +1,11 @@
 import {
-  buildErrorResponse,
-  buildIpResponse,
-  encodeMessage,
-  extractIps,
-  matchResponse,
-  prepareQueryWire,
+  encode,
+  inspect,
+  query,
+  reply,
+  type DnsPacketView,
   type ExtractedIp,
   type ParsedMessage,
-  type Validation,
 } from '@superdoh/dns';
 import { matchCompiledBytes } from './cidr.js';
 import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './config.js';
@@ -45,7 +43,7 @@ export function prepareQuery(
   ecsPrefix6: number = ECS_PREFIX6,
 ): Uint8Array {
   try {
-    return prepareQueryWire(clientWire, {
+    return query.prepare(clientWire, {
       clientIp: clientIP,
       ipv4Prefix: ecsPrefix4,
       ipv6Prefix: ecsPrefix6,
@@ -62,9 +60,9 @@ export function evaluateUpstreamResponse(
   queryWire: Uint8Array,
   blockedCidrs: CompiledCidrs = BLOCKED_CIDRS,
 ): EvaluatedUpstreamResponse {
-  let validation: Validation;
+  let pkt: DnsPacketView;
   try {
-    validation = matchResponse(responseWire, queryWire);
+    pkt = inspect(responseWire, queryWire);
   } catch {
     return {
       passed: false,
@@ -77,8 +75,8 @@ export function evaluateUpstreamResponse(
   }
 
   if (
-    !validation.is_response ||
-    validation.question_count !== 1 ||
+    !pkt.isResponse ||
+    pkt.questionCount !== 1 ||
     responseWire.byteLength < 12 ||
     (responseWire[2]! & 0x78) !== 0 ||
     !isFirstQuestionClassIn(queryWire)
@@ -93,8 +91,8 @@ export function evaluateUpstreamResponse(
     };
   }
 
-  const rcode = validation.rcode;
-  const answerCount = validation.answer_count;
+  const rcode = pkt.rcode;
+  const answerCount = pkt.answerCount;
 
   let classification: 'positive' | 'negative';
   if (rcode === 0 && answerCount > 0) {
@@ -115,7 +113,7 @@ export function evaluateUpstreamResponse(
   let ips: ExtractedIp[] = [];
   if (answerCount > 0) {
     try {
-      ips = extractIps(responseWire);
+      ips = [...pkt.ips];
     } catch {
       return {
         passed: false,
@@ -159,9 +157,8 @@ export function buildServfailWire(
   clientHadOpt: boolean = false,
 ): Uint8Array {
   const sourceWire =
-    clientWire ?? (clientQuery !== null ? encodeMessage(clientQuery) : new Uint8Array(0));
-  return buildErrorResponse(sourceWire, {
-    rcode: 2,
+    clientWire ?? (clientQuery !== null ? encode(clientQuery) : new Uint8Array(0));
+  return reply.servfail(sourceWire, {
     ...(edeCode > 0 && clientHadOpt
       ? { edeCode, ...(edeText ? { edeText } : {}) }
       : {}),
@@ -177,6 +174,5 @@ export function buildIpResponseWire(
   ttl: number,
   rcode: number = 0,
 ): Uint8Array {
-  const rawQuery = queryOrWire instanceof Uint8Array ? queryOrWire : encodeMessage(queryOrWire);
-  return buildIpResponse(rawQuery, ipBytesList, { rtype, ttl, rcode });
+  return reply.ips(queryOrWire, ipBytesList, { rtype, ttl, rcode });
 }

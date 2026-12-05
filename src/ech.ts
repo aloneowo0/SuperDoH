@@ -3,8 +3,8 @@
  * backed by `@superdoh/dns/ech` native `wire -> wire` WASM operations and `@superdoh/ech-probe`.
  */
 
-import { TYPES, buildQuery, normalizeDomainName, type ParsedMessage } from '@superdoh/dns';
-import { inspectHttpsWire, parseEchConfigList, rewriteHttpsEchWire } from '@superdoh/dns/ech';
+import { TYPES, normalizeDomainName, query, type ParsedMessage } from '@superdoh/dns';
+import { inspectHttps, parseEchConfigList, rewriteHttpsEch } from '@superdoh/dns/ech';
 import { probeEch, probeWithConnect } from '@superdoh/ech-probe';
 import { queryDualPath } from './upstream.js';
 import type { CachedEchConfig, EchPolicy, Env, WorkerConfig } from './types.js';
@@ -60,7 +60,7 @@ async function refreshDnsEch(
   gen: number,
 ): Promise<CachedEchConfig | null> {
   try {
-    const queryWire = buildQuery(policy.domain, TYPES.HTTPS, randomQueryId());
+    const queryWire = query(policy.domain, TYPES.HTTPS, { id: randomQueryId() });
     const res = await queryDualPath(queryWire, config.upstreams, {
       timeoutMs: config.hardTimeoutMs,
       ecsProtectMs: config.ecsProtectMs,
@@ -69,7 +69,7 @@ async function refreshDnsEch(
       connectFn: env?.__DNS_CONNECT__,
       accept: (_evalRes, respWire) => {
         try {
-          return inspectHttpsWire(respWire).echConfigs.length > 0;
+          return inspectHttps(respWire).echConfigs.length > 0;
         } catch {
           return false;
         }
@@ -78,7 +78,7 @@ async function refreshDnsEch(
 
     if (!res.ok || res.classification !== 'positive') return null;
 
-    const summary = inspectHttpsWire(res.wire);
+    const summary = inspectHttps(res.wire);
     const base64 = summary.echConfigs[0];
     if (!base64) return null;
 
@@ -203,7 +203,7 @@ export function injectHttpsEch(
   echConfig: CachedEchConfig,
 ): InjectHttpsEchResult {
   try {
-    return rewriteHttpsEchWire(responseWire, clientWire, echConfig.base64, {
+    return rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
       alpn: echConfig.alpn,
       stripCname: policy.stripCname === true,
       ttl: 300,

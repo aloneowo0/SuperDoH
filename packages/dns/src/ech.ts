@@ -4,8 +4,29 @@
  */
 
 import { getWasm } from './binding.js';
-import { SVC_PARAMS, TYPES, getSvcParam, normalizeDomainName, setSvcParam } from './core.js';
-import type { Bytes, DnsMessage, DnsQuestion, DnsRecord, ServiceBinding } from './types.js';
+import {
+  SVC_PARAMS,
+  TYPES,
+  getSvcParam,
+  inspectHttpsWireInternal,
+  isDnsMessage,
+  normalizeDomainName,
+  parse,
+  setSvcParam,
+  toBytes,
+  toError,
+} from './core.js';
+import type {
+  Bytes,
+  DnsMessage,
+  DnsQuestion,
+  DnsRecord,
+  HttpsSummary,
+  ServiceBinding,
+} from './types.js';
+
+export type { HttpsSummary };
+export type HttpsWireSummary = HttpsSummary;
 
 /** RFC 9849 / draft-ietf-tls-esni-18 ECHConfig version identifier (`0xfe0d`). */
 export const ECH_VERSION_DRAFT_18 = 0xfe0d as const;
@@ -84,23 +105,6 @@ export interface ApplyHttpsEchResult {
   invalidatedRrsets: DnsQuestion[];
 }
 
-export interface HttpsWireSummary {
-  /** Full 12-bit RCODE (including extended OPT RCODE). */
-  rcode: number;
-  /** Total RR count in the Answer section. */
-  answerCount: number;
-  /** Number of ServiceMode (`priority > 0`) HTTPS records in the Answer section. */
-  serviceModeCount: number;
-  /** Distinct canonical Base64 ECHConfigList strings found in ServiceMode HTTPS answers. */
-  echConfigs: string[];
-  /** UTF-8 ALPN protocol IDs from the first ServiceMode HTTPS answer carrying ALPN. */
-  alpn: string[];
-  /** Raw 4-byte IPv4 hint octets across ServiceMode HTTPS answers. */
-  ipv4Hints: Uint8Array[];
-  /** Raw 16-byte IPv6 hint octets across ServiceMode HTTPS answers. */
-  ipv6Hints: Uint8Array[];
-}
-
 export interface RewriteHttpsEchOptions {
   /** Fallback ALPN list injected when synthesizing or when an HTTPS answer lacks ALPN. */
   alpn?: readonly string[] | undefined;
@@ -142,26 +146,6 @@ interface RawParsedEchDto {
   >;
 }
 
-function toBytesView(input: Bytes): Uint8Array {
-  if (input instanceof Uint8Array) return input;
-  if (input instanceof ArrayBuffer) return new Uint8Array(input);
-  if (ArrayBuffer.isView(input)) {
-    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  }
-  if (Array.isArray(input)) {
-    const out = new Uint8Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const byte = input[i];
-      if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 255) {
-        throw new TypeError('Invalid byte array element.');
-      }
-      out[i] = byte;
-    }
-    return out;
-  }
-  throw new TypeError('Expected a Base64 string, ArrayBuffer, ArrayBufferView, or byte array.');
-}
-
 function mapWasmEchError(error: unknown): EchConfigError {
   const raw = error instanceof Error ? error.message : String(error);
   if (raw.startsWith('INVALID_BASE64:')) {
@@ -189,7 +173,12 @@ export function parseEchConfigList(input: string | Bytes): ParsedEchConfigList {
       throw mapWasmEchError(error);
     }
   } else {
-    const view = toBytesView(input);
+    let view: Uint8Array;
+    try {
+      view = toBytes(input);
+    } catch (error) {
+      throw new TypeError(error instanceof Error ? error.message : String(error));
+    }
     try {
       jsonStr = getWasm().parseEchConfigListBytesJson(view);
     } catch (error) {
@@ -232,32 +221,8 @@ export function parseEchConfigList(input: string | Bytes): ParsedEchConfigList {
  * extracts full 12-bit RCODE, ServiceMode record count, distinct Base64 ECH configs,
  * ALPN strings, and raw `ipv4hint` / `ipv6hint` byte arrays directly in WASM.
  */
-export function inspectHttpsWire(responseWire: Bytes): HttpsWireSummary {
-  const raw = toBytesView(responseWire);
-  let jsonStr: string;
-  try {
-    jsonStr = getWasm().inspectHttpsWireJson(raw);
-  } catch (error) {
-    throw error instanceof Error ? error : new Error(String(error));
-  }
-  const dto = JSON.parse(jsonStr) as {
-    rcode: number;
-    answerCount: number;
-    serviceModeCount: number;
-    echConfigs: string[];
-    alpn: string[];
-    ipv4Hints: number[][];
-    ipv6Hints: number[][];
-  };
-  return {
-    rcode: dto.rcode,
-    answerCount: dto.answerCount,
-    serviceModeCount: dto.serviceModeCount,
-    echConfigs: dto.echConfigs,
-    alpn: dto.alpn,
-    ipv4Hints: dto.ipv4Hints.map((b) => Uint8Array.from(b)),
-    ipv6Hints: dto.ipv6Hints.map((b) => Uint8Array.from(b)),
-  };
+export function inspectHttps(responseWire: Bytes): HttpsSummary {
+  return inspectHttpsWireInternal(responseWire);
 }
 
 /**
@@ -266,14 +231,14 @@ export function inspectHttpsWire(responseWire: Bytes): HttpsWireSummary {
  * a clean ServiceMode record when none exist, clearing `TC`/`AD`, stripping `TSIG`/`SIG(0)`,
  * and selectively stripping covered `HTTPS` `RRSIG`s with `StaticCompressor` name compression.
  */
-export function rewriteHttpsEchWire(
+export function rewriteHttpsEch(
   responseWire: Bytes,
   queryWire: Bytes,
   echConfig: string | Bytes,
   options: RewriteHttpsEchOptions = {},
 ): RewriteHttpsEchResult {
-  const rawResp = toBytesView(responseWire);
-  const rawQuery = toBytesView(queryWire);
+  const rawResp = toBytes(responseWire);
+  const rawQuery = toBytes(queryWire);
   const echBytes =
     typeof echConfig === 'string'
       ? (() => {
@@ -283,7 +248,7 @@ export function rewriteHttpsEchWire(
             throw mapWasmEchError(error);
           }
         })()
-      : toBytesView(echConfig);
+      : parseEchConfigList(echConfig).bytes;
   const alpnJson = JSON.stringify(options.alpn ?? []);
   const stripCname = options.stripCname === true;
   const ttl = options.ttl ?? 300;
@@ -299,7 +264,7 @@ export function rewriteHttpsEchWire(
       ttl >>> 0,
     );
   } catch (error) {
-    throw error instanceof Error ? error : new Error(String(error));
+    throw toError(error);
   }
 
   const dto = JSON.parse(jsonStr) as {
@@ -352,27 +317,33 @@ export function setHttpsEch<T extends DnsRecord>(record: T, echConfig: string | 
 }
 
 /**
- * Extract distinct ECH configurations from ServiceMode HTTPS records in `message.answers`.
+ * Extract distinct ECH configurations from DNS wire bytes or `message.answers`.
  * Returns canonical Base64 strings by default, or `ParsedEchConfigList[]` when `{ parse: true }`.
  */
 export function extractHttpsEch(
-  message: DnsMessage,
+  input: Bytes | DnsMessage,
   options?: { name?: string | undefined; parse?: false | undefined } | undefined,
 ): string[];
 export function extractHttpsEch(
-  message: DnsMessage,
+  input: Bytes | DnsMessage,
   options: { name?: string | undefined; parse: true },
 ): ParsedEchConfigList[];
 export function extractHttpsEch(
-  message: DnsMessage,
+  input: Bytes | DnsMessage,
   options?: ExtractHttpsEchOptions | undefined,
 ): string[] | ParsedEchConfigList[];
 export function extractHttpsEch(
-  message: DnsMessage,
+  input: Bytes | DnsMessage,
   options?: ExtractHttpsEchOptions | undefined,
 ): string[] | ParsedEchConfigList[] {
-  const targetName = options?.name !== undefined ? normalizeDomainName(options.name) : undefined;
   const shouldParse = options?.parse === true;
+  if (!isDnsMessage(input) && options?.name === undefined) {
+    const configs = inspectHttpsWireInternal(input).echConfigs;
+    return shouldParse ? configs.map((c) => parseEchConfigList(c)) : configs;
+  }
+
+  const message = isDnsMessage(input) ? input : parse(input);
+  const targetName = options?.name !== undefined ? normalizeDomainName(options.name) : undefined;
   const seen = new Set<string>();
   const base64List: string[] = [];
   const parsedList: ParsedEchConfigList[] = [];
@@ -438,3 +409,15 @@ export function applyHttpsEch(
 
   return { changed, invalidatedRrsets };
 }
+
+/** Cohesive RFC 9849 Encrypted Client Hello (ECH) toolkit (`ech.*`). */
+export const ech = Object.freeze({
+  VERSION_DRAFT_18: ECH_VERSION_DRAFT_18,
+  parseConfigList: parseEchConfigList,
+  inspect: inspectHttps,
+  rewrite: rewriteHttpsEch,
+  get: getHttpsEch,
+  set: setHttpsEch,
+  extract: extractHttpsEch,
+  apply: applyHttpsEch,
+});

@@ -1,5 +1,5 @@
 /**
- * Pure Sans-I/O RFC 8484 DNS-over-HTTPS (DoH) and DNS-JSON helpers.
+ * Pure Sans-I/O RFC 8484 DNS-over-HTTPS (DoH) and DNS-JSON helpers, plus high-level `serveDoh`.
  * Zero network I/O and zero Node-only APIs; relies solely on standard Web Fetch & Encoding APIs.
  */
 
@@ -7,13 +7,16 @@ import { getWasm } from './binding.js';
 import {
   FLAGS,
   TYPES,
-  buildQuery,
-  encodeResponse,
+  encode,
   getEdns,
+  isDnsMessage,
   normalizeDomainName,
-  parseMessage,
+  pad,
+  parse,
+  query,
   toDnsJson,
   typeCode,
+  typeName,
 } from './core.js';
 import type {
   DnsJson,
@@ -21,6 +24,7 @@ import type {
   DnsQuestion,
   EncodeOptions,
   ParsedMessage,
+  PrepareQueryOptions,
 } from './types.js';
 
 export { toDnsJson };
@@ -88,14 +92,14 @@ export interface CreateDohRequestOptions {
 export interface ParseDohRequestOptions {
   /** Maximum DNS query wire size in bytes (1..65535). Default 4096. */
   maxQueryBytes?: number | undefined;
-  /** Opt in to GET DNS-JSON (`?name=&type=&cd=`) requests. Default `false`. */
+  /** Opt in to GET DNS-JSON (`?name=&type=&cd=`) requests. Default `false` (`true` in `serveDoh`). */
   allowJson?: boolean | undefined;
   /**
    * When `true` (and `allowJson: true`), allow wire-format requests (`POST` or `GET ?dns=`)
    * carrying `Accept: application/dns-json` and report `format: 'json'` as the negotiated output format.
    */
   negotiateResponseFormat?: boolean | undefined;
-  /** Assign a random 16-bit DNS transaction ID to GET DNS-JSON queries instead of `0`. Default `false`. */
+  /** Assign a random 16-bit DNS transaction ID to GET DNS-JSON queries instead of `0`. Default `false` (`true` in `serveDoh`). */
   randomizeJsonId?: boolean | undefined;
   /** Optional `AbortSignal` to cancel streaming POST body reads. */
   signal?: AbortSignal | undefined;
@@ -129,12 +133,64 @@ export interface CreateDohResponseOptions {
 }
 
 export interface FinalizeResponseOptions {
-  /** Maximum serialized DNS response size in bytes (1..65535). Default 65535. */
+  /** Maximum serialized DNS response size in bytes (1..65535). Default `65535`. */
   maxResponseBytes?: number | undefined;
   /** Strip TSIG/SIG(0) authentication records before encoding. Default `true`. */
-  stripMessageAuthentication?: boolean | undefined;
+  stripAuth?: boolean | undefined;
   /** Specific RRsets modified after upstream receipt whose RRSIGs (and AD) must be invalidated. */
-  invalidateRrsets?: DnsQuestion[] | undefined;
+  invalidateRrsets?: readonly DnsQuestion[] | undefined;
+  /** Apply RFC 8467 EDNS(0) block padding in a single encode pass (`1..65535`). */
+  padBlockSize?: number | undefined;
+  /** Optional EDNS UDP payload size when `padBlockSize` creates or updates OPT. */
+  padUdpPayloadSize?: number | undefined;
+}
+
+export interface DohContext {
+  /** Incoming HTTP `Request`. */
+  readonly request: Request;
+  /** Validated DNS query wire bytes. */
+  readonly wire: Uint8Array;
+  /** Negotiated output format (`'wire'` or `'json'`). */
+  readonly format: DohFormat;
+  /** Parsed DNS query message. */
+  readonly query: ParsedMessage;
+  /** Normalized ASCII-lowercase question owner name (without trailing dot). */
+  readonly name: string;
+  /** Question numeric RR type code (e.g. `1`, `28`, `65`). */
+  readonly rtype: number;
+  /** Question RR type mnemonic (e.g. `'A'`, `'AAAA'`, `'HTTPS'`). */
+  readonly typeName: string;
+  /** `true` if the client query included an EDNS(0) `OPT` record. */
+  readonly hasEdns: boolean;
+  /** Prepare upstream query wire (EDNS(0) + optional masked public ECS + optional TCP framing). */
+  prepare(options?: PrepareQueryOptions): Uint8Array;
+}
+
+export type DohHandlerResult =
+  | Uint8Array
+  | DnsMessage
+  | Response
+  | {
+      wire: Uint8Array | DnsMessage;
+      status?: number | undefined;
+      cacheControl?: string | undefined;
+      headers?: HeadersInit | undefined;
+      stripAuth?: boolean | undefined;
+      invalidateRrsets?: readonly DnsQuestion[] | undefined;
+      padBlockSize?: number | undefined;
+    };
+
+export interface ServeDohOptions extends ParseDohRequestOptions {
+  /** Maximum serialized DNS response size in bytes (`1..65535`). Default `65535`. */
+  maxResponseBytes?: number | undefined;
+  /** Default `Cache-Control` header on generated `Response`s. Default `'no-store'`. */
+  cacheControl?: string | undefined;
+  /** Default extra headers merged onto generated `Response`s. */
+  headers?: HeadersInit | undefined;
+  /** Align returned `DnsMessage` responses against the client query via `finalizeResponse`. Default `true`. */
+  finalizeMessages?: boolean | undefined;
+  /** Custom error handler invoked when `parseDohRequest` throws `DohHttpError` or `handler` throws. */
+  onError?: ((error: unknown, request: Request) => Response | Promise<Response>) | undefined;
 }
 
 function toBodyInit(wire: Uint8Array): BodyInit {
@@ -266,7 +322,6 @@ function acceptsMediaType(accept: string | null, expected: string): boolean {
 }
 
 function hasJsonIntent(request: Request, url: URL): boolean {
-  // Detect named JSON parameters on any method so POST cannot smuggle a JSON query into wire path.
   if (url.searchParams.has('name') || url.searchParams.has('type') || url.searchParams.has('cd')) {
     return true;
   }
@@ -351,8 +406,6 @@ async function readBoundedBody(
       const markSettled = () => {
         readSettled = true;
       };
-      // Register settlement tracking before awaiting so FIFO promise reactions mark
-      // `readSettled = true` before catch/finally run on read rejection.
       void read.then(markSettled, markSettled);
 
       let result: ReadableStreamReadResult<Uint8Array>;
@@ -507,7 +560,8 @@ function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | nu
 
   let wire: Uint8Array;
   try {
-    wire = buildQuery(toAsciiLowerCase(name), rtype, 0, {
+    wire = query(toAsciiLowerCase(name), rtype, {
+      id: 0,
       flags: FLAGS.RD | (cd ? FLAGS.CD : 0),
     });
   } catch (error) {
@@ -528,7 +582,7 @@ function buildJsonQueryWire(url: URL, maxQueryBytes: number, accept: string | nu
 function validateQueryWire(wire: Uint8Array, format: DohFormat): ParsedMessage {
   let parsed: ParsedMessage;
   try {
-    parsed = parseMessage(wire);
+    parsed = parse(wire);
   } catch (error) {
     throw new DohHttpError(400, 'INVALID_DNS_QUERY', 'The DNS query wire payload is invalid.', {
       format,
@@ -536,10 +590,10 @@ function validateQueryWire(wire: Uint8Array, format: DohFormat): ParsedMessage {
     });
   }
 
-  const edns = getEdns(parsed);
+  const ednsInfo = getEdns(parsed);
   if (
-    (edns !== null && (edns.version !== 0 || edns.extended_rcode !== 0)) ||
-    parsed.is_response ||
+    (ednsInfo !== null && (ednsInfo.version !== 0 || ednsInfo.extendedRcode !== 0)) ||
+    parsed.isResponse ||
     parsed.opcode !== 0 ||
     parsed.truncated ||
     parsed.rcode !== 0 ||
@@ -633,8 +687,8 @@ export async function parseDohRequest(
       wire[0] = (id >>> 8) & 0xff;
       wire[1] = id & 0xff;
     }
-    const query = validateQueryWire(wire, 'json');
-    return { wire, format: 'json', query };
+    const parsedQuery = validateQueryWire(wire, 'json');
+    return { wire, format: 'json', query: parsedQuery };
   }
 
   if (request.method !== 'GET' && request.method !== 'POST') {
@@ -716,8 +770,8 @@ export async function parseDohRequest(
   }
 
   const outFormat: DohFormat = wantsJsonOutput ? 'json' : 'wire';
-  const query = validateQueryWire(wire, outFormat);
-  return { wire, format: outFormat, query };
+  const parsedQuery = validateQueryWire(wire, outFormat);
+  return { wire, format: outFormat, query: parsedQuery };
 }
 
 /** Safely cancel an unread HTTP `Response` body stream without unhandled rejections. */
@@ -858,15 +912,173 @@ export function finalizeResponse(
   };
 
   const encodeOptions: EncodeOptions = {
-    strip_message_authentication: options.stripMessageAuthentication ?? true,
+    stripAuth: options.stripAuth ?? true,
     ...(options.invalidateRrsets !== undefined && options.invalidateRrsets.length > 0
-      ? { invalidate_rrsets: options.invalidateRrsets }
+      ? { invalidateRrsets: options.invalidateRrsets }
+      : {}),
+    ...(options.padBlockSize !== undefined ? { padBlockSize: options.padBlockSize } : {}),
+    ...(options.padUdpPayloadSize !== undefined
+      ? { padUdpPayloadSize: options.padUdpPayloadSize }
       : {}),
   };
 
-  const wire = encodeResponse(output, originalWire, maxResponseBytes, encodeOptions);
+  const wire = encode.response(output, originalWire, maxResponseBytes, encodeOptions);
   if (wire === null) {
     throw new RangeError(`Finalized DNS response exceeds maximum size of ${maxResponseBytes} bytes.`);
   }
   return wire;
 }
+
+function defaultDohHttpErrorResponse(
+  error: DohHttpError,
+  baseHeaders?: HeadersInit | undefined,
+): Response {
+  const headers = new Headers(baseHeaders);
+  headers.set('Cache-Control', 'no-store');
+  headers.set('Content-Type', 'text/plain; charset=utf-8');
+  if (error.status === 405 && !headers.has('Allow')) {
+    headers.set('Allow', error.format === 'json' ? 'GET' : 'GET, POST');
+  }
+  return new Response(error.message, { status: error.status, headers });
+}
+
+function mergeHeaders(
+  baseHeaders?: HeadersInit | undefined,
+  overrideHeaders?: HeadersInit | undefined,
+): Headers | undefined {
+  if (baseHeaders === undefined && overrideHeaders === undefined) return undefined;
+  const merged = new Headers(baseHeaders);
+  if (overrideHeaders !== undefined) {
+    const extra = new Headers(overrideHeaders);
+    extra.forEach((v, k) => merged.set(k, v));
+  }
+  return merged;
+}
+
+/**
+ * High-level Fetch handler for RFC 8484 DoH + Google/Cloudflare DNS-JSON endpoints.
+ *
+ * Parses GET (`?dns=` or `?name=`), POST (`application/dns-message`), negotiates `Accept`,
+ * passes a rich `DohContext` to `handler`, and serializes `Uint8Array`, `DnsMessage`, or `Response` results.
+ */
+export async function serveDoh(
+  request: Request,
+  handler: (ctx: DohContext) => DohHandlerResult | Promise<DohHandlerResult>,
+  options: ServeDohOptions = {},
+): Promise<Response> {
+  let parsed: ParsedDohRequest;
+  try {
+    parsed = await parseDohRequest(request, {
+      maxQueryBytes: options.maxQueryBytes,
+      allowJson: options.allowJson ?? true,
+      negotiateResponseFormat: options.negotiateResponseFormat ?? true,
+      randomizeJsonId: options.randomizeJsonId ?? true,
+      signal: options.signal,
+    });
+  } catch (error) {
+    if (options.onError !== undefined) {
+      return await options.onError(error, request);
+    }
+    if (error instanceof DohHttpError) {
+      return defaultDohHttpErrorResponse(error, options.headers);
+    }
+    throw error;
+  }
+
+  const q0 = parsed.query.questions[0]!;
+  const ctx: DohContext = {
+    request,
+    wire: parsed.wire,
+    format: parsed.format,
+    query: parsed.query,
+    name: normalizeDomainName(q0.name),
+    rtype: q0.rtype,
+    typeName: typeName(q0.rtype),
+    hasEdns: getEdns(parsed.query) !== null,
+    prepare(prepOptions?: PrepareQueryOptions): Uint8Array {
+      return query.prepare(parsed.wire, prepOptions);
+    },
+  };
+
+  let result: DohHandlerResult;
+  try {
+    result = await handler(ctx);
+  } catch (error) {
+    if (options.onError !== undefined) {
+      return await options.onError(error, request);
+    }
+    if (error instanceof DohHttpError) {
+      return defaultDohHttpErrorResponse(error, options.headers);
+    }
+    throw error;
+  }
+
+  if (result instanceof Response) {
+    return result;
+  }
+
+  const finalizeMessages = options.finalizeMessages ?? true;
+
+  if (result instanceof Uint8Array) {
+    return createDohResponse(result, {
+      format: parsed.format,
+      cacheControl: options.cacheControl,
+      headers: options.headers,
+    });
+  }
+
+  if (isDnsMessage(result)) {
+    const wire = finalizeMessages
+      ? finalizeResponse(result, parsed.query, parsed.wire, {
+          maxResponseBytes: options.maxResponseBytes,
+        })
+      : encode(result);
+    return createDohResponse(wire, {
+      format: parsed.format,
+      cacheControl: options.cacheControl,
+      headers: options.headers,
+    });
+  }
+
+  let wire: Uint8Array;
+  if (isDnsMessage(result.wire)) {
+    wire = finalizeMessages
+      ? finalizeResponse(result.wire, parsed.query, parsed.wire, {
+          maxResponseBytes: options.maxResponseBytes,
+          stripAuth: result.stripAuth,
+          invalidateRrsets: result.invalidateRrsets,
+          padBlockSize: result.padBlockSize,
+        })
+      : encode(result.wire, {
+          stripAuth: result.stripAuth,
+          invalidateRrsets: result.invalidateRrsets,
+          padBlockSize: result.padBlockSize,
+        });
+  } else {
+    wire =
+      result.padBlockSize !== undefined ? pad(result.wire, result.padBlockSize) : result.wire;
+  }
+
+  return createDohResponse(wire, {
+    format: parsed.format,
+    status: result.status,
+    cacheControl: result.cacheControl ?? options.cacheControl,
+    headers: mergeHeaders(options.headers, result.headers),
+  });
+}
+
+/** Cohesive RFC 8484 DoH + DNS-JSON toolkit (`doh.*`). */
+export const doh = Object.freeze({
+  MEDIA_TYPE: DNS_MEDIA_TYPE,
+  JSON_MEDIA_TYPE: DNS_JSON_MEDIA_TYPE,
+  serve: serveDoh,
+  request: createDohRequest,
+  parse: parseDohRequest,
+  read: readDohResponse,
+  cancel: cancelDohBody,
+  response: createDohResponse,
+  finalize: finalizeResponse,
+  encodeBase64Url: encodeDnsBase64Url,
+  decodeBase64Url: decodeDnsBase64Url,
+  toJson: toDnsJson,
+});

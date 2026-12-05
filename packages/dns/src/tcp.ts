@@ -167,3 +167,10 @@ export function createTcpFramer(options: TcpFramerOptions = {}): TcpFramer {
     },
   };
 }
+
+/** Cohesive RFC 1035 DNS-over-TCP framing toolkit (`tcp.*`). */
+export const tcp = Object.freeze({
+  frame: frameTcpMessage,
+  unframe: unframeTcpMessage,
+  createFramer: createTcpFramer,
+});

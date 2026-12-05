@@ -45,16 +45,16 @@ function collectExportPaths(node, acc = []) {
 }
 
 const CONSUMER_APP_SOURCE = `
-import { TYPES, FLAGS, buildQuery, editMessage, parseMessage, extractIps, toDnsJson } from '@superdoh/dns';
-import { createDohRequest, parseDohRequest, createDohResponse, finalizeResponse } from '@superdoh/dns/doh';
+import { TYPES, FLAGS, query, inspect, reply, edit, parse, rr, ip, toDnsJson } from '@superdoh/dns';
+import { createDohRequest, parseDohRequest, createDohResponse, finalizeResponse, serveDoh } from '@superdoh/dns/doh';
 import { frameTcpMessage, unframeTcpMessage, createTcpFramer } from '@superdoh/dns/tcp';
-import { parseEchConfigList, applyHttpsEch, getHttpsEch } from '@superdoh/dns/ech';
+import { parseEchConfigList, applyHttpsEch, getHttpsEch, inspectHttps, rewriteHttpsEch } from '@superdoh/dns/ech';
 import init, { isInitialized } from '@superdoh/dns/init';
 
 export { init, isInitialized };
 
 export async function runSmoke() {
-  const q = buildQuery('bundle.example', TYPES.HTTPS, 0x1234, { flags: FLAGS.RD });
+  const q = query('bundle.example', TYPES.HTTPS, { id: 0x1234, flags: FLAGS.RD });
   const framed = frameTcpMessage(q);
   const framer = createTcpFramer();
   const [unframed] = framer.push(framed);
@@ -64,25 +64,31 @@ export async function runSmoke() {
     id: parsedReq.query.id,
     flags: FLAGS.QR | FLAGS.RD | FLAGS.RA,
     questions: parsedReq.query.questions,
-    answers: [{ name: 'bundle.example', rtype: TYPES.A, class: 1, ttl: 60, rdata: { A: { addr: '203.0.113.7' } } }],
+    answers: [rr.a('bundle.example', '203.0.113.7', 60)],
     authority: [],
     additional: [],
   };
-  const edited = editMessage(resp).setTtl(120).pad(468);
+  const edited = edit(resp).ttl(120).pad(468);
   const paddedWire = edited.toResponseWire(parsedReq.wire, 4096);
   if (!paddedWire) throw new Error('padded response exceeded cap');
   const finalWire = finalizeResponse(edited.message, parsedReq.query, parsedReq.wire, {
-    invalidateRrsets: [...edited.invalidatedRrsets],
+    invalidateRrsets: edited.invalidatedRrsets,
   });
   const dohRes = createDohResponse(finalWire, { format: 'json' });
   const json = await dohRes.json();
-  const ips = extractIps(finalWire);
+  const ips = ip.extract(finalWire);
+  const pkt = inspect(finalWire, parsedReq.wire);
+  void pkt.ok;
+  void reply.nxdomain(parsedReq.wire);
+  void serveDoh;
   void toDnsJson(finalWire);
-  void parseMessage(paddedWire);
+  void parse(paddedWire);
   void unframeTcpMessage(framed);
   void parseEchConfigList;
   void applyHttpsEch;
   void getHttpsEch;
+  void inspectHttps;
+  void rewriteHttpsEch;
   return { status: json.Status, ip: ips[0]?.address, paddedLen: paddedWire.byteLength };
 }
 `;

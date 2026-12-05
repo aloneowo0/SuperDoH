@@ -38,7 +38,7 @@ const certFixture = JSON.parse(
 );
 
 const CF_ECH_BASE64 = (() => {
-  const msg = dns.parseMessage(Buffer.from(realCaptures['cloudflare-ech.com:65'], 'base64'));
+  const msg = dns.parse(Buffer.from(realCaptures['cloudflare-ech.com:65'], 'base64'));
   const extracted = ech.extractHttpsEch(msg);
   assert.equal(extracted.length, 1);
   return extracted[0];
@@ -56,7 +56,7 @@ function sleep(ms) {
 }
 
 function makeDnsAnswerWire(queryMsg, answers, extra = {}) {
-  const msg = dns.createMessage({
+  const msg = dns.rr.createMessage({
     id: extra.id ?? queryMsg.id,
     flags:
       extra.flags ??
@@ -67,9 +67,9 @@ function makeDnsAnswerWire(queryMsg, answers, extra = {}) {
     additional: extra.additional ?? [],
   });
   if (extra.rcode !== undefined && extra.rcode !== 0) {
-    dns.setRcode(msg, extra.rcode);
+    dns.edns.setRcode(msg, extra.rcode);
   }
-  return dns.encodeMessage(msg);
+  return dns.encode(msg);
 }
 
 function makeARecords(name, addrs, ttl = 300) {
@@ -564,7 +564,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       let outboundCount = 0;
       defaultOutbound = async (req) => {
         outboundCount++;
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         return dnsWireResponse(
           makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['93.184.216.34'])),
         );
@@ -583,7 +583,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.equal(health.echEnabled, true);
 
       // /dns-query works for GET ?dns=, POST wire, and GET DNS-JSON
-      const qWire = dns.buildQuery('route.example', 'A', 0x1010);
+      const qWire = dns.query('route.example', 'A', { id: 0x1010 });
       const postRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
@@ -631,13 +631,13 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       let outboundCount = 0;
       entranceOutbound = async (req) => {
         outboundCount++;
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         return dnsWireResponse(
           makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['198.51.100.42'])),
         );
       };
 
-      const qWire = dns.buildQuery('secret-route.example', 'A', 0x2020);
+      const qWire = dns.query('secret-route.example', 'A', { id: 0x2020 });
       for (const mf of [mfEntranceNoSlash, mfEntranceSlashed]) {
         const healthRes = await mf.dispatchFetch('https://superdoh.test/s3cr3t/health');
         assert.equal(healthRes.status, 200);
@@ -651,7 +651,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         });
         assert.equal(dohPost.status, 200);
         assert.equal(dohPost.headers.get('X-DoH-Request-ID'), null);
-        const parsed = dns.parseMessage(new Uint8Array(await dohPost.arrayBuffer()));
+        const parsed = dns.parse(new Uint8Array(await dohPost.arrayBuffer()));
         assert.equal(parsed.answers[0].rdata.A.addr, '198.51.100.42');
 
         const dohGet = await mf.dispatchFetch(
@@ -726,7 +726,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         return new MfResponse('unexpected', { status: 500 });
       };
 
-      const validWire = dns.buildQuery('example.com', 'A', 0x1234);
+      const validWire = dns.query('example.com', 'A', { id: 0x1234 });
 
       // 405 Method Not Allowed + Allow: GET, POST
       const putRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
@@ -775,8 +775,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       });
       assert.equal(qr1Res.status, 400);
 
-      const multiQWire = dns.encodeMessage(
-        dns.createMessage({
+      const multiQWire = dns.encode(
+        dns.rr.createMessage({
           id: 0x2222,
           flags: dns.FLAGS.RD,
           questions: [
@@ -840,7 +840,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       defaultOutbound = async (req) => {
         outboundCount++;
         const qWire = new Uint8Array(await req.arrayBuffer());
-        const qMsg = dns.parseMessage(qWire);
+        const qMsg = dns.parse(qWire);
         const q = qMsg.questions[0];
 
         if (q.name === 'rich.example.com' && q.rtype === dns.TYPES.HTTPS) {
@@ -851,7 +851,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             ttl: 120,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(httpsRec, dns.SVC_PARAMS.ALPN, ['h2', 'h3']);
+          dns.svcb.setParam(httpsRec, dns.SVC_PARAMS.ALPN, ['h2', 'h3']);
           ech.setHttpsEch(httpsRec, CF_ECH_BASE64);
 
           return dnsWireResponse(
@@ -895,7 +895,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             rtype: row.rtype,
             class: 1,
             ttl: 60,
-            rdata: dns.decodeRdata(row.rtype, row.bytes),
+            rdata: dns.rr.decodeRdata(row.rtype, row.bytes),
           }));
           return dnsWireResponse(makeDnsAnswerWire(qMsg, allAnswers));
         }
@@ -921,25 +921,25 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         const res = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: dns.buildQuery('use-application-dns.net', qtype, 0x1001),
+          body: dns.query('use-application-dns.net', qtype, { id: 0x1001 }),
         });
         assert.equal(res.status, 200);
         assert.equal(res.headers.get('X-DoH-Request-ID'), null);
-        const parsed = dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
+        const parsed = dns.parse(new Uint8Array(await res.arrayBuffer()));
         assert.equal(parsed.rcode, 3);
         assert.equal(parsed.answers.length, 0);
       }
       assert.equal(outboundCount, hitsBeforeCanary);
 
       // 1. POST wire
-      const qWire = dns.buildQuery('example.com', 'A', 0x4455);
+      const qWire = dns.query('example.com', 'A', { id: 0x4455 });
       const postRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE, Accept: doh.DNS_MEDIA_TYPE },
         body: qWire,
       });
       checkHeaders(postRes, doh.DNS_MEDIA_TYPE);
-      const postParsed = dns.parseMessage(new Uint8Array(await postRes.arrayBuffer()));
+      const postParsed = dns.parse(new Uint8Array(await postRes.arrayBuffer()));
       assert.equal(postParsed.id, 0x4455);
       assert.equal(postParsed.answers[0].rdata.A.addr, '93.184.216.34');
 
@@ -949,7 +949,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         { headers: { Accept: doh.DNS_MEDIA_TYPE } },
       );
       checkHeaders(getWireRes, doh.DNS_MEDIA_TYPE);
-      const getParsed = dns.parseMessage(new Uint8Array(await getWireRes.arrayBuffer()));
+      const getParsed = dns.parse(new Uint8Array(await getWireRes.arrayBuffer()));
       assert.equal(getParsed.id, 0x4455);
 
       // 3. GET DNS-JSON HTTPS
@@ -964,7 +964,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.ok(richJson.Answer.find((a) => a.type === dns.TYPES.HTTPS).data.includes(CF_ECH_BASE64));
 
       // 4. POST wire with Accept: application/dns-json
-      const mxTxtWire = dns.buildQuery('mail-txt.example.com', 'ANY', 0x5678);
+      const mxTxtWire = dns.query('mail-txt.example.com', 'ANY', { id: 0x5678 });
       const postJsonRes = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: {
@@ -1002,7 +1002,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       let lastUpstreamQuery = null;
       defaultOutbound = async (req) => {
         const qWire = new Uint8Array(await req.arrayBuffer());
-        lastUpstreamQuery = dns.parseMessage(qWire);
+        lastUpstreamQuery = dns.parse(qWire);
         return dnsWireResponse(
           makeDnsAnswerWire(
             lastUpstreamQuery,
@@ -1011,7 +1011,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         );
       };
 
-      const rawQuery = dns.buildQuery('ecs-check.example', 'A', 0x1111);
+      const rawQuery = dns.query('ecs-check.example', 'A', { id: 0x1111 });
 
       const resV4 = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
@@ -1022,13 +1022,13 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         body: rawQuery,
       });
       assert.equal(resV4.status, 200);
-      const ednsV4 = dns.getEdns(lastUpstreamQuery);
-      assert.equal(ednsV4.udp_payload_size, 4096);
+      const ednsV4 = dns.edns.get(lastUpstreamQuery);
+      assert.equal(ednsV4.udpPayloadSize, 4096);
       assert.notEqual(ednsV4.flags & 0x8000, 0);
-      assert.deepEqual(dns.getEcs(lastUpstreamQuery), {
+      assert.deepEqual(dns.edns.ecs.get(lastUpstreamQuery), {
         address: '203.0.114.0',
-        source_prefix: 24,
-        scope_prefix: 0,
+        sourcePrefix: 24,
+        scopePrefix: 0,
       });
 
       const resV6 = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
@@ -1040,12 +1040,12 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         body: rawQuery,
       });
       assert.equal(resV6.status, 200);
-      const ednsV6 = dns.getEdns(lastUpstreamQuery);
-      assert.equal(ednsV6.udp_payload_size, 4096);
+      const ednsV6 = dns.edns.get(lastUpstreamQuery);
+      assert.equal(ednsV6.udpPayloadSize, 4096);
       assert.notEqual(ednsV6.flags & 0x8000, 0);
-      const ecsV6 = dns.getEcs(lastUpstreamQuery);
-      assert.equal(ecsV6.source_prefix, 56);
-      assert.equal(ecsV6.scope_prefix, 0);
+      const ecsV6 = dns.edns.ecs.get(lastUpstreamQuery);
+      assert.equal(ecsV6.sourcePrefix, 56);
+      assert.equal(ecsV6.scopePrefix, 0);
       assert.match(ecsV6.address, /^2400:cb00:/);
 
       for (const nonPublicIp of ['10.0.0.1', '100.64.1.1', '127.0.0.1', 'fe80::1']) {
@@ -1058,17 +1058,17 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
           body: rawQuery,
         });
         assert.equal(resPriv.status, 200);
-        const ednsPriv = dns.getEdns(lastUpstreamQuery);
-        assert.equal(ednsPriv.udp_payload_size, 4096);
+        const ednsPriv = dns.edns.get(lastUpstreamQuery);
+        assert.equal(ednsPriv.udpPayloadSize, 4096);
         assert.notEqual(ednsPriv.flags & 0x8000, 0);
-        assert.equal(dns.getEcs(lastUpstreamQuery), null);
+        assert.equal(dns.edns.ecs.get(lastUpstreamQuery), null);
       }
     });
 
     it('rejects non-200, oversized bodies, mismatched ID/QNAME/QTYPE/QR=0, and blockedCidrs (EDE 17 when OPT sent), while preserving NXDOMAIN/NODATA', async () => {
       defaultOutbound = async (req) => {
         const qWire = new Uint8Array(await req.arrayBuffer());
-        const qMsg = dns.parseMessage(qWire);
+        const qMsg = dns.parse(qWire);
         const q = qMsg.questions[0];
 
         if (q.name === 'http503.example') {
@@ -1144,21 +1144,21 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       };
 
       const sendQuery = async (name, qtype, withOpt) => {
-        const msg = dns.createMessage({
+        const msg = dns.rr.createMessage({
           id: 0x3344,
           flags: dns.FLAGS.RD,
           questions: [{ name, rtype: dns.typeCode(qtype), class: 1 }],
         });
         if (withOpt) {
-          dns.setEdns(msg, { udp_payload_size: 1232 });
+          dns.edns.set(msg, { udpPayloadSize: 1232 });
         }
         const res = await mfDefault.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: dns.encodeMessage(msg),
+          body: dns.encode(msg),
         });
         assert.equal(res.status, 200);
-        return dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
+        return dns.parse(new Uint8Array(await res.arrayBuffer()));
       };
 
       // Blocked IP cases -> EDE 17 Filtered (only when client sent OPT)
@@ -1169,11 +1169,11 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       ]) {
         const withOptResp = await sendQuery(domain, qtype, true);
         assert.equal(withOptResp.rcode, 2, `Expected SERVFAIL for ${domain}`);
-        assert.deepEqual(dns.getEde(withOptResp), { code: 17, text: 'Filtered' });
+        assert.deepEqual(dns.edns.ede.get(withOptResp), { code: 17, text: 'Filtered' });
 
         const noOptResp = await sendQuery(domain, qtype, false);
         assert.equal(noOptResp.rcode, 2);
-        assert.equal(dns.getEdns(noOptResp), null);
+        assert.equal(dns.edns.get(noOptResp), null);
       }
 
       // Non-200 / validation / oversize failures -> SERVFAIL + EDE 22 No reachable upstream (only when OPT sent)
@@ -1188,11 +1188,11 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       ]) {
         const withOptResp = await sendQuery(domain, qtype, true);
         assert.equal(withOptResp.rcode, 2, `Expected SERVFAIL for ${domain}`);
-        assert.deepEqual(dns.getEde(withOptResp), { code: 22, text: 'No reachable upstream' });
+        assert.deepEqual(dns.edns.ede.get(withOptResp), { code: 22, text: 'No reachable upstream' });
 
         const noOptResp = await sendQuery(domain, qtype, false);
         assert.equal(noOptResp.rcode, 2);
-        assert.equal(dns.getEdns(noOptResp), null);
+        assert.equal(dns.edns.get(noOptResp), null);
       }
 
       // Stream cancellation spy verification
@@ -1263,7 +1263,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
       testCfgOutbound = async (req) => {
         const host = new URL(req.url).hostname;
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         const qname = qMsg.questions[0].name;
 
         const list = seenHostsByQname.get(qname) ?? [];
@@ -1321,11 +1321,11 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             'Content-Type': doh.DNS_MEDIA_TYPE,
             'CF-Connecting-IP': '203.0.114.88',
           },
-          body: dns.buildQuery(qname, 'A', 0x2000),
+          body: dns.query(qname, 'A', { id: 0x2000 }),
           cf: { country: 'CN' },
         });
         assert.equal(res.status, 200);
-        return dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
+        return dns.parse(new Uint8Array(await res.arrayBuffer()));
       };
 
       const winMsg = await queryCN('ecs-wins.example');
@@ -1357,7 +1357,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
 
       testCfgOutbound = async (req) => {
         const host = new URL(req.url).hostname;
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         const qname = qMsg.questions[0].name;
 
         // Preferred domain resolution (must run on foreignOnly: never hits domestic.doh.test)
@@ -1425,11 +1425,11 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         const res = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
           method: 'POST',
           headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-          body: dns.buildQuery(qname, qtype, 0x3001),
+          body: dns.query(qname, qtype, { id: 0x3001 }),
           cf: country ? { country } : undefined,
         });
         assert.equal(res.status, 200);
-        return dns.parseMessage(new Uint8Array(await res.arrayBuffer()));
+        return dns.parse(new Uint8Array(await res.arrayBuffer()));
       };
 
       // 1. Remap AAAA blocked immediately; A uses preferred CF verified against CF_CIDRS
@@ -1491,7 +1491,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       let aProbeHits = 0;
 
       testCfgOutbound = async (req) => {
-        const qMsg = dns.parseMessage(new Uint8Array(await req.arrayBuffer()));
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         const q = qMsg.questions[0];
 
         if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
@@ -1521,8 +1521,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             ttl: 120,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
-          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV4HINT, ['104.16.0.1']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.IPV4HINT, ['104.16.0.1']);
           return dnsWireResponse(
             makeDnsAnswerWire(
               qMsg,
@@ -1563,8 +1563,8 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             ttl: 120,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
-          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV4HINT, ['93.184.216.34']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.IPV4HINT, ['93.184.216.34']);
           return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
 
@@ -1576,7 +1576,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
             ttl: 120,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
           return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
 
@@ -1608,11 +1608,11 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       const hintCfWireRes = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
         method: 'POST',
         headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
-        body: dns.buildQuery('hint-cf.example', 'HTTPS', 0x4141),
+        body: dns.query('hint-cf.example', 'HTTPS', { id: 0x4141 }),
         cf: { country: 'CN' },
       });
       assert.equal(hintCfWireRes.status, 200);
-      const hintCfMsg = dns.parseMessage(new Uint8Array(await hintCfWireRes.arrayBuffer()));
+      const hintCfMsg = dns.parse(new Uint8Array(await hintCfWireRes.arrayBuffer()));
       assert.equal(hintCfMsg.flags & dns.FLAGS.AD, 0);
       assert.equal(hintCfMsg.flags & dns.FLAGS.TC, 0);
       assert.ok(hintCfMsg.answers.some((r) => r.rtype === dns.TYPES.CNAME));
@@ -1706,8 +1706,8 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
       ['a', 'b'],
     );
 
-    const qWire = dns.buildQuery('unit-upstream.example', 'A', 0x5555);
-    const qMsg = dns.parseMessage(qWire);
+    const qWire = dns.query('unit-upstream.example', 'A', { id: 0x5555 });
+    const qMsg = dns.parse(qWire);
 
     // Empty upstream list -> 0 fetch calls
     const emptyRes = await nodeBundle.queryDualPath(qWire, []);
@@ -1842,16 +1842,16 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     nodeBundle.__resetProbeCacheForTests();
 
     const makeReqObj = (domain, qtypeCode, withOpt = true) => {
-      const msg = dns.createMessage({
+      const msg = dns.rr.createMessage({
         id: 0x7777,
         flags: dns.FLAGS.RD,
         questions: [{ name: domain, rtype: qtypeCode, class: 1 }],
       });
-      if (withOpt) dns.setEdns(msg, { udp_payload_size: 1232 });
-      const wire = dns.encodeMessage(msg);
+      if (withOpt) dns.edns.set(msg, { udpPayloadSize: 1232 });
+      const wire = dns.encode(msg);
       return {
         wire,
-        query: dns.parseMessage(wire),
+        query: dns.parse(wire),
         format: 'wire',
         qname: nodeBundle.normalizeDomain(domain),
         qtype: qtypeCode,
@@ -1911,7 +1911,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     try {
       // 1. static replace (region '*') + static merge-cidr empty (SERVFAIL EDE 22)
       globalThis.fetch = async (_url, init) => {
-        const qMsg = dns.parseMessage(new Uint8Array(init.body));
+        const qMsg = dns.parse(new Uint8Array(init.body));
         const q = qMsg.questions[0];
         if (q.name === 'replace.test') {
           return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['93.184.216.34'])));
@@ -1928,7 +1928,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'US',
         testConfig,
       );
-      const replaceMsg = dns.parseMessage(replaceRes.wire);
+      const replaceMsg = dns.parse(replaceRes.wire);
       assert.deepEqual(replaceMsg.answers.map((a) => a.rdata.A.addr), ['192.0.2.10']);
       assert.equal(replaceMsg.answers[0].ttl, 180);
 
@@ -1938,9 +1938,9 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'CN',
         testConfig,
       );
-      const emptyMergeMsg = dns.parseMessage(emptyMergeRes.wire);
+      const emptyMergeMsg = dns.parse(emptyMergeRes.wire);
       assert.equal(emptyMergeMsg.rcode, 2);
-      assert.deepEqual(dns.getEde(emptyMergeMsg), { code: 22, text: 'No reachable IP' });
+      assert.deepEqual(dns.edns.ede.get(emptyMergeMsg), { code: 22, text: 'No reachable IP' });
 
       // 2. applyHttpsEchPolicy precedence:
       //    (a) domain match first -> 0 probeDomainIps
@@ -1968,7 +1968,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
 
       let aProbeCalls = 0;
       globalThis.fetch = async (_url, init) => {
-        const qMsg = dns.parseMessage(new Uint8Array(init.body));
+        const qMsg = dns.parse(new Uint8Array(init.body));
         const q = qMsg.questions[0];
 
         if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
@@ -1989,7 +1989,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
             ttl: 60,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV6HINT, ['2606:4700::1']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.IPV6HINT, ['2606:4700::1']);
           return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
         if (q.name === 'otherhint.test' && q.rtype === dns.TYPES.HTTPS) {
@@ -2000,7 +2000,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
             ttl: 60,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(rec, dns.SVC_PARAMS.IPV4HINT, ['93.184.216.34']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.IPV4HINT, ['93.184.216.34']);
           return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
         if (q.name === 'nohint.test' && q.rtype === dns.TYPES.HTTPS) {
@@ -2011,7 +2011,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
             ttl: 60,
             rdata: { Https: { priority: 1, target: '.', params: [] } },
           };
-          dns.setSvcParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
+          dns.svcb.setParam(rec, dns.SVC_PARAMS.ALPN, ['h2']);
           return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
         return nodeDnsWireResponse(makeDnsAnswerWire(qMsg, []));
@@ -2023,7 +2023,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'CN',
         echTestConfig,
       );
-      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(domHttps.wire)), [CF_ECH_BASE64]);
+      assert.deepEqual(ech.extractHttpsEch(domHttps.wire), [CF_ECH_BASE64]);
       assert.equal(aProbeCalls, 0);
 
       const v6HintHttps = await nodeBundle.resolveWithProfiles(
@@ -2032,7 +2032,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'CN',
         echTestConfig,
       );
-      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(v6HintHttps.wire)), [CF_ECH_BASE64]);
+      assert.deepEqual(ech.extractHttpsEch(v6HintHttps.wire), [CF_ECH_BASE64]);
       assert.equal(aProbeCalls, 0);
 
       const otherHintHttps = await nodeBundle.resolveWithProfiles(
@@ -2041,7 +2041,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'CN',
         echTestConfig,
       );
-      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(otherHintHttps.wire)), []);
+      assert.deepEqual(ech.extractHttpsEch(otherHintHttps.wire), []);
       assert.equal(aProbeCalls, 0);
 
       const noHint1 = await nodeBundle.resolveWithProfiles(
@@ -2050,7 +2050,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'CN',
         echTestConfig,
       );
-      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(noHint1.wire)), [CF_ECH_BASE64]);
+      assert.deepEqual(ech.extractHttpsEch(noHint1.wire), [CF_ECH_BASE64]);
       assert.equal(aProbeCalls, 1);
 
       const noHint2 = await nodeBundle.resolveWithProfiles(
@@ -2059,7 +2059,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
         'CN',
         echTestConfig,
       );
-      assert.deepEqual(ech.extractHttpsEch(dns.parseMessage(noHint2.wire)), [CF_ECH_BASE64]);
+      assert.deepEqual(ech.extractHttpsEch(noHint2.wire), [CF_ECH_BASE64]);
       assert.equal(aProbeCalls, 1);
     } finally {
       globalThis.fetch = origFetch;
@@ -2142,8 +2142,8 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     }
 
     // injectHttpsEch: rcode != 0 unchanged, stripCname false vs true
-    const qWire = dns.buildQuery('edge.example', 'HTTPS', 0x8888);
-    const qMsg = dns.parseMessage(qWire);
+    const qWire = dns.query('edge.example', 'HTTPS', { id: 0x8888 });
+    const qMsg = dns.parse(qWire);
     const nxWire = makeDnsAnswerWire(qMsg, [], { rcode: 3 });
     const nxRes = nodeBundle.injectHttpsEch(
       nxWire,
@@ -2181,7 +2181,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     );
     assert.equal(keepCnameRes.changed, true);
     assert.equal(keepCnameRes.status, 'injected');
-    assert.ok(dns.parseMessage(keepCnameRes.wire).answers.some((r) => r.rtype === dns.TYPES.CNAME));
+    assert.ok(dns.parse(keepCnameRes.wire).answers.some((r) => r.rtype === dns.TYPES.CNAME));
 
     const stripCnameRes = nodeBundle.injectHttpsEch(
       withCnameWire,
@@ -2192,7 +2192,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     );
     assert.equal(stripCnameRes.changed, true);
     assert.equal(stripCnameRes.status, 'built');
-    const strippedMsg = dns.parseMessage(stripCnameRes.wire);
+    const strippedMsg = dns.parse(stripCnameRes.wire);
     assert.equal(strippedMsg.answers.length, 1);
     assert.equal(strippedMsg.answers[0].rtype, dns.TYPES.HTTPS);
   });
@@ -2216,7 +2216,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     assert.equal((await parsed.response.json()).error, 'request_timeout');
 
     const finalRes = nodeBundle.createFinalDohResponse(
-      { wire: dns.buildQuery('ok.test', 'A', 1), upstreamTime: 12, rcode: 0, answerCount: 0 },
+      { wire: dns.query('ok.test', 'A', { id: 1 }), upstreamTime: 12, rcode: 0, answerCount: 0 },
       'wire',
     );
     assert.equal(finalRes.status, 200);
@@ -2275,8 +2275,8 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
       sock.on('data', (chunk) => {
         const frames = framer.push(new Uint8Array(chunk));
         for (const qWire of frames) {
-          const qMsg = dns.parseMessage(qWire);
-          fastReceivedEcs = dns.getEcs(qMsg);
+          const qMsg = dns.parse(qWire);
+          fastReceivedEcs = dns.edns.ecs.get(qMsg);
           const ansWire = makeDnsAnswerWire(
             qMsg,
             makeARecords(qMsg.questions[0].name, ['9.9.9.11']),
@@ -2326,8 +2326,8 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
       );
       assert.deepEqual(fastReceivedEcs, {
         address: '203.0.114.0',
-        source_prefix: 24,
-        scope_prefix: 0,
+        sourcePrefix: 24,
+        scopePrefix: 0,
       });
 
       await Promise.race([slowClosedPromise, sleep(300)]);
@@ -2340,7 +2340,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
     // 3. Unit check: DoT (`tls://`) dual-path `secureTransport: 'on'` + premature EOF failover to 2nd DoT upstream
     const connectCalls = [];
     let closedSecond = 0;
-    const dotQuery = dns.buildQuery('dot-failover.test', 'A', 0x7777);
+    const dotQuery = dns.query('dot-failover.test', 'A', { id: 0x7777 });
     const dotRes = await nodeBundle.queryDualPath(
       dotQuery,
       [
@@ -2377,7 +2377,7 @@ describe('Part 2: Core Engine Unit & Edge-Case Tests', () => {
             writable: new WritableStream({
               write(chunk) {
                 const [unframed] = tcp.createTcpFramer().push(chunk);
-                const qMsg = dns.parseMessage(unframed);
+                const qMsg = dns.parse(unframed);
                 const ans = makeDnsAnswerWire(qMsg, makeARecords('dot-failover.test', ['149.112.112.11']));
                 rCtrl.enqueue(tcp.frameTcpMessage(ans));
               },

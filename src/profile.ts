@@ -4,11 +4,11 @@
 
 import {
   TYPES,
-  buildQuery,
-  parseIpBytes,
+  ip,
+  query,
   type ExtractedIp,
 } from '@superdoh/dns';
-import { inspectHttpsWire } from '@superdoh/dns/ech';
+import { inspectHttps } from '@superdoh/dns/ech';
 import { matchCompiledBytes } from './cidr.js';
 import { getEchConfig, injectHttpsEch } from './ech.js';
 import { buildIpResponseWire, buildServfailWire, prepareQuery } from './edns.js';
@@ -150,7 +150,7 @@ export async function probeDomainIps(
   const gen = probeGeneration;
   const promise = (async (): Promise<readonly ExtractedIp[]> => {
     try {
-      const wire = buildQuery(key, TYPES.A, randomQueryId());
+      const wire = query(key, TYPES.A, { id: randomQueryId() });
       const res = await queryDualPath(wire, config.upstreams, {
         timeoutMs: config.hardTimeoutMs,
         ecsProtectMs: config.ecsProtectMs,
@@ -210,8 +210,8 @@ function deduplicateBytes(list: readonly Uint8Array[]): Uint8Array[] {
   return out;
 }
 
-function parseIpToBytes(ip: string, expectedFamily: 4 | 6): Uint8Array | null {
-  const bytes = parseIpBytes(ip);
+function parseIpToBytes(ipStr: string, expectedFamily: 4 | 6): Uint8Array | null {
+  const bytes = ip.parseBytes(ipStr);
   const expectedLen = expectedFamily === 4 ? 4 : 16;
   return bytes !== null && bytes.byteLength === expectedLen ? bytes : null;
 }
@@ -254,7 +254,7 @@ export async function applyHttpsEchPolicy(
     // Step 2: Single-pass WASM inspection of ipv4hint / ipv6hint SvcParams (zero JSON AST, zero extra queries).
     let summary;
     try {
-      summary = inspectHttpsWire(flow.wire);
+      summary = inspectHttps(flow.wire);
     } catch {
       return flow;
     }
@@ -409,7 +409,7 @@ export async function resolveWithProfiles(
 
   if (address.kind === 'preferred') {
     const verifyCidrs = address.verifyCidrs;
-    const rawPrefWire = buildQuery(address.domain, clientReq.qtype, randomQueryId());
+    const rawPrefWire = query(address.domain, clientReq.qtype, { id: randomQueryId() });
     const prefQueryWire = prepareQuery(
       null,
       rawPrefWire,

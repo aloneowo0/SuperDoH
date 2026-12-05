@@ -106,7 +106,7 @@ npm run sync-data -- --skip-cealing
 | CIDR 区间匹配器 | [`src/cidr.ts`](./src/cidr.ts) | 原始字节到 `uint32`/`bigint` 转换及 `O(log N)` 二分查找 |
 | 共享类型定义 | [`src/types.ts`](./src/types.ts) | Worker 配置、画像策略与内部流转类型契约 |
 | 离线数据同步脚本 | [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需拉取 GeoIP 与 Cealing-Host 并编译写入 `src/data/`（支持 `CONNECT` 代理与重定向） |
-| [`@superdoh/dns`](./packages/dns/README.md) | [`packages/dns`](./packages/dns) | Sans-I/O DNS 线格式解析器、DNSSEC 安全编辑器、EDNS(0)/ECS/EDE、SVCB/HTTPS、RFC 8484 DoH、DNS-over-TCP 与 ECHConfigList 工具库（Rust `domain 0.13.1` + WASM） |
+| [`@superdoh/dns`](./packages/dns/README.md) | [`packages/dns`](./packages/dns) | "DNS for Humans" Sans-I/O 协议工具库（高层动词 `query`/`inspect`/`reply`/`edit`/`serveDoh` + 工具箱 `rr`/`edns`/`svcb`/`ip`/`doh`/`ech`/`tcp`，底层基于 Rust `domain 0.13.1` + WASM） |
 | [`@superdoh/ech-probe`](./packages/ech-probe/README.md) | [`packages/ech-probe`](./packages/ech-probe) | 零 PKI TLS 1.3 ECH `retry_configs` 探测器（打包体积约 23 KiB），含可选 X.509 信任链校验子路径 `./verified` 与纯配置解析子路径 `./config` |
 | [领域词汇表 (`CONTEXT.md`)](./CONTEXT.md) | [`CONTEXT.md`](./CONTEXT.md) | 工作区与 Worker 统一领域语言、模块边界与核心不变量 |
 | [ADR 0001](./docs/adr/0001-worker-architecture.md) | [`docs/adr/0001-worker-architecture.md`](./docs/adr/0001-worker-architecture.md) | 基础 Worker 架构决策（无 `nodejs_compat`、单次解析热路径、动态 Meta ECH 探测） |

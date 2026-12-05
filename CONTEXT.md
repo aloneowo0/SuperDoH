@@ -88,7 +88,7 @@ _Avoid_: 构建期代码生成、运行期远程拉取
 本仓库采用**单上下文**组织：
 
 - **公共协议内核（只读依赖）**：
-  - `packages/dns`（`@superdoh/dns`）：Sans-I/O DNS 编解码、EDNS(0)/ECS/EDE、SVCB/HTTPS、RFC 8484 DoH、DNS-over-TCP 帧编解码与 ECHConfigList 解析。
+  - `packages/dns`（`@superdoh/dns`）：人性化 Sans-I/O DNS 协议内核（核心动词 `query`/`inspect`/`reply`/`edit`/`parse`/`encode`/`pad`/`serveDoh` 与分组工具箱 `rr`/`edns`/`svcb`/`ip`/`doh`/`ech`/`tcp`）。
   - `packages/ech-probe`（`@superdoh/ech-probe`）：跨运行时零 PKI / 可选认证 TLS 1.3 ECH 探测。
 - **根 Worker 运行时模块（`src/`）**：
   - `src/index.ts`：HTTP 入口、`ENTRANCE` 校验（fail-closed）、单路径路由（DoH 与 `/health`）、Canary 域与顶层异常兜底。

@@ -1,6 +1,6 @@
 {
   "name": "@superdoh/dns",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Sans-I/O TypeScript DNS packet parser, editor, and protocol toolkit backed by Rust/WASM",
   "license": "MIT",
   "type": "module",

@@ -1,12 +1,10 @@
 import { getWasm } from './binding.js';
+import type { DnsEditor } from './editor.js';
 import type {
-  BuildErrorResponseOptions,
-  BuildIpResponseOptions,
-  BuildQueryOptions,
-  BuildResponseOptions,
   Bytes,
   DecodedEcs,
   DecodedEde,
+  DnsEditorOptions,
   DnsJson,
   DnsMessage,
   DnsQuestion,
@@ -17,13 +15,17 @@ import type {
   EdnsCookie,
   EdnsInput,
   EncodeOptions,
+  ErrorReplyOptions,
   ExtractedIp,
+  HttpsSummary,
   MessageSection,
   ParsedMessage,
   ParseOptions,
-  PrepareQueryWireOptions,
+  PrepareQueryOptions,
+  QueryOptions,
   Rdata,
   RecordFilter,
+  ReplyOptions,
   RewriteQueryInput,
   ServiceBinding,
   SvcParamDecodedMap,
@@ -92,19 +94,20 @@ export const SVC_PARAMS = Object.freeze({
 const SECTIONS: readonly MessageSection[] = ['answers', 'authority', 'additional'];
 const EMPTY_OPTIONS_JSON = '{}';
 const DEFAULT_RESPONSE_OPTIONS_JSON = '{"strip_message_authentication":true}';
+const EDNS_DO_BIT = 0x8000;
 
-function integer(value: unknown, max: number, label: string): number {
+export function integer(value: unknown, max: number, label: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
     throw new RangeError(`${label} must be an integer in 0..${max}`);
   }
   return value;
 }
 
-function u16(value: unknown, label: string): number {
+export function u16(value: unknown, label: string): number {
   return integer(value, 65535, label);
 }
 
-function u32(value: unknown, label: string): number {
+export function u32(value: unknown, label: string): number {
   return integer(value, 0xffffffff, label);
 }
 
@@ -112,7 +115,7 @@ function isBinaryView(value: unknown): value is ArrayBuffer | ArrayBufferView {
   return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
 }
 
-function toBytes(value: Bytes): Uint8Array {
+export function toBytes(value: Bytes): Uint8Array {
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) {
@@ -127,7 +130,7 @@ function toBytes(value: Bytes): Uint8Array {
   throw new TypeError('expected an ArrayBuffer, byte view or byte array');
 }
 
-function toError(error: unknown): Error {
+export function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
@@ -214,7 +217,6 @@ function normalizeBinaryViews(value: unknown): unknown {
   return value;
 }
 
-/** Serialize a `DnsMessage` on V8's fast-path `JSON.stringify` (zero allocations when no typed-array views exist). */
 function serializeMessage(msg: DnsMessage): string {
   return messageHasBinaryView(msg)
     ? JSON.stringify(normalizeBinaryViews(msg))
@@ -225,6 +227,30 @@ function serializeRdata(value: Rdata): string {
   return value && typeof value === 'object' && rdataHasBinaryView(value)
     ? JSON.stringify(normalizeBinaryViews(value))
     : JSON.stringify(value);
+}
+
+function serializeEncodeOptions(options: EncodeOptions | undefined, defaultStripAuth: boolean): string {
+  if (options === undefined) {
+    return defaultStripAuth ? DEFAULT_RESPONSE_OPTIONS_JSON : EMPTY_OPTIONS_JSON;
+  }
+  const stripAuth = options.stripAuth ?? defaultStripAuth;
+  const hasInvalidations = options.invalidateRrsets !== undefined && options.invalidateRrsets.length > 0;
+  if (
+    !stripAuth &&
+    !hasInvalidations &&
+    options.padBlockSize === undefined &&
+    options.padUdpPayloadSize === undefined
+  ) {
+    return EMPTY_OPTIONS_JSON;
+  }
+  return JSON.stringify({
+    strip_message_authentication: stripAuth,
+    ...(hasInvalidations ? { invalidate_rrsets: options.invalidateRrsets } : {}),
+    ...(options.padBlockSize !== undefined ? { pad_block_size: options.padBlockSize } : {}),
+    ...(options.padUdpPayloadSize !== undefined
+      ? { pad_udp_payload_size: options.padUdpPayloadSize }
+      : {}),
+  });
 }
 
 function serializeCookie(value: EdnsCookie): string {
@@ -264,12 +290,12 @@ function serializeSvcParamValue(key: number, value: unknown): string {
   return JSON.stringify(value);
 }
 
-function resolveRtype(rtype: number | string): number {
+export function resolveRtype(rtype: number | string): number {
   if (typeof rtype === 'string') return typeCode(rtype);
   return u16(rtype, 'rtype');
 }
 
-function isDnsMessage(value: unknown): value is DnsMessage {
+export function isDnsMessage(value: unknown): value is DnsMessage {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -279,13 +305,13 @@ function isDnsMessage(value: unknown): value is DnsMessage {
 
 function attachHeaderFields(message: DnsMessage): ParsedMessage {
   const out = message as DnsMessage & {
-    is_response: boolean;
+    isResponse: boolean;
     opcode: number;
     rcode: number;
     truncated: boolean;
   };
   const f = out.flags;
-  out.is_response = (f & FLAGS.QR) !== 0;
+  out.isResponse = (f & FLAGS.QR) !== 0;
   out.opcode = (f >>> 11) & 15;
   out.rcode = f & 15;
   out.truncated = (f & FLAGS.TC) !== 0;
@@ -340,174 +366,6 @@ export function normalizeDomainName(name: string): string {
   return out;
 }
 
-/** Create a new plain `DnsMessage` with empty defaults. */
-export function createMessage(options: Partial<DnsMessage> = {}): DnsMessage {
-  return {
-    id: options.id ?? 0,
-    flags: options.flags ?? 0,
-    questions: options.questions ?? [],
-    answers: options.answers ?? [],
-    authority: options.authority ?? [],
-    additional: options.additional ?? [],
-  };
-}
-
-/** Parse a DNS wire-format message into a structured `ParsedMessage`. */
-export function parseMessage(wire: Bytes, options?: ParseOptions): ParsedMessage {
-  const raw = toBytes(wire);
-  const includeDisplay = options?.includeDisplay === true;
-  let jsonStr: string;
-  try {
-    jsonStr = getWasm().parseMessageJson(raw, includeDisplay);
-  } catch (error) {
-    throw toError(error);
-  }
-  return attachHeaderFields(JSON.parse(jsonStr) as DnsMessage);
-}
-
-/** Encode a `DnsMessage` into DNS wire format in a single pass. */
-export function encodeMessage(msg: DnsMessage, options?: EncodeOptions): Uint8Array {
-  const input = serializeMessage(msg);
-  const encodedOptions = options === undefined ? EMPTY_OPTIONS_JSON : JSON.stringify(options);
-  try {
-    return getWasm().encodeMessageJson(input, encodedOptions);
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/**
- * Encode a response, enforce `maxBytes`, and verify query identity on wire.
- * Defaults to `{ strip_message_authentication: true }` when `options` is omitted.
- * Returns `null` if the encoded wire size exceeds `maxBytes`.
- */
-export function encodeResponse(
-  msg: DnsMessage,
-  query: Bytes,
-  maxBytes: number,
-  options?: EncodeOptions,
-): Uint8Array | null {
-  u32(maxBytes, 'maximum response bytes');
-  const input = serializeMessage(msg);
-  const original = toBytes(query);
-  const encodedOptions =
-    options === undefined ? DEFAULT_RESPONSE_OPTIONS_JSON : JSON.stringify(options);
-  try {
-    return getWasm().encodeResponseJson(input, original, maxBytes, encodedOptions);
-  } catch (error) {
-    if (error === null) return null;
-    throw toError(error);
-  }
-}
-
-/** Build a DNS query wire packet directly without intermediate JSON serialization. */
-export function buildQuery(
-  name: string,
-  rtype: number | string = TYPES.A,
-  id = 0,
-  options?: BuildQueryOptions,
-): Uint8Array {
-  if (typeof name !== 'string') throw new TypeError('name must be a string');
-  const resolvedType = resolveRtype(rtype);
-  u16(id, 'id');
-  const flags = u16(options?.flags ?? FLAGS.RD, 'flags');
-  const qclass = u16(options?.class ?? 1, 'class');
-  try {
-    return getWasm().buildQuery(name, resolvedType, id, flags, qclass);
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Build a DNS response wire packet echoing query ID, questions, opcode, RD, and CD flags. */
-export function buildResponse(
-  query: Bytes | DnsMessage,
-  options: BuildResponseOptions = {},
-): Uint8Array {
-  const q = isDnsMessage(query) ? query : parseMessage(query);
-  const { rcode, udp_payload_size, id, flags, questions, answers, authority, additional } = options;
-  const message = createMessage({
-    id: id ?? q.id,
-    flags: flags ?? ((q.flags & 0x7910) | FLAGS.QR),
-    questions: questions ?? q.questions.map((v) => ({ ...v })),
-    answers: answers ?? [],
-    authority: authority ?? [],
-    additional: additional ?? [],
-  });
-  if (rcode !== undefined) {
-    setRcode(message, rcode, udp_payload_size);
-  }
-  return encodeMessage(message);
-}
-
-/** Decode raw RDATA bytes for a given RR type into structured `Rdata`. */
-export function decodeRdata(rtype: number | string, bytes: Bytes): Rdata {
-  const resolved = resolveRtype(rtype);
-  const raw = toBytes(bytes);
-  try {
-    return JSON.parse(getWasm().decodeRdataJson(resolved, raw)) as Rdata;
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Encode structured `Rdata` for a given RR type into raw wire RDATA bytes. */
-export function encodeRdata(rtype: number | string, value: Rdata): Uint8Array {
-  const resolved = resolveRtype(rtype);
-  const encoded = serializeRdata(value);
-  try {
-    return getWasm().encodeRdataJson(resolved, encoded);
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Fast zero-copy structural wire validation of a DNS message. */
-export function validateMessage(wire: Bytes): Validation {
-  const raw = toBytes(wire);
-  try {
-    return JSON.parse(getWasm().validateMessageJson(raw)) as Validation;
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Validate a DNS response wire message and verify QR, ID, opcode, and questions match `query`. */
-export function matchResponse(response: Bytes, query: Bytes): Validation {
-  const rawResp = toBytes(response);
-  const rawQuery = toBytes(query);
-  try {
-    return JSON.parse(getWasm().matchResponseJson(rawResp, rawQuery)) as Validation;
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Fast zero-copy extraction of A/AAAA records from the Answer section. */
-export function extractIps(wire: Bytes, rtype?: number | string): ExtractedIp[] {
-  const raw = toBytes(wire);
-  const resolved = rtype === undefined ? undefined : resolveRtype(rtype);
-  try {
-    const output =
-      resolved === undefined
-        ? getWasm().extractIpsJson(raw)
-        : getWasm().extractIpsJson(raw, resolved);
-    return JSON.parse(output) as ExtractedIp[];
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Convert a DNS wire message directly into Google/Cloudflare DNS-JSON format. */
-export function toDnsJson(wire: Bytes): DnsJson {
-  const raw = toBytes(wire);
-  try {
-    return JSON.parse(getWasm().toDnsJson(raw)) as DnsJson;
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
 /** Resolve a DNS record type mnemonic (e.g. `'HTTPS'`, `'TYPE65280'`) to its numeric type code. */
 export function typeCode(name: string): number {
   if (typeof name !== 'string') throw new TypeError('type name must be a string');
@@ -551,155 +409,308 @@ export function typeName(code: number): string {
   }
 }
 
-/**
- * Parse an IPv4 or IPv6 literal string (including compressed and embedded-IPv4 notations)
- * into raw 4-byte or 16-byte network-order octets via Rust `core::net::IpAddr`, or `null` if invalid.
- */
-export function parseIpBytes(ip: string): Uint8Array | null {
-  if (typeof ip !== 'string') return null;
-  const parsed = getWasm().parseIpBytes(ip);
-  return parsed ?? null;
+/** Create a new plain `DnsMessage` with empty defaults. */
+export function createMessage(options: Partial<DnsMessage> = {}): DnsMessage {
+  return {
+    id: options.id ?? 0,
+    flags: options.flags ?? 0,
+    questions: options.questions ?? [],
+    answers: options.answers ?? [],
+    authority: options.authority ?? [],
+    additional: options.additional ?? [],
+  };
 }
 
-/**
- * Return `true` if `ip` is a valid globally routable public IPv4 or IPv6 unicast address
- * suitable for RFC 7871 EDNS Client Subnet (ECS) forwarding.
- */
-export function isPublicIp(ip: string): boolean {
-  if (typeof ip !== 'string') return false;
-  return getWasm().isPublicIp(ip);
-}
-
-/**
- * Zero-JSON `wire -> wire` upstream query preparation:
- * Ensures EDNS(0) (`udpPayloadSize` default 4096, `DO` bit default `true`), injects masked
- * public ECS when `clientIp` is globally routable and no ECS option is present, and optionally
- * prefixes the RFC 1035 2-byte TCP length header via `domain::base::StreamTarget`.
- */
-export function prepareQueryWire(queryWire: Bytes, options: PrepareQueryWireOptions = {}): Uint8Array {
-  const raw = toBytes(queryWire);
-  const ipv4Prefix = integer(options.ipv4Prefix ?? 24, 32, 'ipv4Prefix');
-  const ipv6Prefix = integer(options.ipv6Prefix ?? 56, 128, 'ipv6Prefix');
-  const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
-  const dnssecOk = options.dnssecOk ?? true;
-  const tcpFramed = options.tcpFramed === true;
-  const clientIp = typeof options.clientIp === 'string' ? options.clientIp : undefined;
-  try {
-    return getWasm().prepareQueryWire(
-      raw,
-      clientIp,
-      ipv4Prefix,
-      ipv6Prefix,
-      udpPayloadSize,
-      dnssecOk,
-      tcpFramed,
-    );
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/**
- * Zero-JSON `wire -> wire` DNS error response builder (`SERVFAIL`, `NXDOMAIN`, `REFUSED`, etc.)
- * with optional RFC 8914 Extended DNS Error (`EDE`) and graceful 12-byte header fallback.
- */
-export function buildErrorResponse(
-  queryWire: Bytes,
-  options: BuildErrorResponseOptions = {},
-): Uint8Array {
-  const raw = toBytes(queryWire);
-  const rcode = integer(options.rcode ?? 2, 4095, 'rcode');
-  const edeCode = options.edeCode === undefined ? undefined : u16(options.edeCode, 'edeCode');
-  const edeText = options.edeText;
-  const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
-  const requireClientOpt = options.requireClientOptForEde ?? true;
-  try {
-    return getWasm().buildErrorResponseWire(
-      raw,
-      rcode,
-      edeCode,
-      edeText,
-      udpPayloadSize,
-      requireClientOpt,
-    );
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/**
- * Zero-JSON `wire -> wire` `A` / `AAAA` response builder with `StaticCompressor` owner-name pointer compression.
- * Accepts IP strings or raw 4-byte / 16-byte byte views (or an empty array for `NODATA` / `NXDOMAIN`).
- */
-export function buildIpResponse(
-  queryWire: Bytes,
-  ips: readonly (string | Bytes)[],
-  options: BuildIpResponseOptions = {},
-): Uint8Array {
-  const rawQuery = toBytes(queryWire);
-  const ttl = u32(options.ttl ?? 60, 'ttl');
-  const rcode = integer(options.rcode ?? 0, 4095, 'rcode');
-
-  const byteList: Uint8Array[] = [];
-  for (let i = 0; i < ips.length; i++) {
-    const item = ips[i]!;
-    if (typeof item === 'string') {
-      const parsed = parseIpBytes(item);
-      if (!parsed) throw new TypeError(`Invalid IP address literal: ${item}`);
-      byteList.push(parsed);
-    } else {
-      byteList.push(toBytes(item));
-    }
-  }
-
-  const inferredType =
-    options.rtype !== undefined
-      ? resolveRtype(options.rtype)
-      : byteList[0]?.byteLength === 16
-        ? TYPES.AAAA
-        : TYPES.A;
-  const stride = inferredType === TYPES.AAAA ? 16 : 4;
-  const packed = new Uint8Array(byteList.length * stride);
-  let offset = 0;
-  for (let i = 0; i < byteList.length; i++) {
-    const b = byteList[i]!;
-    if (b.byteLength !== stride) {
-      throw new RangeError(`Expected ${stride}-byte IP octets for rtype ${inferredType}, got ${b.byteLength}`);
-    }
-    packed.set(b, offset);
-    offset += stride;
-  }
-
-  try {
-    return getWasm().buildIpResponseWire(rawQuery, inferredType, packed, ttl, rcode);
-  } catch (error) {
-    throw toError(error);
-  }
-}
-
-/** Single-pass RFC 8467 EDNS(0) block padding directly on wire bytes without JSON roundtrips. */
-export function padMessageWire(
-  wire: Bytes,
-  blockSize?: number,
-  udpPayloadSize?: number,
-): Uint8Array {
+/** Parse a DNS wire-format message into a structured `ParsedMessage`. */
+export function parse(wire: Bytes, options?: ParseOptions): ParsedMessage {
   const raw = toBytes(wire);
-  if (blockSize !== undefined) {
-    if (!Number.isInteger(blockSize) || blockSize < 1 || blockSize > 65535) {
-      throw new RangeError('blockSize must be an integer in 1..65535');
-    }
-  }
-  const validatedPayload =
-    udpPayloadSize === undefined ? undefined : u16(udpPayloadSize, 'udpPayloadSize');
+  const includeDisplay = options?.includeDisplay === true;
+  let jsonStr: string;
   try {
-    return getWasm().padMessageWire(raw, blockSize, validatedPayload);
+    jsonStr = getWasm().parseMessageJson(raw, includeDisplay);
+  } catch (error) {
+    throw toError(error);
+  }
+  return attachHeaderFields(JSON.parse(jsonStr) as DnsMessage);
+}
+
+function encodeMessageInternal(msg: DnsMessage, options?: EncodeOptions): Uint8Array {
+  const input = serializeMessage(msg);
+  const encodedOptions = serializeEncodeOptions(options, false);
+  try {
+    return getWasm().encodeMessageJson(input, encodedOptions);
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/**
+ * Encode a response `DnsMessage`, enforce `maxBytes`, and verify query identity on wire.
+ * Defaults `stripAuth` to `true` when `options` is omitted. Returns `null` if size exceeds `maxBytes`.
+ */
+export function encodeResponseMessage(
+  msg: DnsMessage,
+  queryWire: Bytes,
+  maxBytes: number = 65535,
+  options?: EncodeOptions,
+): Uint8Array | null {
+  u32(maxBytes, 'maximum response bytes');
+  const input = serializeMessage(msg);
+  const original = toBytes(queryWire);
+  const encodedOptions = serializeEncodeOptions(options, true);
+  try {
+    return getWasm().encodeResponseJson(input, original, maxBytes, encodedOptions);
+  } catch (error) {
+    if (error === null) return null;
+    throw toError(error);
+  }
+}
+
+/**
+ * Encode a `DnsMessage` into DNS wire format in a single pass.
+ * Use `encode.response(msg, queryWire, maxBytes, options)` for checked response encoding.
+ */
+export const encode: {
+  (msg: DnsMessage, options?: EncodeOptions): Uint8Array;
+  readonly response: typeof encodeResponseMessage;
+} = Object.assign(encodeMessageInternal, {
+  response: encodeResponseMessage,
+});
+
+/** Decode raw RDATA bytes for a given RR type into structured `Rdata`. */
+export function decodeRdata(rtype: number | string, bytes: Bytes): Rdata {
+  const resolved = resolveRtype(rtype);
+  const raw = toBytes(bytes);
+  try {
+    return JSON.parse(getWasm().decodeRdataJson(resolved, raw)) as Rdata;
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/** Encode structured `Rdata` for a given RR type into raw wire RDATA bytes. */
+export function encodeRdata(rtype: number | string, value: Rdata): Uint8Array {
+  const resolved = resolveRtype(rtype);
+  const encoded = serializeRdata(value);
+  try {
+    return getWasm().encodeRdataJson(resolved, encoded);
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+/** Convert a DNS wire message directly into Google/Cloudflare DNS-JSON format. */
+export function toDnsJson(wire: Bytes): DnsJson {
+  const raw = toBytes(wire);
+  try {
+    return JSON.parse(getWasm().toDnsJson(raw)) as DnsJson;
   } catch (error) {
     throw toError(error);
   }
 }
 
 // ---------------------------------------------------------------------------
-// EDNS(0) helpers
+// IP & Wire Inspection Helpers (`ip.*` and `inspect()`)
+// ---------------------------------------------------------------------------
+
+export function parseIpBytes(ipStr: string): Uint8Array | null {
+  if (typeof ipStr !== 'string') return null;
+  return getWasm().parseIpBytes(ipStr) ?? null;
+}
+
+export function isPublicIp(ipStr: string): boolean {
+  if (typeof ipStr !== 'string') return false;
+  return getWasm().isPublicIp(ipStr);
+}
+
+export function extractIps(wire: Bytes, rtype?: number | string): ExtractedIp[] {
+  const raw = toBytes(wire);
+  const resolved = rtype === undefined ? undefined : resolveRtype(rtype);
+  try {
+    const output =
+      resolved === undefined
+        ? getWasm().extractIpsJson(raw)
+        : getWasm().extractIpsJson(raw, resolved);
+    return JSON.parse(output) as ExtractedIp[];
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+interface RawValidationDto {
+  valid: true;
+  id: number;
+  is_response: boolean;
+  rcode: number;
+  question_count: number;
+  answer_count: number;
+}
+
+function mapValidationDto(dto: RawValidationDto): Validation {
+  return {
+    valid: true,
+    id: dto.id,
+    isResponse: dto.is_response,
+    rcode: dto.rcode,
+    questionCount: dto.question_count,
+    answerCount: dto.answer_count,
+  };
+}
+
+export function validateWire(wire: Bytes, expectedQuery?: Bytes): Validation {
+  const raw = toBytes(wire);
+  try {
+    const jsonStr =
+      expectedQuery === undefined
+        ? getWasm().validateMessageJson(raw)
+        : getWasm().matchResponseJson(raw, toBytes(expectedQuery));
+    return mapValidationDto(JSON.parse(jsonStr) as RawValidationDto);
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+export function inspectHttpsWireInternal(responseWire: Bytes): HttpsSummary {
+  const raw = toBytes(responseWire);
+  let jsonStr: string;
+  try {
+    jsonStr = getWasm().inspectHttpsWireJson(raw);
+  } catch (error) {
+    throw toError(error);
+  }
+  const dto = JSON.parse(jsonStr) as {
+    rcode: number;
+    answerCount: number;
+    serviceModeCount: number;
+    echConfigs: string[];
+    alpn: string[];
+    ipv4Hints: number[][];
+    ipv6Hints: number[][];
+  };
+  return {
+    rcode: dto.rcode,
+    answerCount: dto.answerCount,
+    serviceModeCount: dto.serviceModeCount,
+    echConfigs: dto.echConfigs,
+    alpn: dto.alpn,
+    ipv4Hints: dto.ipv4Hints.map((b) => Uint8Array.from(b)),
+    ipv6Hints: dto.ipv6Hints.map((b) => Uint8Array.from(b)),
+  };
+}
+
+/**
+ * Rich Python-`requests`-style view over a validated DNS wire packet.
+ * Header fields are available immediately; `.ips`, `.https()`, `.json()`, and `.parse()` compute lazily on demand.
+ */
+export interface DnsPacketView extends Validation {
+  /** Validated wire bytes. */
+  readonly bytes: Uint8Array;
+  /** `true` when `rcode === 0` (`NOERROR`). */
+  readonly ok: boolean;
+  /** Lazily extracted `A` and `AAAA` answer records (`ExtractedIp[]`). */
+  readonly ips: readonly ExtractedIp[];
+  /** Lazily extracted `A` and `AAAA` IP address strings (`string[]`). */
+  readonly ipStrings: readonly string[];
+  /** First `ECHConfigList` Base64 string on a ServiceMode `HTTPS` answer, or `null`. */
+  readonly ech: string | null;
+  /** Filter extracted `A` (IPv4) answer records. */
+  ipv4s(): ExtractedIp[];
+  /** Filter extracted `AAAA` (IPv6) answer records. */
+  ipv6s(): ExtractedIp[];
+  /** Single-pass `HTTPS(65)` summary (`echConfigs`, `alpn`, `ipv4Hints`, `ipv6Hints`). */
+  https(): HttpsSummary;
+  /** Convert packet into RFC/Google/Cloudflare `application/dns-json` format. */
+  json(): DnsJson;
+  /** Decode full 38-RR structured `ParsedMessage`. */
+  parse(options?: ParseOptions): ParsedMessage;
+  /** Open a DNSSEC-safe fluent `DnsEditor` over this packet. */
+  edit(options?: DnsEditorOptions): DnsEditor;
+}
+
+let editorFactory: ((input: Bytes, options?: DnsEditorOptions) => DnsEditor) | undefined;
+
+export function registerEditorFactory(
+  fn: (input: Bytes, options?: DnsEditorOptions) => DnsEditor,
+): void {
+  editorFactory = fn;
+}
+
+/**
+ * Validate a DNS wire packet (and optionally verify it matches `expectedQuery` ID/opcode/questions)
+ * in a single zero-AST WASM scan, returning a rich `DnsPacketView`.
+ */
+export function inspect(wire: Bytes, expectedQuery?: Bytes): DnsPacketView {
+  const bytes = toBytes(wire);
+  const summary = validateWire(bytes, expectedQuery);
+  let cachedIps: ExtractedIp[] | undefined;
+  let cachedHttps: HttpsSummary | undefined;
+
+  const getIps = (): ExtractedIp[] => {
+    if (cachedIps === undefined) {
+      cachedIps = summary.answerCount > 0 ? extractIps(bytes) : [];
+    }
+    return cachedIps;
+  };
+
+  const getHttps = (): HttpsSummary => {
+    if (cachedHttps === undefined) {
+      cachedHttps = inspectHttpsWireInternal(bytes);
+    }
+    return cachedHttps;
+  };
+
+  return {
+    bytes,
+    valid: true,
+    id: summary.id,
+    ok: summary.rcode === 0,
+    isResponse: summary.isResponse,
+    rcode: summary.rcode,
+    questionCount: summary.questionCount,
+    answerCount: summary.answerCount,
+    get ips() {
+      return getIps();
+    },
+    get ipStrings() {
+      return getIps().map((item) => item.address);
+    },
+    get ech() {
+      return getHttps().echConfigs[0] ?? null;
+    },
+    ipv4s() {
+      return getIps().filter((item) => item.rtype === TYPES.A);
+    },
+    ipv6s() {
+      return getIps().filter((item) => item.rtype === TYPES.AAAA);
+    },
+    https: getHttps,
+    json() {
+      return toDnsJson(bytes);
+    },
+    parse(options?: ParseOptions) {
+      return parse(bytes, options);
+    },
+    edit(options?: DnsEditorOptions) {
+      if (!editorFactory) {
+        throw new Error('DnsEditor is not initialized');
+      }
+      return editorFactory(bytes, options);
+    },
+  };
+}
+
+/** IP & wire address toolkit. */
+export const ip = Object.freeze({
+  /** Parse an IPv4 or IPv6 literal into 4-byte or 16-byte network-order octets, or `null`. */
+  parseBytes: parseIpBytes,
+  /** Return `true` if `addr` is a globally routable public unicast IP suitable for ECS. */
+  isPublic: isPublicIp,
+  /** Fast zero-AST scan extracting `A` and `AAAA` answer records from wire bytes. */
+  extract: extractIps,
+});
+
+// ---------------------------------------------------------------------------
+// EDNS(0) Toolkit (`edns.*`)
 // ---------------------------------------------------------------------------
 
 interface OptRecord extends DnsRecord {
@@ -725,36 +736,37 @@ function optRecord(message: DnsMessage): OptRecord | undefined {
   return undefined;
 }
 
-/** Read parsed EDNS(0) metadata and options from a message's OPT record, or `null` if absent. */
 export function getEdns(message: DnsMessage): Edns | null {
   const rr = optRecord(message);
   if (!rr) return null;
   return {
-    udp_payload_size: rr.class,
-    extended_rcode: rr.ttl >>> 24,
+    udpPayloadSize: rr.class,
+    extendedRcode: rr.ttl >>> 24,
     version: (rr.ttl >>> 16) & 255,
     flags: rr.ttl & 65535,
     options: rr.rdata.Opt.options,
   };
 }
 
-/** Create or update the EDNS(0) OPT record on `message`. `udp_payload_size` is required when creating OPT. */
 export function setEdns<T extends DnsMessage>(message: T, value: EdnsInput): T {
   const old = optRecord(message);
-  if (!old && value.udp_payload_size === undefined) {
-    throw new Error('udp_payload_size is required when creating OPT');
+  if (!old && value.udpPayloadSize === undefined) {
+    throw new Error('udpPayloadSize is required when creating OPT');
   }
   const current = getEdns(message) ?? {
-    udp_payload_size: 0,
-    extended_rcode: 0,
+    udpPayloadSize: 0,
+    extendedRcode: 0,
     version: 0,
     flags: 0,
     options: [],
   };
-  const payload = u16(value.udp_payload_size ?? old?.class, 'udp_payload_size');
-  const ext = integer(value.extended_rcode ?? current.extended_rcode, 255, 'extended_rcode');
+  const payload = u16(value.udpPayloadSize ?? old?.class, 'udpPayloadSize');
+  const ext = integer(value.extendedRcode ?? current.extendedRcode, 255, 'extendedRcode');
   const version = integer(value.version ?? current.version, 255, 'version');
-  const flags = u16(value.flags ?? current.flags, 'EDNS flags');
+  let flags = u16(value.flags ?? current.flags, 'EDNS flags');
+  if (value.dnssecOk === true) flags |= EDNS_DO_BIT;
+  else if (value.dnssecOk === false) flags &= ~EDNS_DO_BIT;
+
   const options =
     value.options === undefined
       ? current.options
@@ -778,34 +790,30 @@ export function setEdns<T extends DnsMessage>(message: T, value: EdnsInput): T {
   return message;
 }
 
-/** Remove any EDNS(0) OPT record from `message.additional`. */
 export function removeEdns<T extends DnsMessage>(message: T): T {
   message.additional = message.additional.filter((r) => r.rtype !== TYPES.OPT);
   return message;
 }
 
-/** Get the raw payload bytes of an EDNS option by code, or `null` if not present. */
 export function getEdnsOption(message: DnsMessage, code: number): Uint8Array | null {
   u16(code, 'option code');
   const item = getEdns(message)?.options.find((v) => v.code === code);
   return item ? toBytes(item.data) : null;
 }
 
-/** Set (or replace) an EDNS option on an existing OPT record. */
 export function setEdnsOption<T extends DnsMessage>(
   message: T,
   code: number,
   data: Bytes,
 ): T {
   const rr = optRecord(message);
-  if (!rr) throw new Error('create OPT explicitly with setEdns first');
+  if (!rr) throw new Error('create OPT explicitly with edns.set first');
   u16(code, 'option code');
   const option = { code, data: Array.from(toBytes(data)) };
   rr.rdata.Opt.options = [...rr.rdata.Opt.options.filter((v) => v.code !== code), option];
   return message;
 }
 
-/** Remove all occurrences of an EDNS option by code from `message`. */
 export function removeEdnsOption<T extends DnsMessage>(message: T, code: number): T {
   u16(code, 'option code');
   const rr = optRecord(message);
@@ -817,7 +825,13 @@ export function removeEdnsOption<T extends DnsMessage>(message: T, code: number)
 
 export function encodeEcs(value: Ecs): Uint8Array {
   try {
-    return getWasm().encodeEcsJson(JSON.stringify(value));
+    return getWasm().encodeEcsJson(
+      JSON.stringify({
+        address: value.address,
+        source_prefix: value.sourcePrefix,
+        ...(value.scopePrefix !== undefined ? { scope_prefix: value.scopePrefix } : {}),
+      }),
+    );
   } catch (error) {
     throw toError(error);
   }
@@ -826,7 +840,16 @@ export function encodeEcs(value: Ecs): Uint8Array {
 export function decodeEcs(value: Bytes): DecodedEcs {
   const raw = toBytes(value);
   try {
-    return JSON.parse(getWasm().decodeEcsJson(raw)) as DecodedEcs;
+    const dto = JSON.parse(getWasm().decodeEcsJson(raw)) as {
+      address: string;
+      source_prefix: number;
+      scope_prefix: number;
+    };
+    return {
+      address: dto.address,
+      sourcePrefix: dto.source_prefix,
+      scopePrefix: dto.scope_prefix,
+    };
   } catch (error) {
     throw toError(error);
   }
@@ -910,12 +933,12 @@ export function decodeKeepalive(value: Bytes): TcpKeepalive {
   }
 }
 
-export function getTcpKeepalive(message: DnsMessage): TcpKeepalive | null {
+export function getKeepalive(message: DnsMessage): TcpKeepalive | null {
   const raw = getEdnsOption(message, EDNS_OPTIONS.TCP_KEEPALIVE);
   return raw ? decodeKeepalive(raw) : null;
 }
 
-export function setTcpKeepalive<T extends DnsMessage>(
+export function setKeepalive<T extends DnsMessage>(
   message: T,
   value: TcpKeepalive = {},
 ): T {
@@ -949,46 +972,10 @@ export function setPadding<T extends DnsMessage>(message: T, length: number): T 
   return setEdnsOption(message, EDNS_OPTIONS.PADDING, encodePadding(length));
 }
 
-/**
- * Apply RFC 8467 EDNS(0) block padding to `message` in-place so its encoded wire length is an exact multiple of `blockSize`.
- * Defaults `blockSize` to 128 for queries and 468 for responses. Creates OPT with `udpPayloadSize ?? 1232` if absent.
- * For single-pass wire encoding without mutating the message object, prefer `encodeMessage(msg, { pad_block_size })` or `editMessage(wire).pad().toWire()`.
- */
-export function padMessage<T extends DnsMessage>(
-  message: T,
-  blockSize?: number,
-  udpPayloadSize?: number,
-): T {
-  const isResponse = (message.flags & FLAGS.QR) !== 0;
-  const targetBlock = blockSize ?? (isResponse ? 468 : 128);
-  if (!Number.isInteger(targetBlock) || targetBlock < 1 || targetBlock > 65535) {
-    throw new RangeError('blockSize must be an integer in 1..65535');
-  }
-  const existingOpt = optRecord(message);
-  if (!existingOpt) {
-    setEdns(message, { udp_payload_size: udpPayloadSize ?? 1232 });
-  } else if (udpPayloadSize !== undefined) {
-    setEdns(message, { udp_payload_size: udpPayloadSize });
-  }
-  setPadding(message, 0);
-  const baseLength = encodeMessage(message).byteLength;
-  const remainder = baseLength % targetBlock;
-  const padLength = remainder === 0 ? 0 : targetBlock - remainder;
-  if (baseLength + padLength > 65535) {
-    throw new RangeError('padded DNS message exceeds 65535 bytes');
-  }
-  if (padLength > 0) {
-    setPadding(message, padLength);
-  }
-  return message;
-}
-
-/** Read the full 12-bit RCODE (header 4-bit RCODE combined with EDNS extended 8-bit RCODE). */
 export function getRcode(message: DnsMessage): number {
-  return (message.flags & 15) | ((getEdns(message)?.extended_rcode ?? 0) << 4);
+  return (message.flags & 15) | ((getEdns(message)?.extendedRcode ?? 0) << 4);
 }
 
-/** Set the full 12-bit RCODE (updating OPT extended RCODE when needed or when OPT already exists). */
 export function setRcode<T extends DnsMessage>(
   message: T,
   rcode: number,
@@ -998,16 +985,113 @@ export function setRcode<T extends DnsMessage>(
   u16(message.flags, 'flags');
   if (rcode > 15 || optRecord(message)) {
     setEdns(message, {
-      extended_rcode: rcode >>> 4,
-      ...(udpPayloadSize !== undefined ? { udp_payload_size: udpPayloadSize } : {}),
+      extendedRcode: rcode >>> 4,
+      ...(udpPayloadSize !== undefined ? { udpPayloadSize } : {}),
     });
   }
   message.flags = (message.flags & ~15) | (rcode & 15);
   return message;
 }
 
+/**
+ * Unified RFC 8467 EDNS(0) block padding:
+ * - Given `Bytes`, runs single-pass `wire -> wire` WASM padding and returns padded `Uint8Array`.
+ * - Given `DnsMessage`, mutates `message` OPT padding in-place and returns `message`.
+ */
+export function pad(wire: Bytes, blockSize?: number, udpPayloadSize?: number): Uint8Array;
+export function pad<T extends DnsMessage>(
+  message: T,
+  blockSize?: number,
+  udpPayloadSize?: number,
+): T;
+export function pad(
+  input: Bytes | DnsMessage,
+  blockSize?: number,
+  udpPayloadSize?: number,
+): Uint8Array | DnsMessage {
+  if (blockSize !== undefined) {
+    if (!Number.isInteger(blockSize) || blockSize < 1 || blockSize > 65535) {
+      throw new RangeError('blockSize must be an integer in 1..65535');
+    }
+  }
+  const validatedPayload =
+    udpPayloadSize === undefined ? undefined : u16(udpPayloadSize, 'udpPayloadSize');
+
+  if (!isDnsMessage(input)) {
+    const raw = toBytes(input);
+    try {
+      return getWasm().padMessageWire(raw, blockSize, validatedPayload);
+    } catch (error) {
+      throw toError(error);
+    }
+  }
+
+  const isResp = (input.flags & FLAGS.QR) !== 0;
+  const targetBlock = blockSize ?? (isResp ? 468 : 128);
+  const existingOpt = optRecord(input);
+  if (!existingOpt) {
+    setEdns(input, { udpPayloadSize: validatedPayload ?? 1232 });
+  } else if (validatedPayload !== undefined) {
+    setEdns(input, { udpPayloadSize: validatedPayload });
+  }
+  setPadding(input, 0);
+  const baseLength = encodeMessageInternal(input).byteLength;
+  const remainder = baseLength % targetBlock;
+  const padLength = remainder === 0 ? 0 : targetBlock - remainder;
+  if (baseLength + padLength > 65535) {
+    throw new RangeError('padded DNS message exceeds 65535 bytes');
+  }
+  if (padLength > 0) {
+    setPadding(input, padLength);
+  }
+  return input;
+}
+
+/** Cohesive EDNS(0) toolkit (`edns.*`). */
+export const edns = Object.freeze({
+  options: EDNS_OPTIONS,
+  get: getEdns,
+  set: setEdns,
+  remove: removeEdns,
+  getOption: getEdnsOption,
+  setOption: setEdnsOption,
+  removeOption: removeEdnsOption,
+  getRcode,
+  setRcode,
+  ecs: Object.freeze({
+    encode: encodeEcs,
+    decode: decodeEcs,
+    get: getEcs,
+    set: setEcs,
+  }),
+  ede: Object.freeze({
+    encode: encodeEde,
+    decode: decodeEde,
+    get: getEde,
+    set: setEde,
+  }),
+  cookie: Object.freeze({
+    encode: encodeCookie,
+    decode: decodeCookie,
+    get: getCookie,
+    set: setCookie,
+  }),
+  keepalive: Object.freeze({
+    encode: encodeKeepalive,
+    decode: decodeKeepalive,
+    get: getKeepalive,
+    set: setKeepalive,
+  }),
+  padding: Object.freeze({
+    encode: encodePadding,
+    decode: decodePadding,
+    get: getPadding,
+    set: setPadding,
+  }),
+});
+
 // ---------------------------------------------------------------------------
-// SVCB / HTTPS SvcParam helpers
+// SVCB / HTTPS Parameter Toolkit (`svcb.*`)
 // ---------------------------------------------------------------------------
 
 function serviceBinding(record: DnsRecord): ServiceBinding {
@@ -1079,8 +1163,330 @@ export function removeSvcParam<T extends DnsRecord>(record: T, key: number): T {
   return record;
 }
 
+/** Cohesive RFC 9460 SVCB / HTTPS parameter toolkit (`svcb.*`). */
+export const svcb = Object.freeze({
+  params: SVC_PARAMS,
+  encodeParam: encodeSvcParam,
+  decodeParam: decodeSvcParam,
+  getParam: getSvcParam,
+  setParam: setSvcParam,
+  removeParam: removeSvcParam,
+});
+
 // ---------------------------------------------------------------------------
-// Plain DnsMessage record helpers (with optional RRset invalidation tracking)
+// High-Level Intent Verbs: `query()` and `reply()`
+// ---------------------------------------------------------------------------
+
+/**
+ * Zero-JSON `wire -> wire` upstream query preparation:
+ * Ensures EDNS(0) (`udpPayloadSize` default `4096`, `DO` bit default `true`), injects masked
+ * public ECS when `clientIp` is globally routable, and optionally prefixes the 2-byte TCP length header.
+ */
+export function prepareQuery(queryWire: Bytes, options: PrepareQueryOptions = {}): Uint8Array {
+  const raw = toBytes(queryWire);
+  const ipv4Prefix = integer(options.ipv4Prefix ?? 24, 32, 'ipv4Prefix');
+  const ipv6Prefix = integer(options.ipv6Prefix ?? 56, 128, 'ipv6Prefix');
+  const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
+  const dnssecOk = options.dnssecOk ?? true;
+  const tcp = options.tcp === true;
+  const clientIp = typeof options.clientIp === 'string' ? options.clientIp : undefined;
+  try {
+    return getWasm().prepareQueryWire(
+      raw,
+      clientIp,
+      ipv4Prefix,
+      ipv6Prefix,
+      udpPayloadSize,
+      dnssecOk,
+      tcp,
+    );
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+function buildQueryInternal(
+  name: string,
+  rtype: number | string = TYPES.A,
+  options: QueryOptions = {},
+): Uint8Array {
+  if (typeof name !== 'string') throw new TypeError('name must be a string');
+  const resolvedType = resolveRtype(rtype);
+  const id = u16(options.id ?? 0, 'id');
+  const flags = u16(options.flags ?? FLAGS.RD, 'flags');
+  const qclass = u16(options.class ?? 1, 'class');
+
+  let wire: Uint8Array;
+  try {
+    wire = getWasm().buildQuery(name, resolvedType, id, flags, qclass);
+  } catch (error) {
+    throw toError(error);
+  }
+
+  const hasEdns = Boolean(options.edns) || options.clientIp !== undefined || options.ecs !== undefined;
+  if (!hasEdns && options.pad === undefined && !options.tcp) {
+    return wire;
+  }
+
+  const ednsCfg = typeof options.edns === 'object' && options.edns !== null ? options.edns : undefined;
+  const udpPayloadSize = ednsCfg?.udpPayloadSize ?? 4096;
+  const dnssecOk = ednsCfg?.dnssecOk ?? true;
+
+  if (options.ecs === undefined && options.pad === undefined) {
+    return prepareQuery(wire, {
+      clientIp: options.clientIp,
+      ipv4Prefix: options.ipv4Prefix,
+      ipv6Prefix: options.ipv6Prefix,
+      udpPayloadSize,
+      dnssecOk,
+      tcp: options.tcp,
+    });
+  }
+
+  const msg = parse(wire);
+  setEdns(msg, { udpPayloadSize, dnssecOk });
+  if (options.ecs !== undefined) {
+    setEcs(msg, options.ecs);
+  } else if (typeof options.clientIp === 'string' && isPublicIp(options.clientIp)) {
+    const isV6 = options.clientIp.includes(':');
+    setEcs(msg, {
+      address: options.clientIp.trim(),
+      sourcePrefix: isV6 ? (options.ipv6Prefix ?? 56) : (options.ipv4Prefix ?? 24),
+    });
+  }
+  const padBlockSize =
+    options.pad === true ? 128 : typeof options.pad === 'number' ? options.pad : undefined;
+  const encoded = encodeMessageInternal(msg, {
+    ...(padBlockSize !== undefined ? { padBlockSize, padUdpPayloadSize: udpPayloadSize } : {}),
+  });
+  if (!options.tcp) return encoded;
+  const framed = new Uint8Array(encoded.byteLength + 2);
+  framed[0] = (encoded.byteLength >>> 8) & 0xff;
+  framed[1] = encoded.byteLength & 0xff;
+  framed.set(encoded, 2);
+  return framed;
+}
+
+/**
+ * Build a DNS query wire packet (`dns.query('example.com', 'A', options?)`),
+ * or prepare an incoming query wire packet via `dns.query.prepare(wire, options?)`.
+ */
+export const query: {
+  (name: string, rtype?: number | string, options?: QueryOptions): Uint8Array;
+  readonly prepare: typeof prepareQuery;
+} = Object.assign(buildQueryInternal, {
+  prepare: prepareQuery,
+});
+
+function buildIpReply(
+  queryInput: Bytes | DnsMessage,
+  ips: readonly (string | Bytes)[],
+  options: { rtype?: number | string | undefined; ttl?: number | undefined; rcode?: number | undefined } = {},
+): Uint8Array {
+  const rawQuery = isDnsMessage(queryInput) ? encodeMessageInternal(queryInput) : toBytes(queryInput);
+  const ttl = u32(options.ttl ?? 60, 'ttl');
+  const rcode = integer(options.rcode ?? 0, 4095, 'rcode');
+
+  const byteList: Uint8Array[] = [];
+  for (let i = 0; i < ips.length; i++) {
+    const item = ips[i]!;
+    if (typeof item === 'string') {
+      const parsed = parseIpBytes(item);
+      if (!parsed) throw new TypeError(`Invalid IP address literal: ${item}`);
+      byteList.push(parsed);
+    } else {
+      byteList.push(toBytes(item));
+    }
+  }
+
+  const inferredType =
+    options.rtype !== undefined
+      ? resolveRtype(options.rtype)
+      : byteList[0]?.byteLength === 16
+        ? TYPES.AAAA
+        : TYPES.A;
+  const stride = inferredType === TYPES.AAAA ? 16 : 4;
+  const packed = new Uint8Array(byteList.length * stride);
+  let offset = 0;
+  for (let i = 0; i < byteList.length; i++) {
+    const b = byteList[i]!;
+    if (b.byteLength !== stride) {
+      throw new RangeError(
+        `Expected ${stride}-byte IP octets for rtype ${inferredType}, got ${b.byteLength}`,
+      );
+    }
+    packed.set(b, offset);
+    offset += stride;
+  }
+
+  try {
+    return getWasm().buildIpResponseWire(rawQuery, inferredType, packed, ttl, rcode);
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+function buildErrorReply(
+  queryInput: Bytes | DnsMessage,
+  rcode: number,
+  options: ErrorReplyOptions = {},
+): Uint8Array {
+  const raw = isDnsMessage(queryInput) ? encodeMessageInternal(queryInput) : toBytes(queryInput);
+  const validatedRcode = integer(rcode, 4095, 'rcode');
+  const edeCode = options.edeCode === undefined ? undefined : u16(options.edeCode, 'edeCode');
+  const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
+  const requireClientOpt = options.requireClientOptForEde ?? true;
+  try {
+    return getWasm().buildErrorResponseWire(
+      raw,
+      validatedRcode,
+      edeCode,
+      options.edeText,
+      udpPayloadSize,
+      requireClientOpt,
+    );
+  } catch (error) {
+    throw toError(error);
+  }
+}
+
+function isDnsRecordItem(value: unknown): value is DnsRecord {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'name' in value &&
+    'rtype' in value &&
+    'rdata' in value
+  );
+}
+
+function replyInternal(
+  queryInput: Bytes | DnsMessage,
+  answersOrIps?: readonly (DnsRecord | string | Bytes)[],
+  options: ReplyOptions = {},
+): Uint8Array {
+  const list = answersOrIps ?? [];
+  const hasRecords = list.length > 0 && isDnsRecordItem(list[0]);
+  const canUseFastIpPath =
+    !hasRecords &&
+    options.id === undefined &&
+    options.flags === undefined &&
+    options.ra !== false &&
+    options.questions === undefined &&
+    options.authority === undefined &&
+    options.additional === undefined &&
+    options.edeCode === undefined &&
+    options.pad === undefined;
+
+  if (canUseFastIpPath) {
+    return buildIpReply(queryInput, list as readonly (string | Bytes)[], {
+      rtype: options.rtype,
+      ttl: options.ttl,
+      rcode: options.rcode,
+    });
+  }
+
+  const q = isDnsMessage(queryInput) ? queryInput : parse(queryInput);
+  const raBit = options.ra === false ? 0 : FLAGS.RA;
+  const defaultFlags = (q.flags & 0x7910) | FLAGS.QR | raBit;
+  const ownerName = q.questions[0]?.name ?? '.';
+  const ttl = u32(options.ttl ?? 60, 'ttl');
+
+  const answers: DnsRecord[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]!;
+    if (isDnsRecordItem(item)) {
+      answers.push(item);
+    } else {
+      const octets = typeof item === 'string' ? parseIpBytes(item) : toBytes(item);
+      if (!octets || (octets.byteLength !== 4 && octets.byteLength !== 16)) {
+        throw new TypeError('Invalid IP answer element');
+      }
+      if (octets.byteLength === 4) {
+        answers.push({
+          name: ownerName,
+          rtype: TYPES.A,
+          class: 1,
+          ttl,
+          rdata: { A: { addr: `${octets[0]!}.${octets[1]!}.${octets[2]!}.${octets[3]!}` } },
+        });
+      } else {
+        const groups = new Array<string>(8);
+        for (let g = 0; g < 8; g++) {
+          groups[g] = (((octets[g * 2]! << 8) | octets[g * 2 + 1]!) >>> 0).toString(16);
+        }
+        answers.push({
+          name: ownerName,
+          rtype: TYPES.AAAA,
+          class: 1,
+          ttl,
+          rdata: { Aaaa: { addr: groups.join(':') } },
+        });
+      }
+    }
+  }
+
+  const message = createMessage({
+    id: options.id ?? q.id,
+    flags: options.flags ?? defaultFlags,
+    questions: options.questions ?? q.questions.map((v) => ({ ...v })),
+    answers,
+    authority: options.authority ?? [],
+    additional: options.additional ?? [],
+  });
+
+  if (options.rcode !== undefined) {
+    setRcode(message, options.rcode, options.udpPayloadSize);
+  }
+  if (options.edeCode !== undefined) {
+    if (!optRecord(message)) {
+      setEdns(message, { udpPayloadSize: options.udpPayloadSize ?? 4096 });
+    }
+    setEde(
+      message,
+      options.edeText !== undefined
+        ? { code: options.edeCode, text: options.edeText }
+        : { code: options.edeCode },
+    );
+  }
+
+  const padBlockSize =
+    options.pad === true ? 468 : typeof options.pad === 'number' ? options.pad : undefined;
+  return encodeMessageInternal(message, {
+    ...(padBlockSize !== undefined
+      ? { padBlockSize, padUdpPayloadSize: options.udpPayloadSize }
+      : {}),
+  });
+}
+
+/**
+ * Build a DNS response wire packet echoing query ID, questions, and flags (`dns.reply(query, ['1.1.1.1'])`),
+ * with semantic helpers `reply.ips`, `reply.nodata`, `reply.nxdomain`, `reply.servfail`, and `reply.error`.
+ */
+export const reply: {
+  (
+    query: Bytes | DnsMessage,
+    answersOrIps?: readonly (DnsRecord | string | Bytes)[],
+    options?: ReplyOptions,
+  ): Uint8Array;
+  readonly ips: typeof buildIpReply;
+  readonly nodata: (query: Bytes | DnsMessage, options?: { ttl?: number | undefined }) => Uint8Array;
+  readonly nxdomain: (query: Bytes | DnsMessage) => Uint8Array;
+  readonly servfail: (query: Bytes | DnsMessage, options?: ErrorReplyOptions) => Uint8Array;
+  readonly error: typeof buildErrorReply;
+} = Object.assign(replyInternal, {
+  ips: buildIpReply,
+  nodata: (queryInput: Bytes | DnsMessage, options?: { ttl?: number | undefined }) =>
+    buildIpReply(queryInput, [], { rtype: TYPES.A, ttl: options?.ttl ?? 60, rcode: 0 }),
+  nxdomain: (queryInput: Bytes | DnsMessage) =>
+    buildIpReply(queryInput, [], { rtype: TYPES.A, ttl: 60, rcode: 3 }),
+  servfail: (queryInput: Bytes | DnsMessage, options?: ErrorReplyOptions) =>
+    buildErrorReply(queryInput, 2, options),
+  error: buildErrorReply,
+});
+
+// ---------------------------------------------------------------------------
+// Plain DnsMessage Record Helpers (used by `DnsEditor` and `rr.*`)
 // ---------------------------------------------------------------------------
 
 function trackRrset(invalidated: DnsQuestion[] | undefined, record: DnsQuestion): void {
@@ -1132,7 +1538,6 @@ function normalizeRecordInput(records: DnsRecord | readonly DnsRecord[]): readon
   return Array.isArray(records) ? records : [records as DnsRecord];
 }
 
-/** Add one or more records to a section of `message`, optionally recording affected RRsets. */
 export function addRecords<T extends DnsMessage>(
   message: T,
   records: DnsRecord | readonly DnsRecord[],
@@ -1149,7 +1554,6 @@ export function addRecords<T extends DnsMessage>(
   return message;
 }
 
-/** Remove records matching `filter` from `message`, optionally recording affected RRsets. */
 export function removeRecords<T extends DnsMessage>(
   message: T,
   filter: RecordFilter,
@@ -1173,7 +1577,6 @@ export function removeRecords<T extends DnsMessage>(
   return message;
 }
 
-/** Replace records matching `filter` with `records`, optionally recording affected RRsets. */
 export function replaceRecords<T extends DnsMessage>(
   message: T,
   filter: RecordFilter,
@@ -1221,10 +1624,6 @@ export function replaceRecords<T extends DnsMessage>(
   return message;
 }
 
-/**
- * Update TTL on records matching `filter` (skips OPT and RRSIG unless `filter.rtype` explicitly targets them).
- * Optionally records affected RRsets.
- */
 export function setTtl<T extends DnsMessage>(
   message: T,
   ttl: number,
@@ -1247,10 +1646,6 @@ export function setTtl<T extends DnsMessage>(
   return message;
 }
 
-/**
- * Rename owner `name` on records matching `filter` (skips OPT and RRSIG unless `filter.rtype` explicitly targets them).
- * Records both old and new RRsets when `invalidated` is supplied.
- */
 export function setRecordName<T extends DnsMessage>(
   message: T,
   newName: string,
@@ -1276,7 +1671,6 @@ export function setRecordName<T extends DnsMessage>(
   return message;
 }
 
-/** Rewrite a question entry (default index 0) in `message.questions`. */
 export function rewriteQuery<T extends DnsMessage>(
   message: T,
   next: RewriteQueryInput,

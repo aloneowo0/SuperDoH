@@ -42,7 +42,7 @@ export interface DnsQuestion {
 export interface DnsRecord extends DnsQuestion {
   ttl: number;
   rdata: Rdata;
-  /** Optional zonefile presentation string. Computed only when `parseMessage(wire, { includeDisplay: true })`. */
+  /** Optional zonefile presentation string. Computed only when `parse(wire, { includeDisplay: true })`. */
   data?: string | undefined;
 }
 
@@ -58,9 +58,9 @@ export interface DnsMessage {
 
 export interface ParsedMessage extends DnsMessage {
   /** Read-only header snapshots derived at parse time; edit `flags`, not these fields. */
-  readonly is_response: boolean;
+  readonly isResponse: boolean;
   readonly opcode: number;
-  /** Header-only 4-bit RCODE. Use `getRcode` for extended 12-bit EDNS RCODE. */
+  /** Header-only 4-bit RCODE. Use `edns.getRcode(msg)` or `inspect(wire).rcode` for extended 12-bit EDNS RCODE. */
   readonly rcode: number;
   readonly truncated: boolean;
 }
@@ -71,13 +71,14 @@ export interface ParseOptions {
 }
 
 export interface EncodeOptions {
-  strip_message_authentication?: boolean | undefined;
-  /** Clear AD and remove RRSIGs covering these exact RRsets (case-insensitive owner). */
-  invalidate_rrsets?: DnsQuestion[] | undefined;
-  /** Apply RFC 8467 EDNS(0) block padding in a single encode pass (1..65535; e.g. 128 query / 468 response). */
-  pad_block_size?: number | undefined;
-  /** Optional EDNS UDP payload size used when `pad_block_size` creates or updates OPT (default 1232 when creating). */
-  pad_udp_payload_size?: number | undefined;
+  /** Strip `TSIG` and `SIG(0)` message authentication records before encoding. Default `false` (`true` on `encode.response`). */
+  stripAuth?: boolean | undefined;
+  /** Clear `AD` and strip `RRSIG`s covering these exact RRsets (case-insensitive owner). */
+  invalidateRrsets?: readonly DnsQuestion[] | undefined;
+  /** Apply RFC 8467 EDNS(0) block padding in a single encode pass (`1..65535`; e.g. `128` query / `468` response). */
+  padBlockSize?: number | undefined;
+  /** Optional EDNS UDP payload size used when `padBlockSize` creates or updates OPT (default `1232` when creating). */
+  padUdpPayloadSize?: number | undefined;
 }
 
 export interface DnsEditorOptions extends ParseOptions {
@@ -85,81 +86,34 @@ export interface DnsEditorOptions extends ParseOptions {
   clone?: boolean | undefined;
 }
 
-export interface BuildQueryOptions {
-  flags?: number | undefined;
-  class?: number | undefined;
-}
-
-export interface BuildResponseOptions {
-  id?: number | undefined;
-  flags?: number | undefined;
-  questions?: DnsQuestion[] | undefined;
-  answers?: DnsRecord[] | undefined;
-  authority?: DnsRecord[] | undefined;
-  additional?: DnsRecord[] | undefined;
-  rcode?: number | undefined;
-  udp_payload_size?: number | undefined;
-}
-
-export interface PrepareQueryWireOptions {
-  /** Client IP string (e.g. `CF-Connecting-IP`); injected as masked ECS only when public unicast. */
-  clientIp?: string | null | undefined;
-  /** IPv4 ECS prefix length (0..32). Default `24`. */
-  ipv4Prefix?: number | undefined;
-  /** IPv6 ECS prefix length (0..128). Default `56`. */
-  ipv6Prefix?: number | undefined;
-  /** EDNS(0) UDP payload size. Default `4096`. */
-  udpPayloadSize?: number | undefined;
-  /** Set the EDNS(0) `DO` (DNSSEC OK) bit. Default `true`. */
-  dnssecOk?: boolean | undefined;
-  /** Prepend RFC 1035 2-byte big-endian TCP length header via `domain::base::StreamTarget`. Default `false`. */
-  tcpFramed?: boolean | undefined;
-}
-
-export interface BuildErrorResponseOptions {
-  /** Full 12-bit RCODE (`0..4095`). Default `2` (`SERVFAIL`). */
-  rcode?: number | undefined;
-  /** Optional RFC 8914 Extended DNS Error code. */
-  edeCode?: number | undefined;
-  /** Optional UTF-8 Extended DNS Error text. */
-  edeText?: string | undefined;
-  /** EDNS(0) UDP payload size when emitting an OPT record. Default `4096`. */
-  udpPayloadSize?: number | undefined;
-  /** Only attach EDE when the client query carried an OPT record. Default `true`. */
-  requireClientOptForEde?: boolean | undefined;
-}
-
-export interface BuildIpResponseOptions {
-  /** Answer record type (`1` / `'A'` or `28` / `'AAAA'`). Inferred from first IP or defaults to `'A'`. */
-  rtype?: number | string | undefined;
-  /** Answer TTL in seconds. Default `60`. */
-  ttl?: number | undefined;
-  /** Full 12-bit RCODE (`0..4095`). Default `0` (`NOERROR`). */
-  rcode?: number | undefined;
-}
-
 export interface Edns {
-  udp_payload_size: number;
-  extended_rcode: number;
+  udpPayloadSize: number;
+  extendedRcode: number;
   version: number;
   flags: number;
   options: EdnsOption[];
 }
 
-export type EdnsInput = {
-  [K in keyof Edns]?: Edns[K] | undefined;
-};
+export interface EdnsInput {
+  udpPayloadSize?: number | undefined;
+  extendedRcode?: number | undefined;
+  version?: number | undefined;
+  flags?: number | undefined;
+  /** Convenience toggle for the EDNS `DO` (`0x8000`) DNSSEC OK bit. */
+  dnssecOk?: boolean | undefined;
+  options?: readonly EdnsOption[] | undefined;
+}
 
 export interface Ecs {
   address: string;
-  source_prefix: number;
-  scope_prefix?: number | undefined;
+  sourcePrefix: number;
+  scopePrefix?: number | undefined;
 }
 
 export interface DecodedEcs {
   address: string;
-  source_prefix: number;
-  scope_prefix: number;
+  sourcePrefix: number;
+  scopePrefix: number;
 }
 
 export interface Ede {
@@ -182,13 +136,93 @@ export interface TcpKeepalive {
   timeout?: number | undefined;
 }
 
+export interface QueryOptions {
+  /** 16-bit DNS transaction ID (`0..65535`). Defaults to `0` unless specified. */
+  id?: number | undefined;
+  /** 16-bit header flags. Default `FLAGS.RD` (`0x0100`). */
+  flags?: number | undefined;
+  /** Question class. Default `1` (`IN`). */
+  class?: number | undefined;
+  /** Attach EDNS(0) (`true` uses `{ udpPayloadSize: 4096, dnssecOk: true }`). */
+  edns?: boolean | { udpPayloadSize?: number | undefined; dnssecOk?: boolean | undefined } | undefined;
+  /** Client IP (e.g. `CF-Connecting-IP`); automatically validated as public unicast and masked into ECS. */
+  clientIp?: string | null | undefined;
+  /** IPv4 ECS mask prefix when `clientIp` is supplied. Default `24`. */
+  ipv4Prefix?: number | undefined;
+  /** IPv6 ECS mask prefix when `clientIp` is supplied. Default `56`. */
+  ipv6Prefix?: number | undefined;
+  /** Explicit ECS option (overrides `clientIp` when set). */
+  ecs?: Ecs | undefined;
+  /** Apply RFC 8467 query padding (`true` pads to `128`-byte blocks, or pass explicit block size). */
+  pad?: boolean | number | undefined;
+  /** Prepend RFC 1035 2-byte big-endian TCP length header via `domain::base::StreamTarget`. Default `false`. */
+  tcp?: boolean | undefined;
+}
+
+export interface PrepareQueryOptions {
+  /** Client IP string (e.g. `CF-Connecting-IP`); injected as masked ECS only when public unicast. */
+  clientIp?: string | null | undefined;
+  /** IPv4 ECS prefix length (`0..32`). Default `24`. */
+  ipv4Prefix?: number | undefined;
+  /** IPv6 ECS prefix length (`0..128`). Default `56`. */
+  ipv6Prefix?: number | undefined;
+  /** EDNS(0) UDP payload size. Default `4096`. */
+  udpPayloadSize?: number | undefined;
+  /** Set the EDNS(0) `DO` (DNSSEC OK) bit. Default `true`. */
+  dnssecOk?: boolean | undefined;
+  /** Prepend RFC 1035 2-byte big-endian TCP length header via `domain::base::StreamTarget`. Default `false`. */
+  tcp?: boolean | undefined;
+}
+
+export interface ReplyOptions {
+  /** Explicit response ID (defaults to echoing query ID). */
+  id?: number | undefined;
+  /** Explicit 16-bit flags (defaults to echoing `OPCODE | RD | CD` with `QR=1` and `RA=true`). */
+  flags?: number | undefined;
+  /** Set `RA` (`Recursion Available`) bit when `flags` is not explicitly provided. Default `true`. */
+  ra?: boolean | undefined;
+  /** Explicit question list override. */
+  questions?: DnsQuestion[] | undefined;
+  /** Authority section records (when building full `DnsMessage` replies). */
+  authority?: DnsRecord[] | undefined;
+  /** Additional section records (when building full `DnsMessage` replies). */
+  additional?: DnsRecord[] | undefined;
+  /** Answer RR type (`'A'` / `1` or `'AAAA'` / `28`) when replying with IP addresses or empty NODATA. */
+  rtype?: number | string | undefined;
+  /** Answer TTL in seconds for IP replies. Default `60`. */
+  ttl?: number | undefined;
+  /** Full 12-bit RCODE (`0..4095`). Default `0` (`NOERROR`). */
+  rcode?: number | undefined;
+  /** Optional RFC 8914 Extended DNS Error code. */
+  edeCode?: number | undefined;
+  /** Optional UTF-8 Extended DNS Error text. */
+  edeText?: string | undefined;
+  /** EDNS(0) UDP payload size when emitting an OPT record. Default `4096`. */
+  udpPayloadSize?: number | undefined;
+  /** Only attach EDE on error responses when the client query carried an OPT record. Default `true`. */
+  requireClientOptForEde?: boolean | undefined;
+  /** Apply RFC 8467 response block padding (`true` pads to `468`-byte blocks, or pass explicit block size). */
+  pad?: boolean | number | undefined;
+}
+
+export interface ErrorReplyOptions {
+  /** Optional RFC 8914 Extended DNS Error code. */
+  edeCode?: number | undefined;
+  /** Optional UTF-8 Extended DNS Error text. */
+  edeText?: string | undefined;
+  /** EDNS(0) UDP payload size when emitting an OPT record. Default `4096`. */
+  udpPayloadSize?: number | undefined;
+  /** Only attach EDE when the client query carried an OPT record. Default `true`. */
+  requireClientOptForEde?: boolean | undefined;
+}
+
 export interface Validation {
   valid: true;
   id: number;
-  is_response: boolean;
+  isResponse: boolean;
   rcode: number;
-  question_count: number;
-  answer_count: number;
+  questionCount: number;
+  answerCount: number;
 }
 
 export interface ExtractedIp {
@@ -196,6 +230,23 @@ export interface ExtractedIp {
   rtype: number;
   address: string;
   bytes: number[];
+}
+
+export interface HttpsSummary {
+  /** Full 12-bit RCODE (including extended OPT RCODE). */
+  rcode: number;
+  /** Total RR count in the Answer section. */
+  answerCount: number;
+  /** Number of ServiceMode (`priority > 0`) HTTPS records in the Answer section. */
+  serviceModeCount: number;
+  /** Distinct canonical Base64 ECHConfigList strings found in ServiceMode HTTPS answers. */
+  echConfigs: string[];
+  /** UTF-8 ALPN protocol IDs from the first ServiceMode HTTPS answer carrying ALPN. */
+  alpn: string[];
+  /** Raw 4-byte IPv4 hint octets across ServiceMode HTTPS answers. */
+  ipv4Hints: Uint8Array[];
+  /** Raw 16-byte IPv6 hint octets across ServiceMode HTTPS answers. */
+  ipv6Hints: Uint8Array[];
 }
 
 export interface DnsJsonRecord {
@@ -261,4 +312,37 @@ export interface SvcParamInputMap {
   7: string;
   8: null;
   9: readonly number[];
+}
+
+export interface ServiceRecordOptions {
+  /** `0` for AliasMode, `>= 1` for ServiceMode. Default `1`. */
+  priority?: number | undefined;
+  /** Target domain name. Default `'.'`. */
+  target?: string | undefined;
+  /** Record TTL in seconds. Default `300`. */
+  ttl?: number | undefined;
+  /** Record class. Default `1` (`IN`). */
+  class?: number | undefined;
+  /** SvcParam key `0` (`mandatory`). */
+  mandatory?: readonly number[] | undefined;
+  /** SvcParam key `1` (`alpn`). */
+  alpn?: readonly (string | ByteData)[] | undefined;
+  /** SvcParam key `2` (`no-default-alpn`). */
+  noDefaultAlpn?: boolean | undefined;
+  /** SvcParam key `3` (`port`). */
+  port?: number | undefined;
+  /** SvcParam key `4` (`ipv4hint`). */
+  ipv4Hint?: readonly string[] | undefined;
+  /** SvcParam key `5` (`ech`, Base64/Base64url string or raw `ECHConfigList` bytes). */
+  ech?: string | Bytes | undefined;
+  /** SvcParam key `6` (`ipv6hint`). */
+  ipv6Hint?: readonly string[] | undefined;
+  /** SvcParam key `7` (`dohpath`). */
+  dohPath?: string | undefined;
+  /** SvcParam key `8` (`ohttp`). */
+  ohttp?: boolean | undefined;
+  /** SvcParam key `9` (`tls-supported-groups`). */
+  tlsSupportedGroups?: readonly number[] | undefined;
+  /** Additional raw or custom SvcParams. */
+  params?: readonly SvcParam[] | undefined;
 }

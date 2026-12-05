@@ -2,7 +2,7 @@
  * Minimal pure-API Cloudflare Worker entrypoint and single-path DoH router.
  */
 
-import { TYPES } from '@superdoh/dns';
+import { TYPES, reply } from '@superdoh/dns';
 import { DEFAULT_CONFIG } from './config.js';
 import {
   JSON_HEADERS,
@@ -10,7 +10,7 @@ import {
   jsonError,
   parseClientDohRequest,
 } from './doh.js';
-import { buildIpResponseWire, buildServfailWire } from './edns.js';
+import { buildServfailWire } from './edns.js';
 import { normalizeDomain, resolveWithProfiles } from './profile.js';
 import type { DnsFlowResult, Env, ParsedClientDohRequest, WorkerConfig } from './types.js';
 
@@ -106,7 +106,7 @@ export function createWorkerHandler(
           normalizeDomain(parsedReq.qname) === CANARY_DOMAIN &&
           (parsedReq.qtype === TYPES.A || parsedReq.qtype === TYPES.AAAA)
         ) {
-          const wire = buildIpResponseWire(parsedReq.wire, parsedReq.qtype, [], 60, 3);
+          const wire = reply.nxdomain(parsedReq.wire);
           const flow: DnsFlowResult = { wire, rcode: 3, answerCount: 0 };
           return createFinalDohResponse(flow, parsedReq.format);
         }

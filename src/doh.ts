@@ -1,4 +1,4 @@
-import { getEdns, normalizeDomainName } from '@superdoh/dns';
+import { edns, normalizeDomainName } from '@superdoh/dns';
 import {
   DNS_JSON_MEDIA_TYPE,
   DNS_MEDIA_TYPE,
@@ -87,7 +87,7 @@ export async function parseClientDohRequest(
         format: parsed.format,
         qname: normalizeDomainName(q.name),
         qtype: q.rtype,
-        clientHadOpt: getEdns(parsed.query) !== null,
+        clientHadOpt: edns.get(parsed.query) !== null,
       },
     };
   } catch (err) {
