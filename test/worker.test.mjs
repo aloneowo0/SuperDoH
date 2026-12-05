@@ -2303,7 +2303,7 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.deepEqual(dns.edns.ede.get(tcAllMsg), { code: 22, text: 'No reachable upstream' });
 
       // 3. Meta exact & wildcard overrides in CN -> META_FB_IPS with 0 Stage-1 queries
-      const expectedMetaFbIps = ['57.144.116.1', '163.70.151.35', '157.240.209.35'];
+      const expectedMetaFbIps = ['163.70.151.35', '157.240.209.35', '157.240.241.35'];
       for (const metaHost of [
         'edge-chat.instagram.com',
         'edge-chat-latest.instagram.com',

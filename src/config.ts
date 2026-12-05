@@ -92,7 +92,7 @@ const META_IG_IPS = [
   '157.240.26.174',
   '57.144.202.35',
 ] as const;
-const META_FB_IPS = ['57.144.116.1', '163.70.151.35', '157.240.209.35'] as const;
+const META_FB_IPS = ['163.70.151.35', '157.240.209.35', '157.240.241.35'] as const;
 
 export const META_STATIC_EXACT: Readonly<Record<string, readonly string[]>> = {
   'instagram.com': META_IG_IPS,
