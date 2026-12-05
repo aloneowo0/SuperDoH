@@ -253,6 +253,44 @@ before(async () => {
       testCfgEntryPath,
       `import { createWorkerHandler } from ${JSON.stringify(srcFsPath('index.ts'))};
 import { DEFAULT_CONFIG } from ${JSON.stringify(srcFsPath('config.ts'))};
+import { __resetEchCachesForTests } from ${JSON.stringify(srcFsPath('ech.ts'))};
+import { __resetProbeCacheForTests } from ${JSON.stringify(srcFsPath('profile.ts'))};
+import { decode, makeFlight, readClientHello } from ${JSON.stringify(supportFsPath)};
+
+const defaultRawMetaEch = decode(${JSON.stringify(metaFixture.base64)});
+const defaultMetaCerts = ${JSON.stringify(certFixture)};
+let defaultEchConnectCalls = 0;
+const pendingWaitUntils: Promise<unknown>[] = [];
+
+function defaultTestEchConnect() {
+  defaultEchConnectCalls++;
+  let ctrlRef: ReadableStreamDefaultController<Uint8Array>;
+  let seen = false;
+  const readable = new ReadableStream<Uint8Array>({
+    start(c) {
+      ctrlRef = c;
+    },
+  });
+  const writable = new WritableStream<Uint8Array>({
+    async write(chunk) {
+      if (seen) return;
+      seen = true;
+      const ch = readClientHello(chunk);
+      const flight = await makeFlight(ch, defaultRawMetaEch, { certificates: defaultMetaCerts });
+      ctrlRef.enqueue(flight.wire);
+      ctrlRef.close();
+    },
+  });
+  return {
+    opened: Promise.resolve(),
+    closed: Promise.resolve(),
+    readable,
+    writable,
+    close() {
+      return Promise.resolve();
+    },
+  };
+}
 
 export const TEST_CONFIG = {
   ...DEFAULT_CONFIG,
@@ -267,7 +305,47 @@ export const TEST_CONFIG = {
   ],
 };
 
-export default createWorkerHandler(TEST_CONFIG);
+const baseHandler = createWorkerHandler(TEST_CONFIG);
+
+export default {
+  async fetch(request: Request, env?: Record<string, unknown>, ctx?: ExecutionContext) {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === '/__test_reset__') {
+      await Promise.allSettled(pendingWaitUntils.splice(0));
+      defaultEchConnectCalls = 0;
+      __resetEchCachesForTests(false);
+      __resetProbeCacheForTests(false);
+      return Response.json({ ok: true });
+    }
+    if (pathname === '/__test_reset_l1_only__') {
+      await Promise.allSettled(pendingWaitUntils.splice(0));
+      __resetEchCachesForTests(true);
+      __resetProbeCacheForTests(true);
+      return Response.json({ ok: true, defaultEchConnectCalls });
+    }
+    if (pathname === '/__test_stats__') {
+      await Promise.allSettled(pendingWaitUntils.splice(0));
+      return Response.json({ defaultEchConnectCalls });
+    }
+
+    const wrappedCtx = ctx
+      ? {
+          waitUntil(promise: Promise<unknown>) {
+            pendingWaitUntils.push(promise);
+            ctx.waitUntil(promise);
+          },
+          passThroughOnException() {
+            ctx.passThroughOnException();
+          },
+        }
+      : undefined;
+    const effectiveEnv =
+      env && env.__ECH_CONNECT__ !== undefined
+        ? env
+        : { ...(env ?? {}), __ECH_CONNECT__: defaultTestEchConnect };
+    return baseHandler.fetch(request, effectiveEnv as never, wrappedCtx);
+  },
+};
 export { createWorkerHandler } from ${JSON.stringify(srcFsPath('index.ts'))};
 `,
       'utf8',
@@ -281,8 +359,26 @@ import workerTestCfg from './worker-testcfg.js';
 import { decode, makeFlight, readClientHello } from ${JSON.stringify(supportFsPath)};
 
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    if (url.pathname.startsWith('/__test_')) {
+      return workerTestCfg.fetch(request, env, ctx);
+    }
+
+    if (url.pathname === '/forward-doh') {
+      const targetUrl = url.searchParams.get('target') || 'https://doh.test/dns-query';
+      const country = request.headers.get('X-Test-Country');
+      const dohReq = new Request(targetUrl, {
+        method: request.method,
+        headers: request.headers,
+        body: request.method === 'POST' ? await request.arrayBuffer() : undefined,
+      });
+      if (country) {
+        Object.defineProperty(dohReq, 'cf', { value: { country } });
+      }
+      return workerTestCfg.fetch(dohReq, env, ctx);
+    }
 
     if (url.pathname === '/test-oversized-get-dns') {
       const bigB64 = 'A'.repeat(87384);
@@ -1410,6 +1506,10 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
     });
 
     it('executes declarative ServiceProfiles (regions, blockIpv6, preferred + foreignOnly + verifyCidrs + fallback, static replace & prepend) in workerd', async () => {
+      await mfTestCfg.dispatchFetch('https://superdoh.test/__test_reset__');
+      const harness = await mfTestCfg.getWorker('harness');
+      await harness.fetch('https://harness.test/__test_reset__');
+
       const stage2PreferredHosts = new Set();
       let preferredShouldFail = false;
       let igStage1Hits = 0;
@@ -1419,6 +1519,10 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
         const host = new URL(req.url).hostname;
         const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         const qname = qMsg.questions[0].name;
+
+        if (qname === 'cloudflare-ech.com' && qMsg.questions[0].rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(rewriteWireId(realCaptures['cloudflare-ech.com:65'], qMsg.id));
+        }
 
         // Preferred domain resolution (must run on foreignOnly: never hits domestic.doh.test)
         if (
@@ -1565,6 +1669,10 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
     });
 
     it('runs dynamic ECH (dns mode + tls-probe mode + ipv4hint shortcut vs cached probe) inside no_nodejs_compat workerd', async () => {
+      await mfTestCfg.dispatchFetch('https://superdoh.test/__test_reset__');
+      const harnessInit = await mfTestCfg.getWorker('harness');
+      await harnessInit.fetch('https://harness.test/__test_reset__');
+
       let echDnsHits = 0;
       let aProbeHits = 0;
 
@@ -1751,6 +1859,170 @@ describe('Part 1: Real Cloudflare workerd verification (no_nodejs_compat, no_nod
       assert.ok(noHint2Json.Answer[0].data.includes(`ech=${CF_ECH_BASE64}`));
       assert.equal(aProbeHits, aProbeHitsAfterFirst, '2nd query must hit probe cache with 0 outbound A queries');
       assert.equal(echDnsHits, echDnsHitsAfterHintCf, 'ECH config cache must be reused with 0 new DNS queries');
+    });
+
+    it('shares L2 caches.default ECH configs (dns + tls-probe) and concurrent A <-> HTTPS classification across L1 resets and separate workerd isolates', async () => {
+      await mfTestCfg.dispatchFetch('https://superdoh.test/__test_reset__');
+      const harness = await mfTestCfg.getWorker('harness');
+      await harness.fetch('https://harness.test/__test_reset__');
+
+      let echDnsHits = 0;
+      let cfConcurrentAHits = 0;
+      let cfConcurrentHttpsStage1Hits = 0;
+      let echDelayMs = 0;
+
+      testCfgOutbound = async (req) => {
+        const host = new URL(req.url).hostname;
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          echDnsHits++;
+          if (echDelayMs > 0) await sleep(echDelayMs);
+          return dnsWireResponse(rewriteWireId(realCaptures['cloudflare-ech.com:65'], qMsg.id));
+        }
+
+        if (q.name === 'cf-concurrent.example' && q.rtype === dns.TYPES.A) {
+          if (host === 'noecs.doh.test') {
+            await sleep(120);
+          }
+          cfConcurrentAHits++;
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.2.2'])));
+        }
+
+        if (q.name === 'cf-concurrent.example' && q.rtype === dns.TYPES.HTTPS) {
+          cfConcurrentHttpsStage1Hits++;
+          return new MfResponse('unexpected Stage-1 HTTPS query', { status: 500 });
+        }
+
+        return new MfResponse('unexpected', { status: 500 });
+      };
+
+      // 1. Meta tls-probe L2 caches.default sharing:
+      //    Query 1 on main warms L2 caches.default (1 TLS probe connect).
+      const fbRes1 = await mfTestCfg.dispatchFetch(
+        'https://superdoh.test/dns-query?name=www.facebook.com&type=HTTPS',
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE }, cf: { country: 'CN' } },
+      );
+      assert.equal(fbRes1.status, 200);
+      const fbJson1 = await fbRes1.json();
+      assert.equal(fbJson1.Answer.length, 1);
+      assert.ok(fbJson1.Answer[0].data.includes('ech='));
+
+      const statsAfterFb1 = await (
+        await mfTestCfg.dispatchFetch('https://superdoh.test/__test_reset_l1_only__')
+      ).json();
+      assert.equal(statsAfterFb1.defaultEchConnectCalls, 1);
+
+      //    Query 2 on main after L1 clear hits L2 caches.default with 0 new TLS probe connects!
+      const fbRes2 = await mfTestCfg.dispatchFetch(
+        'https://superdoh.test/dns-query?name=www.facebook.com&type=HTTPS',
+        { headers: { Accept: doh.DNS_JSON_MEDIA_TYPE }, cf: { country: 'CN' } },
+      );
+      assert.equal(fbRes2.status, 200);
+      const fbJson2 = await fbRes2.json();
+      assert.equal(fbJson2.Answer[0].data, fbJson1.Answer[0].data);
+      const statsAfterFb2 = await (
+        await mfTestCfg.dispatchFetch('https://superdoh.test/__test_stats__')
+      ).json();
+      assert.equal(statsAfterFb2.defaultEchConnectCalls, 1, 'L2 caches.default hit must take 0 TLS probes');
+
+      //    Query 3 on separate harness workerd isolate (cold L1) ALSO hits L2 caches.default with 0 TLS probes!
+      const fbRes3 = await harness.fetch(
+        'https://harness.test/forward-doh?target=' +
+          encodeURIComponent('https://doh.test/dns-query?name=www.facebook.com&type=HTTPS'),
+        {
+          headers: { Accept: doh.DNS_JSON_MEDIA_TYPE, 'X-Test-Country': 'CN' },
+        },
+      );
+      assert.equal(fbRes3.status, 200);
+      const fbJson3 = await fbRes3.json();
+      assert.equal(fbJson3.Answer[0].data, fbJson1.Answer[0].data);
+      const harnessStats = await (await harness.fetch('https://harness.test/__test_stats__')).json();
+      assert.equal(harnessStats.defaultEchConnectCalls, 0, 'Separate isolate must hit L2 caches.default with 0 TLS probes');
+
+      // 2. Concurrent A + HTTPS piggybacking & cold-start synchronization on CIDR-matched cf-concurrent.example:
+      echDelayMs = 70;
+      let aFinishedAt = 0;
+      let httpsFinishedAt = 0;
+      const [concARes, concHttpsRes] = await Promise.all([
+        mfTestCfg
+          .dispatchFetch('https://superdoh.test/dns-query', {
+            method: 'POST',
+            headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+            body: dns.query('cf-concurrent.example', 'A', { id: 0x6101 }),
+            cf: { country: 'CN' },
+          })
+          .then(async (r) => {
+            aFinishedAt = performance.now();
+            return dns.parse(new Uint8Array(await r.arrayBuffer()));
+          }),
+        mfTestCfg
+          .dispatchFetch('https://superdoh.test/dns-query', {
+            method: 'POST',
+            headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+            body: dns.query('cf-concurrent.example', 'HTTPS', { id: 0x6102 }),
+            cf: { country: 'CN' },
+          })
+          .then(async (r) => {
+            httpsFinishedAt = performance.now();
+            return dns.parse(new Uint8Array(await r.arrayBuffer()));
+          }),
+      ]);
+      echDelayMs = 0;
+
+      assert.deepEqual(concARes.answers.map((a) => a.rdata.A.addr), [
+        '104.18.33.47',
+        '104.19.54.28',
+        '198.41.192.1',
+        '172.64.153.208',
+      ]);
+      assert.equal(concHttpsRes.answers.length, 1);
+      assert.deepEqual(ech.extractHttpsEch(concHttpsRes), [CF_ECH_BASE64]);
+      assert.equal(
+        cfConcurrentHttpsStage1Hits,
+        0,
+        'Concurrent HTTPS must classify via A probeInFlight/L1/L2 with 0 Stage-1 HTTPS queries',
+      );
+      assert.ok(cfConcurrentAHits >= 1 && cfConcurrentAHits <= 2, 'Only the single concurrent A resolution should run');
+      assert.ok(echDnsHits >= 1 && echDnsHits <= 2, 'Cold ECH DNS refresh runs once across dual-path');
+      assert.ok(
+        Math.abs(aFinishedAt - httpsFinishedAt) < 45,
+        `Stage-2 CF A and HTTPS must stay synchronized inside 50ms window (delta=${Math.abs(aFinishedAt - httpsFinishedAt).toFixed(1)}ms)`,
+      );
+
+      // 3. Clear L1 memory caches on main, then verify subsequent HTTPS query hits L2 IP cache + L2 ECH cache with 0 upstream queries total!
+      await mfTestCfg.dispatchFetch('https://superdoh.test/__test_reset_l1_only__');
+      const aHitsBeforeL2 = cfConcurrentAHits;
+      const echHitsBeforeL2 = echDnsHits;
+
+      const l2HttpsRes = await mfTestCfg.dispatchFetch('https://superdoh.test/dns-query', {
+        method: 'POST',
+        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+        body: dns.query('cf-concurrent.example', 'HTTPS', { id: 0x6103 }),
+        cf: { country: 'CN' },
+      });
+      assert.equal(l2HttpsRes.status, 200);
+      const l2HttpsMsg = dns.parse(new Uint8Array(await l2HttpsRes.arrayBuffer()));
+      assert.deepEqual(ech.extractHttpsEch(l2HttpsMsg), [CF_ECH_BASE64]);
+      assert.equal(cfConcurrentAHits, aHitsBeforeL2, 'L2 IP cache hit must perform 0 A queries');
+      assert.equal(cfConcurrentHttpsStage1Hits, 0, 'L2 IP cache hit must perform 0 Stage-1 HTTPS queries');
+      assert.equal(echDnsHits, echHitsBeforeL2, 'L2 ECH cache hit must perform 0 ECH DNS queries');
+
+      // 4. Separate harness isolate (cold L1) ALSO serves cf-concurrent.example HTTPS with 0 upstream queries!
+      const crossIsoHttpsRes = await harness.fetch(
+        'https://harness.test/forward-doh?target=' +
+          encodeURIComponent('https://doh.test/dns-query?name=cf-concurrent.example&type=HTTPS'),
+        {
+          headers: { Accept: doh.DNS_JSON_MEDIA_TYPE, 'X-Test-Country': 'CN' },
+        },
+      );
+      assert.equal(crossIsoHttpsRes.status, 200);
+      const crossIsoJson = await crossIsoHttpsRes.json();
+      assert.ok(crossIsoJson.Answer[0].data.includes(`ech=${CF_ECH_BASE64}`));
+      assert.equal(cfConcurrentAHits, aHitsBeforeL2, 'Cross-isolate L2 hit must perform 0 A queries');
+      assert.equal(cfConcurrentHttpsStage1Hits, 0, 'Cross-isolate L2 hit must perform 0 Stage-1 HTTPS queries');
+      assert.equal(echDnsHits, echHitsBeforeL2, 'Cross-isolate L2 hit must perform 0 ECH DNS queries');
     });
   });
 

@@ -36,6 +36,95 @@ const echCache = new Map<string, TimestampedEchCache>();
 const inFlight = new Map<string, Promise<CachedEchConfig | null>>();
 let cacheGeneration = 0;
 
+function getSharedCache(): Cache | null {
+  try {
+    const storage = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+    return storage?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function echSharedCacheUrl(key: string, gen: number): string {
+  return `https://ech-cache.superdoh.internal/v1-g${gen}/${encodeURIComponent(key)}`;
+}
+
+async function readSharedEchCache(key: string, gen: number): Promise<TimestampedEchCache | null> {
+  const cfCache = getSharedCache();
+  if (!cfCache) return null;
+  try {
+    const matched = await cfCache.match(echSharedCacheUrl(key, gen));
+    if (!matched) return null;
+    const payload = (await matched.json()) as {
+      ts?: unknown;
+      base64?: unknown;
+      alpn?: unknown;
+    };
+    if (
+      !payload ||
+      typeof payload !== 'object' ||
+      typeof payload.ts !== 'number' ||
+      !Number.isFinite(payload.ts) ||
+      typeof payload.base64 !== 'string' ||
+      payload.base64.length === 0 ||
+      !Array.isArray(payload.alpn) ||
+      !payload.alpn.every((item): item is string => typeof item === 'string')
+    ) {
+      return null;
+    }
+    if (Date.now() - payload.ts >= STALE_TTL_MS) {
+      return null;
+    }
+    const entry: TimestampedEchCache = {
+      ts: payload.ts,
+      data: {
+        base64: payload.base64,
+        alpn: payload.alpn,
+      },
+    };
+    if (gen === cacheGeneration) {
+      const existing = echCache.get(key);
+      if (!existing || existing.ts < entry.ts) {
+        echCache.set(key, entry);
+      }
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function writeSharedEchCache(
+  key: string,
+  gen: number,
+  entry: TimestampedEchCache,
+  execCtx?: ExecutionContext,
+): void {
+  const cfCache = getSharedCache();
+  if (!cfCache) return;
+  try {
+    const res = new Response(
+      JSON.stringify({
+        ts: entry.ts,
+        base64: entry.data.base64,
+        alpn: entry.data.alpn,
+      }),
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      },
+    );
+    const p = cfCache.put(echSharedCacheUrl(key, gen), res).catch(() => {});
+    if (execCtx !== undefined) {
+      execCtx.waitUntil(p);
+    }
+  } catch {
+    // Ignore Cache API errors.
+  }
+}
+
 function randomQueryId(): number {
   const arr = new Uint16Array(1);
   crypto.getRandomValues(arr);
@@ -134,6 +223,7 @@ async function refreshDnsEch(
   env: Env | undefined,
   cacheKey: string,
   gen: number,
+  execCtx?: ExecutionContext,
 ): Promise<CachedEchConfig | null> {
   try {
     const queryWire = query(policy.domain, TYPES.HTTPS, { id: randomQueryId(), edns: true });
@@ -166,7 +256,9 @@ async function refreshDnsEch(
           : DEFAULT_ALPN;
     const data: CachedEchConfig = { base64, alpn };
     if (gen === cacheGeneration) {
-      echCache.set(cacheKey, { ts: Date.now(), data });
+      const entry: TimestampedEchCache = { ts: Date.now(), data };
+      echCache.set(cacheKey, entry);
+      writeSharedEchCache(cacheKey, gen, entry, execCtx);
     }
     return data;
   } catch (err) {
@@ -181,6 +273,7 @@ async function refreshTlsProbeEch(
   env: Env | undefined,
   cacheKey: string,
   gen: number,
+  execCtx?: ExecutionContext,
 ): Promise<CachedEchConfig | null> {
   const connectFn = env?.__ECH_CONNECT__;
   const timeoutMs = connectFn
@@ -213,7 +306,9 @@ async function refreshTlsProbeEch(
         alpn,
       };
       if (gen === cacheGeneration) {
-        echCache.set(cacheKey, { ts: Date.now(), data });
+        const entry: TimestampedEchCache = { ts: Date.now(), data };
+        echCache.set(cacheKey, entry);
+        writeSharedEchCache(cacheKey, gen, entry, execCtx);
       }
       return data;
     } catch (err) {
@@ -229,8 +324,8 @@ async function refreshTlsProbeEch(
 }
 
 /**
- * Fetch an ECH configuration for a declarative `EchPolicy` with single-flight dedup
- * and 10-minute fresh / 1-hour stale-while-revalidate caching.
+ * Fetch an ECH configuration for a declarative `EchPolicy` with single-flight dedup,
+ * two-tier L1 isolate + L2 `caches.default` PoP sharing, and 10m fresh / 1h SWR caching.
  */
 export async function getEchConfig(
   policy: EchPolicy,
@@ -239,10 +334,17 @@ export async function getEchConfig(
   execCtx?: ExecutionContext,
 ): Promise<CachedEchConfig | null> {
   const key = policyCacheKey(policy);
-  const now = Date.now();
-  const cached = echCache.get(key);
-  if (cached && now - cached.ts < FRESH_TTL_MS) {
+  let cached = echCache.get(key);
+  if (cached && Date.now() - cached.ts < FRESH_TTL_MS) {
     return cached.data;
+  }
+
+  if (getSharedCache() !== null) {
+    const l2 = await readSharedEchCache(key, cacheGeneration);
+    if (l2 && Date.now() - l2.ts < FRESH_TTL_MS) {
+      return l2.data;
+    }
+    cached = echCache.get(key);
   }
 
   let task = inFlight.get(key);
@@ -250,8 +352,8 @@ export async function getEchConfig(
     const gen = cacheGeneration;
     const promise = (
       policy.kind === 'dns'
-        ? refreshDnsEch(policy, config, env, key, gen)
-        : refreshTlsProbeEch(policy, config, env, key, gen)
+        ? refreshDnsEch(policy, config, env, key, gen, execCtx)
+        : refreshTlsProbeEch(policy, config, env, key, gen, execCtx)
     ).finally(() => {
       if (inFlight.get(key) === promise) {
         inFlight.delete(key);
@@ -261,7 +363,7 @@ export async function getEchConfig(
     task = promise;
   }
 
-  if (cached && now - cached.ts < STALE_TTL_MS && execCtx !== undefined) {
+  if (cached && Date.now() - cached.ts < STALE_TTL_MS && execCtx !== undefined) {
     execCtx.waitUntil(task.then(() => {}));
     return {
       base64: cached.data.base64,
@@ -314,20 +416,50 @@ export function injectHttpsEch(
 }
 
 /**
- * If an ECH refresh for `policy` is currently in flight in this isolate, await it
- * so concurrent `A` responses do not outrun cold `HTTPS(65)` synthesis past Chromium's
- * 50ms `HttpsSvcbExtraTime` deadline (starts zero network requests if idle).
+ * Synchronize cold `A` responses with concurrent `HTTPS(65)` ECH synthesis across both
+ * single-isolate (`inFlight`) and multi-isolate (`caches.default`) cold starts so
+ * `A` never outruns `HTTPS(65)` past Chromium's 50ms `HttpsSvcbExtraTime` deadline.
  */
-export async function waitForInFlightEch(policy: EchPolicy): Promise<void> {
-  const pending = inFlight.get(policyCacheKey(policy));
+export async function syncColdEchForAddress(
+  policy: EchPolicy,
+  config: WorkerConfig,
+  env?: Env,
+  execCtx?: ExecutionContext,
+): Promise<void> {
+  const key = policyCacheKey(policy);
+  const cached = echCache.get(key);
+  if (cached && Date.now() - cached.ts < STALE_TTL_MS) {
+    return;
+  }
+
+  const pending = inFlight.get(key);
   if (pending) {
     await pending;
+    return;
+  }
+
+  if (getSharedCache() !== null) {
+    const l2 = await readSharedEchCache(key, cacheGeneration);
+    if (l2 && Date.now() - l2.ts < STALE_TTL_MS) {
+      return;
+    }
+    const pendingAfterL2 = inFlight.get(key);
+    if (pendingAfterL2) {
+      await pendingAfterL2;
+      return;
+    }
+  }
+
+  if (execCtx !== undefined) {
+    await getEchConfig(policy, config, env, execCtx);
   }
 }
 
-/** Clear all module-level ECH caches and in-flight promises (test-only helper). */
-export function __resetEchCachesForTests(): void {
-  cacheGeneration++;
+/** Clear module-level ECH caches and in-flight promises (test-only helper). */
+export function __resetEchCachesForTests(clearL1Only = false): void {
+  if (!clearL1Only) {
+    cacheGeneration++;
+  }
   echCache.clear();
   inFlight.clear();
 }

@@ -49,7 +49,7 @@ flowchart LR
 - **极简纯 API 与零子请求隐藏入口**：默认仅暴露 `/dns-query` 与 `/health`；配置私有 `ENTRANCE` 时挂载私有端点并对根路径 `GET /` 返回零外部请求的静态 HTML 伪装页（`200 OK`）以抵御主动探测，其余路径统一返回无差别静态 `404`；非法配置自动触发 **fail-closed** 全站 `404` 保护。
 - **多协议双路上游并发竞速**：统一调度原语 `queryDualPath` 同时支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。每次查询最多并发 2 路，内置 `60ms` ECS 保护窗优先保障就近调度精度，任一路径胜出后立即同步中断其余在途流或套接字。
 - **声明式 `ServiceProfile` 分流与 Chromium CNAME 同步**：核心代码无硬编码服务商分支，按 `request.cf.country` 激活策略，支持域名精确/后缀匹配、`O(log N)` 预编译 CIDR 二分查找、`AAAA` 按需屏蔽（`blockIpv6`）、海外优选域名解析（`preferred` + `verifyCidrs` 归属校验）及静态地址策略（`prepend` / `merge-cidr` / `replace`）；在展平 `A`/`AAAA` CNAME 时同步扁平化 `HTTPS(65)` CNAME，确保 Chromium 跨查询 `canonical_name` 对齐而不丢弃 ECH。
-- **零额外查询优先的动态 ECH 引擎**：处理 `HTTPS(65)` 响应时，依次按域名规则、应答自带的 `ipv4hint` / `ipv6hint` 参数（零额外查询）与 256 项 LRU `A` 记录探测匹配画像；支持 `dns` 查询与 `tls-probe` 实时 TLS 1.3 握手提取两种 ECH 获取源，内置并发单飞合并、10 分钟新鲜 / 1 小时陈旧两级缓存及 `waitUntil` 异步后台刷新。
+- **零额外查询优先的动态 ECH 引擎**：对 `ECHConfigList` 与 `A`/`AAAA` 归属结果均采用 **L1 Isolate 内存 + L2 `caches.default` 同机房跨实例共享缓存**；处理 `HTTPS(65)` 时直接复用并发/缓存的 `A`/`AAAA` 第一阶段结果（L1 / 在途单飞 / L2），未命中再回退 `ipv4hint` / `ipv6hint` 参数与缓存 `A` 探测，实现零冗余二次探测并避免跨实例冷启动超出 Chromium `50ms` 窗口的竞态；支持 `dns` 与 `tls-probe` 两种实时获取源、10 分钟新鲜 / 1 小时陈旧窗口及 `waitUntil` 异步后台刷新。
 - **全栈 RFC 合规、抗流量指纹与智能私有缓存**：完整支持 `GET` / `HEAD` / `POST` / CORS `OPTIONS` 与全参数 `application/dns-json`（`name`、`type` 含 `TYPE<N>`、`cd`、`do`、`edns_client_subnet` 含 `0.0.0.0/0` 隐私退出、`ct`、`random_padding`）；单遍剥离逐跳 EDNS 选项、非显式回显 `ECS` 与 `DO=0` 未请求签名记录，实施 **RFC 8467 `468B` EDNS 块填充 + HTTP `X-Padding` 双层抗流量指纹**、**RFC 8484 §5.1 智能 TTL 私有缓存**（`Cache-Control: private, max-age=<N>`）以及全量 **RFC 6890** 防 DNS 重绑定与 `TC=1` 截断过滤。
 
 ## 快速开始

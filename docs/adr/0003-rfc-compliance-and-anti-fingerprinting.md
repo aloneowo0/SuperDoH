@@ -3,8 +3,8 @@
 Status: accepted
 
 > 与 [ADR 0001](./0001-worker-architecture.md) 及 [ADR 0002](./0002-pure-api-declarative-profiles.md) 的关系：延续 ADR 0001 的零 `nodejs_compat`、单次有界流读取、动态 TLS 1.3 ECH 探测，以及 ADR 0002 的双路上游调度器（`queryDualPath`）、声明式 `ServiceProfile` 与离线预编译区间体系，并**修订/细化**以下三项运行期契约：
-> 1. 将统一 `Cache-Control: no-store` 升级为遵循 RFC 8484 §5.1 / RFC 2308 的 `Cache-Control: private, max-age=<N>` 私有缓存，并在 ECH 陈旧窗口内引入 `ExecutionContext.waitUntil` 异步后台刷新；
-> 2. 在展平 `A`/`AAAA` CNAME 的画像上同步启用 `HTTPS(65)` `stripCname: true`，消除 Chromium 跨查询规范名失配；
+> 1. 将统一 `Cache-Control: no-store` 升级为遵循 RFC 8484 §5.1 / RFC 2308 的 `Cache-Control: private, max-age=<N>` 私有缓存，并为 ECH 配置与域名归属引入两级边缘缓存（L1 Isolate 内存 + L2 Cloudflare `caches.default`）及 `ExecutionContext.waitUntil` 异步后台刷新；
+> 2. 在展平 `A`/`AAAA` CNAME 的画像上同步启用 `HTTPS(65)` `stripCname: true`，并使并发 `A`/`AAAA` 与 `HTTPS(65)` 直接共享在途探测与两级缓存，消除 Chromium 跨查询规范名失配与 `50ms` 冷启动竞态；
 > 3. 在配置合法 `ENTRANCE` 时，为根路径 `GET /` 补充零子请求静态 HTML 伪装响应，其余非入口路径统一返回静态 HTML `404`，且 `${ENTRANCE}/health` 收敛为最小状态响应（仍严格排除第三方 `PROXY` 反代）。
 
 ## 背景
@@ -26,9 +26,10 @@ Status: accepted
    - 按最小正向应答 TTL（严格排除 `OPT` 伪记录）或负缓存（`NXDOMAIN` / `NODATA`）权威段 `SOA` `min(TTL, MINIMUM)` 输出 `Cache-Control: private, max-age=<N>`（配合 `Vary: Accept`）；对错误 RCODE、`TC=1` 或零/缺失 TTL 统一回退 `Cache-Control: private, no-store`。
    - 大幅削减客户端高频重复小包突发，同时借助 `private` 语义避免 CDN 共享缓存跨地区/跨子网串流（RFC 9111 §5.2.2.7）。
 
-3. **Chromium 跨查询 `canonical_name` 同步与 ECH 异步后台刷新（`waitUntil`）**：
-   - 在地址改写展平 `A`/`AAAA` CNAME 时同步开启 `HTTPS(65)` `stripCname: true`（及 `stripHints: true`），确保并发查询产出的 `canonical_name` 与 `TargetName` 精确对齐，消除 Chromium `DnsTaskResultsManager` 因规范名不一致丢弃 ECH 的缺陷。
-   - 在 10 分钟~1 小时 ECH 陈旧可用窗口内，优先返回缓存值实现零阻塞响应，并通过 `ExecutionContext.waitUntil` 异步单飞刷新 ECH 配置。
+3. **Chromium 跨查询同步、两级边缘缓存与并发 `A`/`HTTPS(65)` 共享**：
+   - **跨查询 `canonical_name` 对齐**：在地址改写展平 `A`/`AAAA` CNAME 时同步开启 `HTTPS(65)` `stripCname: true`（及 `stripHints: true`），确保并发查询产出的 `canonical_name` 与 `TargetName` 精确对齐，消除 Chromium `DnsTaskResultsManager` 因规范名不一致丢弃 ECH 的缺陷。
+   - **两级缓存架构（L1 Isolate 内存 + L2 Cloudflare `caches.default` 同机房跨实例共享缓存）**：对 `ECHConfigList` 与 `A`/`AAAA` 域名归属结果统一采用 L1 Isolate `Map` + L2 `caches.default` 同 PoP 跨实例共享缓存；L1 未命中时优先读取 `caches.default` 回填内存，并在 10 分钟~1 小时 ECH 陈旧可用窗口内优先返回缓存值实现零阻塞响应，经 `ExecutionContext.waitUntil` 异步单飞刷新并同步回写 L1/L2。
+   - **并发 `A` 查询与 `HTTPS(65)` 直接共享及冷启动同步**：`A`/`AAAA` 第一阶段结果直接写入 L1 与 L2 `caches.default` 并与 `HTTPS(65)` 共享 `probeInFlight` / `caches.default`，消除 `HTTPS(65)` 串行二次探测开销；同时协调冷启动期并发 `A` 与 `HTTPS(65)` 的返回时序，避免跨实例冷启动或探测延迟超出 Chromium `50ms` `HttpsSvcbExtraTime` 窗口而退回明文 SNI 的竞态。
 
 4. **完整 DoH / EDNS / DNS-JSON 协议面与防重绑定过滤**：
    - 支持 `GET` / `HEAD` / `POST` / CORS `OPTIONS`，对 `EDNS version > 0`、`OPCODE != 0`、`QCLASS != IN` 及结构性 `OPT` 错误统一返回封装于 HTTP `200 OK` 的标准 DNS 错误码（`BADVERS=16`、`NOTIMP=4`、`REFUSED=5`、`FORMERR=1`），守护 Chromium `DnsHTTPAttempt` 服务器健康度。

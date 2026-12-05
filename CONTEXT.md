@@ -79,14 +79,18 @@ _Avoid_: 运行期延迟网段编译
 **静态地址策略（Static Address Policy）**：
 按精确域名映射或通配规则列表执行静态地址改写的策略，支持 `prepend`（前置并保留第一阶段回退）、`merge-cidr`（静态地址与网段过滤后的第一阶段地址合并并限长）及 `replace`（纯替换）三种模式。
 
+**两级边缘缓存（Two-Tier PoP Cache）**：
+由单实例内存（L1 Isolate `Map`）与同机房跨实例共享缓存（L2 Cloudflare `caches.default`）组成的两级边缘缓存，统一承载 `ECHConfigList` 与由 `A`/`AAAA` 第一阶段解析直接写入的域名 IP 归属结果，消除同 PoP 多实例冷启动重复探测与竞态。
+_Avoid_: 仅单实例内存缓存、跨地区全局共享缓存
+
 **动态 ECH 策略（Dynamic ECH Policy）**：
-针对 `HTTPS(65)` 应答获取并注入实时 `ECHConfigList` 的策略，分为 `dns`（查询上游 `HTTPS` 记录）与 `tls-probe`（TLS 1.3 实时握手提取 `retry_configs`）两种获取源，支持并发单飞合并、10 分钟新鲜 / 1 小时陈旧两级缓存，以及陈旧窗口内基于 `ExecutionContext.waitUntil` 的零阻塞异步后台刷新。
+针对 `HTTPS(65)` 应答获取并注入实时 `ECHConfigList` 的策略，分为 `dns`（查询上游 `HTTPS` 记录）与 `tls-probe`（TLS 1.3 实时握手提取 `retry_configs`）两种获取源，结合 L1 + L2 `caches.default` 两级边缘缓存（10 分钟新鲜 / 1 小时陈旧）、并发单飞合并、`ExecutionContext.waitUntil` 零阻塞后台刷新及冷启动跨查询同步，保障 Chromium `50ms` 窗口内稳定完成 ECH 注入。
 
 **跨查询规范名同步（Cross-Query Canonical Name Sync）**：
 当画像通过 `address` 策略展平 `A`/`AAAA` 应答的 CNAME 链时，对同域名 `HTTPS(65)` 响应同步启用 CNAME 扁平化（`stripCname: true`）与地址提示剥离（`stripHints: true`），确保 Chromium `DnsTaskResultsManager` 跨查询 `canonical_name` 精确对齐而不静默丢弃 ECH。
 
 **HTTPS 地址提示快捷匹配（HTTPS Hint Shortcut）**：
-在 `HTTPS(65)` 查询未命中域名规则时，优先检查上游应答 ServiceMode 记录中自带的 `ipv4hint` / `ipv6hint` 参数以零额外查询判定画像，仅在完全缺失地址提示时才触发缓存 `A` 记录探测。
+在 `HTTPS(65)` 查询未命中域名规则时，优先复用由 `A`/`AAAA` 第一阶段结果直接写入的 L1 内存、在途 `A` 查询（`probeInFlight`）与 L2 `caches.default` 完成归属分类，未命中时再回退检查第一阶段 `HTTPS` 应答自带的 `ipv4hint` / `ipv6hint` 参数，仅在仍无法判定时才触发 `A` 记录探测。
 
 **离线数据同步（Offline Data Sync）**：
 通过独立命令按需拉取 GeoIP 与 Cealing-Host 规则并预编译落盘为静态 TypeScript 常量的离线流程，完全脱离构建、开发、测试与部署热路径。
@@ -104,8 +108,8 @@ _Avoid_: 构建期代码生成、运行期远程拉取
   - `src/doh.ts`：RFC 8484 Wire / DNS-JSON（`GET`/`HEAD`/`POST`/CORS `OPTIONS` 及全量查询参数）解析与内容协商、有界响应流读取（`65535` 字节）、`sanitizeDohResponseWire` 响应清洗、`Cache-Control: private, max-age` 与 `X-Padding` 无状态响应封装。
   - `src/edns.ts`：EDNS(0)（`UDP 4096`、`DO=1`）与公网 ECS（尊重 `/0` 隐私退出、钳制 `/24` 与 `/56`）注入、双向逐跳选项剥离、应答安全校验与全量 RFC 6890 `blockedCidrs` / `TC=1` 过滤、标准 DNS 错误码与 IP 应答构建。
   - `src/upstream.ts`：全 Worker 唯一的上游传输（DoH `fetch` 与基于 `cloudflare:sockets` + `@superdoh/dns/tcp` 的 DoT / DNS-over-TCP）+ `AbortController` 调度器（`parseUpstreamUrl`、`selectDualUpstreams`、`queryDualPath`）。
-  - `src/profile.ts`：声明式 `ServiceProfile` 匹配、两阶段 `A`/`AAAA` 分流、跨查询 CNAME 同步、`HTTPS(65)` 地址提示快捷匹配与 256 项 LRU `A` 记录探测。
-  - `src/ech.ts`：`dns` / `tls-probe` ECH 获取、单飞合并、10 分钟新鲜 / 1 小时陈旧缓存（配合 `waitUntil` 异步后台刷新）与 `HTTPS(65)` 注入/合成。
+  - `src/profile.ts`：声明式 `ServiceProfile` 匹配、两阶段 `A`/`AAAA` 分流、跨查询 CNAME 同步、`HTTPS(65)` 跨查询归属复用/地址提示匹配与两级缓存 `A` 记录探测。
+  - `src/ech.ts`：`dns` / `tls-probe` ECH 获取、单飞合并、两级边缘缓存（10 分钟新鲜 / 1 小时陈旧，配合 `waitUntil` 异步后台刷新）、冷启动同步与 `HTTPS(65)` 注入/合成。
   - `src/cidr.ts`：原始 IP 字节转换与 `O(log N)` 合并区间二分匹配。
   - `src/config.ts` & `src/types.ts`：纯静态 TypeScript 配置（`DEFAULT_CONFIG`、`SERVICE_PROFILES`）与共享领域类型契约。
   - `src/data/cidrs.ts` & `src/data/google-proxy.ts`：仓库提交的离线预编译区间与静态代理规则常量。

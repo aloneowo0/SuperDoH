@@ -10,7 +10,7 @@ import {
 } from '@superdoh/dns';
 import { inspectHttps } from '@superdoh/dns/ech';
 import { matchCompiledBytes } from './cidr.js';
-import { getEchConfig, injectHttpsEch, waitForInFlightEch } from './ech.js';
+import { getEchConfig, injectHttpsEch, syncColdEchForAddress } from './ech.js';
 import { buildIpResponseWire, buildServfailWire, prepareQuery } from './edns.js';
 import { queryDualPath, type DualPathResult } from './upstream.js';
 import type {
@@ -125,30 +125,225 @@ function setProbeCacheEntry(key: string, entry: ProbeCacheEntry): void {
   probeCache.set(key, entry);
 }
 
+function getFreshProbeCacheEntry(key: string): ProbeCacheEntry | null {
+  const cached = probeCache.get(key);
+  if (!cached) return null;
+  if (Date.now() - cached.ts < cached.ttlMs) {
+    probeCache.delete(key);
+    probeCache.set(key, cached);
+    return cached;
+  }
+  probeCache.delete(key);
+  return null;
+}
+
+function getSharedCache(): Cache | null {
+  try {
+    const storage = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+    return storage?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function probeSharedCacheUrl(key: string, gen: number): string {
+  return `https://ip-cache.superdoh.internal/v1-g${gen}/${encodeURIComponent(key)}`;
+}
+
+async function readSharedProbeCache(
+  key: string,
+  gen: number,
+): Promise<readonly ExtractedIp[] | null> {
+  const cfCache = getSharedCache();
+  if (!cfCache) return null;
+  try {
+    const matched = await cfCache.match(probeSharedCacheUrl(key, gen));
+    if (!matched) return null;
+    const payload = (await matched.json()) as {
+      ts?: unknown;
+      ttlMs?: unknown;
+      ips?: unknown;
+    };
+    if (
+      !payload ||
+      typeof payload !== 'object' ||
+      typeof payload.ts !== 'number' ||
+      !Number.isFinite(payload.ts) ||
+      typeof payload.ttlMs !== 'number' ||
+      !Number.isFinite(payload.ttlMs) ||
+      payload.ttlMs <= 0 ||
+      !Array.isArray(payload.ips) ||
+      payload.ips.length === 0
+    ) {
+      return null;
+    }
+    if (Date.now() - payload.ts >= payload.ttlMs) {
+      return null;
+    }
+
+    const ips: ExtractedIp[] = [];
+    for (let i = 0; i < payload.ips.length; i++) {
+      const raw = payload.ips[i] as {
+        name?: unknown;
+        rtype?: unknown;
+        address?: unknown;
+        bytes?: unknown;
+      };
+      if (
+        !raw ||
+        typeof raw !== 'object' ||
+        typeof raw.rtype !== 'number' ||
+        !Array.isArray(raw.bytes)
+      ) {
+        return null;
+      }
+      const expectedLen = raw.rtype === TYPES.A ? 4 : raw.rtype === TYPES.AAAA ? 16 : 0;
+      if (expectedLen === 0 || raw.bytes.length !== expectedLen) {
+        return null;
+      }
+      const bytes: number[] = new Array<number>(expectedLen);
+      for (let b = 0; b < expectedLen; b++) {
+        const val = raw.bytes[b];
+        if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 255) {
+          return null;
+        }
+        bytes[b] = val;
+      }
+      ips.push({
+        name: typeof raw.name === 'string' ? raw.name : key,
+        rtype: raw.rtype,
+        address: typeof raw.address === 'string' ? raw.address : '',
+        bytes,
+      });
+    }
+
+    if (gen === probeGeneration) {
+      const existing = probeCache.get(key);
+      if (!existing || existing.ts < payload.ts) {
+        setProbeCacheEntry(key, {
+          ts: payload.ts,
+          ttlMs: payload.ttlMs,
+          ips,
+        });
+      }
+    }
+    return ips;
+  } catch {
+    return null;
+  }
+}
+
+function writeSharedProbeCache(
+  key: string,
+  gen: number,
+  entry: ProbeCacheEntry,
+  execCtx?: ExecutionContext,
+): void {
+  if (entry.ips.length === 0) return;
+  const cfCache = getSharedCache();
+  if (!cfCache) return;
+  try {
+    const res = new Response(
+      JSON.stringify({
+        ts: entry.ts,
+        ttlMs: entry.ttlMs,
+        ips: entry.ips.map((item) => ({
+          rtype: item.rtype,
+          bytes: Array.from(item.bytes),
+        })),
+      }),
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      },
+    );
+    const p = cfCache.put(probeSharedCacheUrl(key, gen), res).catch(() => {});
+    if (execCtx !== undefined) {
+      execCtx.waitUntil(p);
+    }
+  } catch {
+    // Ignore Cache API errors.
+  }
+}
+
 /**
- * Lightweight cached A-record probe with 256-entry LRU and single-flight deduplication.
+ * Look up known domain IPs from L1 isolate cache, concurrent in-flight `A` query,
+ * or L2 `caches.default` PoP-shared cache without initiating a new upstream query.
+ */
+export async function lookupCachedOrInFlightDomainIps(
+  domain: string,
+): Promise<readonly ExtractedIp[] | null> {
+  const key = normalizeDomain(domain);
+  if (key.length === 0) return null;
+
+  const cached = getFreshProbeCacheEntry(key);
+  if (cached) {
+    return cached.ips;
+  }
+
+  const existing = probeInFlight.get(key);
+  if (existing) {
+    return await existing;
+  }
+
+  await Promise.resolve();
+  const existingAfterYield = probeInFlight.get(key);
+  if (existingAfterYield) {
+    return await existingAfterYield;
+  }
+
+  if (getSharedCache() !== null) {
+    const sharedIps = await readSharedProbeCache(key, probeGeneration);
+    if (sharedIps) {
+      return sharedIps;
+    }
+    const existingAfterL2 = probeInFlight.get(key);
+    if (existingAfterL2) {
+      return await existingAfterL2;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Lightweight cached A-record probe with 256-entry L1 LRU, L2 `caches.default` PoP sharing,
+ * and single-flight deduplication.
  */
 export async function probeDomainIps(
   domain: string,
   config: WorkerConfig,
   env?: Env,
+  execCtx?: ExecutionContext,
+  requireIpv4 = false,
 ): Promise<readonly ExtractedIp[]> {
   const key = normalizeDomain(domain);
   if (key.length === 0) return [];
 
-  const cached = probeCache.get(key);
-  if (cached) {
-    if (Date.now() - cached.ts < cached.ttlMs) {
-      probeCache.delete(key);
-      probeCache.set(key, cached);
-      return cached.ips;
-    }
-    probeCache.delete(key);
+  const cached = getFreshProbeCacheEntry(key);
+  if (
+    cached &&
+    (!requireIpv4 || cached.ips.length === 0 || cached.ips.some((item) => item.rtype === TYPES.A))
+  ) {
+    return cached.ips;
   }
 
   const existing = probeInFlight.get(key);
   if (existing) {
     return existing;
+  }
+
+  if (getSharedCache() !== null) {
+    const sharedIps = await readSharedProbeCache(key, probeGeneration);
+    if (sharedIps && (!requireIpv4 || sharedIps.some((item) => item.rtype === TYPES.A))) {
+      return sharedIps;
+    }
+    const existingAfterL2 = probeInFlight.get(key);
+    if (existingAfterL2) {
+      return existingAfterL2;
+    }
   }
 
   const gen = probeGeneration;
@@ -165,11 +360,15 @@ export async function probeDomainIps(
       const ips =
         res.ok && res.classification === 'positive' && res.ips.length > 0 ? res.ips : [];
       if (gen === probeGeneration) {
-        setProbeCacheEntry(key, {
+        const entry: ProbeCacheEntry = {
           ts: Date.now(),
           ttlMs: ips.length > 0 ? PROBE_POS_TTL_MS : PROBE_NEG_TTL_MS,
           ips,
-        });
+        };
+        setProbeCacheEntry(key, entry);
+        if (ips.length > 0) {
+          writeSharedProbeCache(key, gen, entry, execCtx);
+        }
       }
       return ips;
     } catch {
@@ -328,7 +527,7 @@ export async function applyHttpsEchPolicy(
 
     // Step 3: Lightweight cached A-record probe fallback when no hints were present.
     if (!matchedProfile) {
-      const probedIps = await probeDomainIps(clientReq.qname, config, env);
+      const probedIps = await probeDomainIps(clientReq.qname, config, env, execCtx);
       matchedProfile = matchIpProfiles(probedIps, echProfiles);
     }
   }
@@ -393,23 +592,29 @@ export async function resolveWithProfiles(
     }
   }
 
-  // Pre-Stage-1: fast HTTPS(65) synthesis for domain-matched profiles that strip CNAMEs
-  // (0 Stage-1 upstream queries; keeps HTTPS latency synchronized with Pre-Stage-1 A/AAAA).
+  // Pre-Stage-1: fast HTTPS(65) synthesis for domain-matched or cached/concurrent IP-matched profiles
+  // that strip CNAMEs (0 Stage-1 HTTPS upstream queries; keeps HTTPS synchronized with A/AAAA).
   if (clientReq.qtype === TYPES.HTTPS && activeProfiles.length > 0) {
-    const domainProfile = matchDomainProfiles(clientReq.qname, activeProfiles);
-    if (domainProfile?.ech) {
+    let matched = matchDomainProfiles(clientReq.qname, activeProfiles);
+    if (matched === null) {
+      const knownIps = await lookupCachedOrInFlightDomainIps(clientReq.qname);
+      if (knownIps && knownIps.length > 0) {
+        matched = matchIpProfiles(knownIps, activeProfiles);
+      }
+    }
+    if (matched?.ech) {
       const willStripCname =
-        domainProfile.ech.stripCname === true ||
-        (domainProfile.ech.stripCname === undefined && domainProfile.address !== undefined);
+        matched.ech.stripCname === true ||
+        (matched.ech.stripCname === undefined && matched.address !== undefined);
       if (willStripCname) {
-        const echConfig = await getEchConfig(domainProfile.ech, config, env, execCtx);
+        const echConfig = await getEchConfig(matched.ech, config, env, execCtx);
         if (echConfig) {
           const emptyWire = buildIpResponseWire(clientReq.wire, TYPES.HTTPS, [], 300, 0);
           const injected = injectHttpsEch(
             emptyWire,
             clientReq.query,
             clientReq.wire,
-            domainProfile.ech,
+            matched.ech,
             echConfig,
             true,
             true,
@@ -447,9 +652,9 @@ export async function resolveWithProfiles(
         if (allDirect && directBytes.length > 0) {
           if (clientReq.qtype === TYPES.A && domainProfile.ech) {
             // Yield microtask so a concurrent HTTPS(65) query registers its cold ECH fetch first,
-            // then synchronize with any in-flight ECH fetch to stay inside Chromium's 50ms window.
+            // then synchronize cold ECH to stay inside Chromium's 50ms HttpsSvcbExtraTime window.
             await Promise.resolve();
-            await waitForInFlightEch(domainProfile.ech);
+            await syncColdEchForAddress(domainProfile.ech, config, env, execCtx);
           }
           const deduped = deduplicateBytes(directBytes);
           return {
@@ -477,12 +682,79 @@ export async function resolveWithProfiles(
     config.ecsPrefix4,
     config.ecsPrefix6,
   );
-  const stage1Res = await queryDualPath(preparedWire, config.upstreams, {
-    timeoutMs: config.hardTimeoutMs,
-    ecsProtectMs: config.ecsProtectMs,
-    blockedCidrs: config.blockedCidrs,
-    connectFn: env?.__DNS_CONNECT__,
-  });
+
+  const stage1QnameKey = normalizeDomain(clientReq.qname);
+  const stage1Gen = probeGeneration;
+  let resolveStage1Probe: ((ips: readonly ExtractedIp[]) => void) | undefined;
+  let registeredStage1Probe: Promise<readonly ExtractedIp[]> | undefined;
+  if (
+    clientReq.qtype === TYPES.A &&
+    stage1QnameKey.length > 0 &&
+    !probeInFlight.has(stage1QnameKey)
+  ) {
+    registeredStage1Probe = new Promise<readonly ExtractedIp[]>((resolve) => {
+      resolveStage1Probe = resolve;
+    });
+    probeInFlight.set(stage1QnameKey, registeredStage1Probe);
+  }
+
+  let stage1Res: DualPathResult;
+  try {
+    stage1Res = await queryDualPath(preparedWire, config.upstreams, {
+      timeoutMs: config.hardTimeoutMs,
+      ecsProtectMs: config.ecsProtectMs,
+      blockedCidrs: config.blockedCidrs,
+      connectFn: env?.__DNS_CONNECT__,
+    });
+
+    if (
+      stage1QnameKey.length > 0 &&
+      stage1Res.ok &&
+      stage1Res.classification === 'positive' &&
+      stage1Res.ips.length > 0 &&
+      stage1Gen === probeGeneration
+    ) {
+      if (clientReq.qtype === TYPES.A) {
+        const entry: ProbeCacheEntry = {
+          ts: Date.now(),
+          ttlMs: PROBE_POS_TTL_MS,
+          ips: stage1Res.ips,
+        };
+        setProbeCacheEntry(stage1QnameKey, entry);
+        writeSharedProbeCache(stage1QnameKey, stage1Gen, entry, execCtx);
+      } else if (clientReq.qtype === TYPES.AAAA) {
+        const existingEntry = getFreshProbeCacheEntry(stage1QnameKey);
+        if (!existingEntry || existingEntry.ips.length === 0) {
+          const entry: ProbeCacheEntry = {
+            ts: Date.now(),
+            ttlMs: PROBE_POS_TTL_MS,
+            ips: stage1Res.ips,
+          };
+          setProbeCacheEntry(stage1QnameKey, entry);
+          writeSharedProbeCache(stage1QnameKey, stage1Gen, entry, execCtx);
+        }
+      }
+    }
+
+    if (resolveStage1Probe !== undefined) {
+      const resolvedIps =
+        stage1Res.ok && stage1Res.classification === 'positive' && stage1Res.ips.length > 0
+          ? stage1Res.ips
+          : [];
+      resolveStage1Probe(resolvedIps);
+      resolveStage1Probe = undefined;
+    }
+  } finally {
+    if (resolveStage1Probe !== undefined) {
+      resolveStage1Probe([]);
+    }
+    if (
+      registeredStage1Probe !== undefined &&
+      probeInFlight.get(stage1QnameKey) === registeredStage1Probe
+    ) {
+      probeInFlight.delete(stage1QnameKey);
+    }
+  }
 
   if (!stage1Res.ok) {
     const sfWire = buildServfailWire(
@@ -539,8 +811,16 @@ export async function resolveWithProfiles(
     };
   }
 
+  const syncStage2Ech = async (): Promise<void> => {
+    if (clientReq.qtype === TYPES.A && profile.ech !== undefined) {
+      await Promise.resolve();
+      await syncColdEchForAddress(profile.ech, config, env, execCtx);
+    }
+  };
+
   const address = profile.address;
   if (!address) {
+    await syncStage2Ech();
     return stage1;
   }
 
@@ -591,6 +871,7 @@ export async function resolveWithProfiles(
     }
 
     const prefRes = await prefTask;
+    await syncStage2Ech();
 
     if (prefRes.ok && prefRes.classification === 'positive') {
       const validBytes: Uint8Array[] = [];
@@ -635,7 +916,7 @@ export async function resolveWithProfiles(
     if (parsedBytes !== null) {
       staticBytes.push(parsedBytes);
     } else if (expectedFamily === 4 && target.includes('.') && !target.includes(':')) {
-      const resolved = await probeDomainIps(target, config, env);
+      const resolved = await probeDomainIps(target, config, env, execCtx, true);
       for (let r = 0; r < resolved.length; r++) {
         const ip = resolved[r]!;
         if (ip.rtype === TYPES.A && ip.bytes.length === 4) {
@@ -656,6 +937,7 @@ export async function resolveWithProfiles(
   const ttl = address.ttl ?? 300;
 
   if (address.mode === 'prepend') {
+    await syncStage2Ech();
     if (staticBytes.length === 0) {
       return stage1;
     }
@@ -669,6 +951,7 @@ export async function resolveWithProfiles(
   }
 
   if (address.mode === 'replace') {
+    await syncStage2Ech();
     if (staticBytes.length === 0) {
       return stage1;
     }
@@ -692,6 +975,7 @@ export async function resolveWithProfiles(
   }
 
   if (combined.length > 0) {
+    await syncStage2Ech();
     return {
       wire: buildIpResponseWire(clientReq.wire, clientReq.qtype, combined, ttl, 0),
       upstreamTime: stage1.upstreamTime,
@@ -716,8 +1000,10 @@ export async function resolveWithProfiles(
 }
 
 /** Clear probe LRU cache and in-flight promises (test-only helper). */
-export function __resetProbeCacheForTests(): void {
-  probeGeneration++;
+export function __resetProbeCacheForTests(clearL1Only = false): void {
+  if (!clearL1Only) {
+    probeGeneration++;
+  }
   probeCache.clear();
   probeInFlight.clear();
   preferredInFlight.clear();
