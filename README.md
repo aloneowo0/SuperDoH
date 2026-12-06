@@ -5,13 +5,14 @@
 
   *运行于 Cloudflare Workers 的隐蔽静态伪装、主备竞速与 ECH 优先 DoH 代理服务*
 
+  [![Version](https://img.shields.io/badge/Version-0.2.0-10B981?style=flat-square)](#020-更新要点)
   [![Runtime](https://img.shields.io/badge/Cloudflare_Workers-workerd-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
   [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
   [![WASM Core](https://img.shields.io/badge/Rust_WASM-domain_0.13-000000?style=flat-square&logo=rust&logoColor=white)](./packages/dns)
   [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-3C873A?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
   [![License](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](./LICENSE)
 
-  [概览](#概览) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
+  [概览](#概览) • [0.2.0 更新要点](#020-更新要点) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
 </div>
 
 **SuperDoH** 是一个专为 Cloudflare Workers（原生 `workerd` 运行时，零 `nodejs_compat` 依赖）设计的抗审查、ECH 优先纯二进制 DNS-over-HTTPS（RFC 8484）服务与跨运行时协议工作区。它通过静态站点边缘伪装、Fail-Closed 隐蔽二进制入口、主备上游 10 ms 宽限竞速、`CN` 四步智能分流与严格 CF/Meta ECH 注入、统一 `{ v4, v6 }` 三记录同步替换及全栈抗指纹封装，在无需 KV、D1 或 Cron 触发器的前提下提供高隐蔽性、低延迟的边缘解析体验。
@@ -32,15 +33,26 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 | [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需离线同步 Loyalsoldier GeoIP 网段与 Cealing-Host Google 规则并预编译为紧凑区间常量的 CLI 工具 |
 | [`CONTEXT.md`](./CONTEXT.md) / [`docs/`](./docs) | 统一领域词汇表、架构决策记录（[`docs/adr/`](./docs/adr)）与 [DoH RFC 合规参考手册](./docs/research-doh-rfc-compliance.md) |
 
+## 0.2.0 更新要点
+
+- **纯 `workerd` 架构重写与工作区化**：顶层 Worker 与 [`@superdoh/dns`](./packages/dns)（`0.2.0`，Rust `domain 0.13.1` WASM）及 [`@superdoh/ech-probe`](./packages/ech-probe) 解耦，零 `nodejs_compat`，采用 Static Assets 伪装 + Fail-Closed 单一二进制 `ENTRANCE` + 主备 10 ms 宽限竞速 + L1/L2 边缘缓存。
+- **Cloudflare 默认 `['h3', 'h2']` ECH ALPN 与域池隔离**：`cf` 组 ECH 默认注入 `['h3', 'h2']`，并完整保留上游权威 `ServiceMode` `HTTPS(65)` 非空 `alpn` 与非 Google 域名的纯 IPv4 hints（仅含 `ipv4hint` 时自动标记 `v4Only`）；将 `x.com`、`pixiv.net`（`icook.tw`、`['h3', 'h2']`）与 `twimg.com`/`t.co`/`twitter.com`（`cloudflare.182682.xyz`、强制 `['h2']`）彻底隔离。
+- **Meta 四区全双栈 ECS 聚合与同后缀分片收敛**：`META_ECS_GROUPS` 升级为 `hk-hkt`、`kr-kt`、`jp-iij`、`us-sjc` 四区全双栈（共 8 路，按 `META_MAX_CONCURRENT = 6` 分 `6 + 2` 批次并发查询、按区域顺序去重）；新增同后缀 HEv3 分片收敛（`cdninstagram.com`、`(xx|xy|xz).fbcdn.net`、`media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net` 并保留原属主名）、`*.fna.fbcdn.net` 运营商缓存豁免 `META_CIDRS`（保留 `blockedCidrs` 与 ECH），并剔除 `atmeta.com`/`metaquest.com`/根 `facebook.net` 等非边缘域（保留 `connect.facebook.net`）。
+- **Google & YouTube 四模分流与 Stage-1 `CN_CIDRS` 透传**：划分为 `YOUTUBE_GGC_DOMAINS`（原生 IPv6 + `h3,h2`）、`YOUTUBE_HYBRID_DOMAINS`（17 域双栈 `h3` + `47.102.115.14` IPv4 回落）、`GOOGLE_RELAY_DOMAINS`（`47.102.115.14` `v4Only`）与 `GOOGLE_DIRECT_DOMAINS`（`google.spacetime.cc.cd` 双栈），非 GGC 域名均先经 Stage-1 `CN_CIDRS` 检测命中国内边缘即原样透传。
+
 ## 核心特性
 
 - **静态资产伪装与 Fail-Closed 严格二进制入口**：默认通过 Workers Static Assets（`public/`）在边缘直接响应正常静态网页，零 Worker 调用、零 DoH/代理特征；仅当请求精确命中 `ENTRANCE` 且符合严格的 RFC 8484 二进制格式（`POST` `application/dns-message` 或 `GET`/`HEAD` 唯一参数 `?dns=<base64url>`）时才进入 DoH 流程。**无 `/health`、无 `dns-json`、无 CORS 头、无 `/dns-query` 回退**；`ENTRANCE` 缺失或非法时全站锁定为 `404`，任何非入口路径及入口上的非法探针均返回与随机缺失路径字节级一致的静态 `404.html`。
 - **本地保留域 0 ms 拦截与合规协议错误响应**：系统保留域（`use-application-dns.net`、`_dns.resolver.arpa`、`*.resolver.arpa`）、内网域（`localhost`、`.local`、`.lan`、`.home.arpa`、`wpad`）与私网/环回/链路本地/ULA 反向 `PTR` 零上游直接返回 `NXDOMAIN(3)`；携带合法查询头的 DNS 协议错（`BADVERS=16`、`NOTIMP=4`、`REFUSED=5`、`FORMERR=1`、`SERVFAIL=2`）一律通过 HTTP `200 OK` 返回标准 DNS 报文。
 - **主备上游 10 ms 宽限竞速与全量过滤**：`src/upstream.ts` 统一支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。默认并发竞速主力 Google（`https://dns.google/dns-query`）与备用 Quad9（`https://dns12.quad9.net/dns-query`）：主力合法即刻采纳并同步中止备用；备用先到则缓冲等待至多 `10ms` 宽限窗，主力超时、报错、返回 `TC=1` 或命中 RFC 6890 非公网 `blockedCidrs` 时 **0 ms** 切换至备用并立即中止主力。普通客户端第一阶段请求跨请求不合并。
 - **两级按需边缘缓存与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate LRU `Map`（512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；`CN` 请求按序执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
-  - `x.com`、Pixiv（-> `cf`、`v4Only: true`、`preferredDomain: 'icook.tw'`，默认 `alpn: ['h3', 'h2']`）、`twimg.com`/`t.co`/`twitter.com`（-> `cf`、`v4Only: true`、`preferredDomain: 'cloudflare.182682.xyz'`、`alpn: ['h2']`，实现 IP 与 ALPN 隔离）与 `META_DOMAINS`（-> `meta` 双栈 `v4Only: false`，已移除非 Meta VIP 根域 `atmeta.com`/`metaquest.com`/`facebook.net` 并保留 `connect.facebook.net`）在 Step 1 零第一阶段查询短路；`YOUTUBE_GGC_DOMAINS`（`googlevideo.com`、`c.youtube.com`）走无 ECS 纯 IPv6 + HTTP/3（`h3`）通道（`A` 返回空 `NOERROR`，`AAAA` 无 ECS 展平 CNAME，`HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>`）；`YOUTUBE_HYBRID_DOMAINS`（`youtube.com`、`youtubei.googleapis.com`、`i.ytimg.com`、`yt3.ggpht.com`、`youtu.be`、`web.dev`、`translate.goog`、`g.co` 等）、Google 域名与未列入域名携带国内 ECS 先执行第一阶段查询并匹配 `CN_CIDRS`：命中国内节点（`'none'`）即原样透传并保留空 `AAAA`，未列入的非 Google 域名若第一阶段 `AAAA` 返回空 `NOERROR` 则直接原样透传空 `AAAA`（绝不为纯 IPv4 域名伪造 IPv6）；海外节点中 `YOUTUBE_HYBRID_DOMAINS` 采用混合双栈 H3（`A` 回落 `47.102.115.14`、`AAAA` 取 `google.spacetime.cc.cd` IPv6、`HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>` 且不含 `ipv4hint`），其余 Google 按规则路由至 `GOOGLE_RELAY_DOMAINS`（`47.102.115.14` `v4Only: true`）或 `GOOGLE_DIRECT_DOMAINS`（`google.spacetime.cc.cd` 双栈，非 H3 混合 Google 域名 `HTTPS(65)` 输出空 `NOERROR`），其余域名按 `CompiledCidrs` 分类；按 `qname|ecs=...` 缓存并严格限定仅 `A` 查询注册 `classificationInFlight` 与写入 `'none'` 缓存，`HTTPS(65)` 无 hints 时查缓存或回退轻量 `A` 探测（非 Google 域名仅含 `ipv4Hints` 且无 `ipv6Hints` 时自动标记 `v4Only: true`）。
-  - **严格 CF / Meta ECH 增强**：`cf` 查询 `cloudflare-ech.com`（5m–2h 动态 TTL，12h 陈旧回退）；`meta` 动态解析 `www.meta.com` `A` 并执行零 PKI TLS 1.3 握手，严格仅保留 `publicName === 'ech-public.atmeta.com'` 的配置（1h 新鲜 / 12h 陈旧）；`cf` 在合成响应或上游未声明 `alpn` 时注入 `alpn=['h3', 'h2']`，上游 ServiceMode `HTTPS` 已声明非空 `alpn`（如禁用 HTTP/3 站点的 `['h2']`）时予以保留（`twimg.com`/`t.co`/`twitter.com` 等规则级 `alpn: ['h2']` 除外），`meta` 强制锁定 `alpn=['h2']` 并展平 CNAME；冷启动 `A` 与非 `v4Only` `AAAA` 均通过 `syncColdEch` 与 `HTTPS(65)` 共享单飞 ECH Promise；无法取得 ECH 时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 防止明文降级。
-  - **统一 `{ v4, v6 }` 优化与三记录同步替换**：支持优选域名（`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`、规则级 `preferredDomain: 'icook.tw'` / `'cloudflare.182682.xyz'` 及可选 `preferredDomains.meta`，均遵循 `v4Only`，3m–30m / 4h SWR）、Meta 多区 `/24` ECS（`hk-hkt` · `kr-kt` · `jp-iij` · `us-sjc` 港 → 韩 → 日 → 美西四区全双栈共 8 路，`v4`/`v6` 均按区域顺序去重无硬编码 IP 段排序，仅作同后缀同 VIP 分片收敛：`(scontent|video|external|z-p4-scontent)-*.cdninstagram.com -> <prefix>.cdninstagram.com`、`(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-*.(xx|xy|xz).fbcdn.net -> <prefix>.(xx|xy|xz).fbcdn.net`、`media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net` 并保留原属主名，`*.fna.fbcdn.net` 运营商缓存节点豁免 `META_CIDRS` 校验而保留 `blockedCidrs` 过滤与 ECH 注入）按 `META_MAX_CONCURRENT = 6` 分批并发（`6 + 2`）查询并输出 `{ v4, v6, ttl: 1200 }`（20m / 4h SWR）与 Google Cealing-Host 代理规则（10m / 2h SWR）；同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
+  - **Step 1 — 特殊域名短路与 Stage-1 分类**：
+    - `x.com`、`pixiv.net` 走 `cf` + `v4Only: true` + `preferredDomain: 'icook.tw'`（继承默认 `['h3', 'h2']`）；`twimg.com`/`t.co`/`twitter.com` 走 `cf` + `v4Only: true` + `preferredDomain: 'cloudflare.182682.xyz'` + 强制 `alpn: ['h2']`，实现 IP 池与 ALPN 隔离。
+    - `META_DOMAINS`（24 域，保留 `connect.facebook.net`，已剔除 `atmeta.com`/`metaquest.com`/根 `facebook.net` 等非边缘域）零 Stage-1 查询短路进入 `meta` 双栈优化。
+    - **Google & YouTube 四模分流**：`YOUTUBE_GGC_DOMAINS`（`googlevideo.com`、`c.youtube.com`）直走无 ECS 纯 IPv6 + `h3,h2` 通道（`A` 零上游返回空 `NOERROR`，`AAAA` 无 ECS 展平 CNAME，`HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>`）；其余 `YOUTUBE_HYBRID_DOMAINS`（17 域，含 `youtube.com`、`youtubei.googleapis.com`、`i.ytimg.com`、`yt3.ggpht.com`、`youtu.be`、`web.dev`、`translate.goog`、`g.co` 等）、`GOOGLE_RELAY_DOMAINS`（84 条）、`GOOGLE_DIRECT_DOMAINS`（37 条）与未列入域名先执行 Stage-1 查询并匹配 `CN_CIDRS`：命中国内节点（`'none'`）直接透传（未列入纯 IPv4 域名保留空 `AAAA`）；海外节点分别路由至混合双栈 `h3`（`A` 回落 `47.102.115.14` + `AAAA` 取 `google.spacetime.cc.cd` IPv6 + `HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>` 不含 `ipv4hint`）、中继（`47.102.115.14` `v4Only`）或直连代理（`google.spacetime.cc.cd` 双栈），非 `ggc`/非 `hybrid` Google 域名 `HTTPS(65)` 输出空 `NOERROR`。
+    - 分类结果按 `qname|ecs=...` 缓存（`60s`），严格限定仅 `A` 查询注册 `classificationInFlight` 与写入 `'none'` 缓存；`HTTPS(65)` 无 hints 时查缓存或回退轻量 `A` 探测，非 Google 域名仅含 `ipv4Hints` 且无 `ipv6Hints` 时自动标记 `v4Only: true`。
+  - **Step 2 — 严格 CF / Meta ECH 增强**：`cf` 查询 `cloudflare-ech.com`（5m–2h 动态 TTL，12h 陈旧回退），默认在合成响应或上游缺省 `alpn` 时注入 `['h3', 'h2']`，上游 `ServiceMode` `HTTPS(65)` 已声明非空 `alpn` 时予以保留（`twimg.com`/`t.co`/`twitter.com` 等规则级 `alpn: ['h2']` 除外）；`meta` 动态解析 `www.meta.com` `A` 并执行零 PKI TLS 1.3 握手，严格过滤 `publicName === 'ech-public.atmeta.com'`（1h 新鲜 / 12h 陈旧），强制锁定 `alpn: ['h2']` 并展平 CNAME；冷启动 `A` 与非 `v4Only` `AAAA` 通过 `syncColdEch` 与 `HTTPS(65)` 共享单飞 ECH Promise；ECH 不可用时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 阻止明文降级。
+  - **Step 3 — 统一 `{ v4, v6 }` 优化与三记录同步替换**：支持优选域名（`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`、规则级 `icook.tw` / `cloudflare.182682.xyz` 及可选 `preferredDomains.meta`，均遵循 `v4Only`，3m–30m / 4h SWR）、Meta 四区全双栈 `/24` ECS 聚合（`hk-hkt` · `kr-kt` · `jp-iij` · `us-sjc` 共 8 路，`META_MAX_CONCURRENT = 6` 分 `6 + 2` 批并发，按区域顺序去重 `{ v4, v6, ttl: 1200 }`；同后缀 HEv3 分片收敛 `(scontent|video|external|z-p4-scontent)-*.cdninstagram.com -> <prefix>.cdninstagram.com`、`(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-*.(xx|xy|xz).fbcdn.net -> <prefix>.(xx|xy|xz).fbcdn.net`、`media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net` 并保留原属主名；`*.fna.fbcdn.net` 运营商缓存节点豁免 `META_CIDRS` 而保留 `blockedCidrs` 与 ECH 注入）与 Google 规则（10m / 2h SWR）；同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
 - **`DO` 位透传、双层 468B 填充与零侧信道出站**：保留客户端原始 `DO` 标志位；注入公网 `/24` 与 `/56` ECS（尊重 `/0` 隐私退出）；通过 `sanitizeDohResponseWire` 剥离逐跳选项、未请求回显 `ECS` 与 `DO=0` 冗余 DNSSEC 记录；按 `468B` 对齐（有 `OPT` 走 EDNS Option 12，无 `OPT` 走 `X-Padding`）；输出 `Cache-Control: private` 并仅通过内部 `console.log` 输出单行 JSON 结构化日志，HTTP 响应严禁暴露任何计时、追踪或 CORS 头。
 
 ## 工作原理与技术架构
@@ -86,7 +98,7 @@ flowchart TD
   end
 
   subgraph Gate4["关卡 4: CN 四步管线 (特殊域名 → 严格 ECH → {v4,v6} 优化 → 透传)"]
-    Step1{"Step 1: 命中 SPECIAL_DOMAINS 或执行 Stage-1 + CompiledCidrs 分类"}
+    Step1{"Step 1: X/Pixiv/Meta/GGC 短路，或执行 Stage-1 + CN_CIDRS/CompiledCidrs 分类"}
     Step2["Step 2 (cf/meta): getEchConfig (CF DNS 5m-2h / Meta TLS 严格 ech-public.atmeta.com 1h), syncColdEch 同步冷启动 A 与非 v4Only AAAA, HTTPS 注入并展平 CNAME (失败默认 SERVFAIL)"]
     Step3["Step 3 (group !== 'none'): v4Only AAAA 快速空 NOERROR; 否则 resolveAddressSet (优选域名 / Meta hk-hkt·kr-kt·jp-iij·us-sjc 四区全双栈 6+2 分批并发按序去重 · 同后缀 Meta 分片收敛 · *.fna.fbcdn.net 豁免 META_CIDRS / Google) + A/AAAA/HTTPS 三记录同步替换"]
     Step4["Step 4 (group === 'none'): 原样透传 Stage-1 报文与原始 TTL"]
@@ -127,12 +139,12 @@ sequenceDiagram
   Client->>Worker: POST / GET <ENTRANCE> (application/dns-message)
   Worker->>Worker: normalizeEntrance + parseBinaryDohRequest + 本地保留域检查
 
-  alt 命中 SPECIAL_DOMAINS (X / Pixiv / Meta / Google)
-    Worker->>Worker: 直接确定 group 与 v4Only (0 Stage-1 上游查询)
-  else 未命中特殊域名
+  alt 命中非 Google 特殊域名 (X / Pixiv / Meta) 或 YOUTUBE_GGC_DOMAINS
+    Worker->>Worker: 直接确定路由策略 (X/Pixiv/Meta 0 Stage-1; GGC 走无 ECS 纯 IPv6 + h3,h2)
+  else 其他 Google/YouTube 规则或普通域名
     Worker->>Upstream: prepareQuery (保留 DO) → queryPrimaryFallback (10ms 宽限竞速)
-    Upstream-->>Worker: 主力或备用合法非 bogon 应答胜出并立即 abort 败者
-    Note over Worker: 仅 A 记录注册 classificationInFlight 与写入 'none'; HTTPS 无 hints 时查缓存或轻量 A 探测
+    Upstream-->>Worker: 主力或备用合法非 bogon 应答胜出并立即 abort 败者 (命中 CN_CIDRS 即透传)
+    Note over Worker: 仅 A 记录注册 classificationInFlight 与写入 'none'; HTTPS 无 hints 时查缓存或轻量 A 探测; 非 Google 仅 ipv4hint 自动 v4Only
   end
 
   opt group 为 cf 或 meta
