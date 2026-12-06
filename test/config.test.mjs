@@ -589,7 +589,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       twitterMediaRule &&
         twitterMediaRule.group === 'cf' &&
         twitterMediaRule.v4Only === true &&
-        twitterMediaRule.preferredDomain === 'www.canva.com',
+        twitterMediaRule.preferredDomain === 'cloudflare.182682.xyz',
     );
     assert.deepEqual(twitterMediaRule.alpn, ['h2']);
     assert.ok(twitterMediaRule.domains.includes('t.co'));
@@ -650,7 +650,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     ]);
 
     assert.deepEqual(cfg.preferredDomains, {
-      cf: 'www.canva.com',
+      cf: 'cloudflare.182682.xyz',
       cft: 'worker.cloudfront.182682.xyz',
       vrc: 'worker.vercel.182682.xyz',
     });

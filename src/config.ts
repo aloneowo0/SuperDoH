@@ -95,7 +95,7 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
     domains: ['twimg.com', 't.co', 'twitter.com'],
     group: 'cf',
     v4Only: true,
-    preferredDomain: 'www.canva.com',
+    preferredDomain: 'cloudflare.182682.xyz',
     alpn: ['h2'],
   },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
@@ -150,7 +150,7 @@ export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [
 ];
 
 export const PREFERRED_DOMAINS: PreferredDomainsConfig = {
-  cf: 'www.canva.com',
+  cf: 'cloudflare.182682.xyz',
   cft: 'worker.cloudfront.182682.xyz',
   vrc: 'worker.vercel.182682.xyz',
 };

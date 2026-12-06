@@ -403,22 +403,19 @@ function alignPassthroughWire(
 }
 
 /**
- * Resolve YouTube GGC domains (`googlevideo.com`, `c.youtube.com`):
- * - IPv6 / dual-stack (`!clientIsIpv4Only`): `A` returns empty `NOERROR` (0 upstream queries) to avoid
- *   GFW-blackholed GGC IPv4s; `AAAA` / `HTTPS` query upstream `AAAA` without ECS (`buildNoEcsQuery`),
- *   flattening CNAMEs onto `qname` and synthesizing `h3,h2` `ipv6hint`.
- * - IPv4-only (`clientIsIpv4Only`): `AAAA` / `HTTPS` return flat empty `NOERROR` to avoid dead Teredo
- *   IPv6 or blocked UDP `h3`; `A` queries upstream `A` without ECS and flattens CNAMEs onto `qname`.
+ * Resolve YouTube GGC domains (`googlevideo.com`, `c.youtube.com`) over IPv6 + HTTP/3 (`h3`):
+ * - `A`: empty `NOERROR` (0 upstream queries) to avoid GFW-blackholed GGC IPv4s.
+ * - `AAAA` / `HTTPS`: upstream `AAAA` without ECS (`buildNoEcsQuery`) so CN ECS never steers
+ *   to domestic non-YouTube GGC edges, flattening CNAMEs onto `qname` and synthesizing `h3,h2` `ipv6hint`.
  */
 async function resolveYoutubeGgcFlow(
   clientReq: ParsedBinaryDohRequest,
-  clientIsIpv4Only: boolean,
   config: WorkerConfig,
   env?: Env,
 ): Promise<DnsFlowResult> {
-  if (clientIsIpv4Only ? clientReq.qtype !== TYPES.A : clientReq.qtype === TYPES.A) {
+  if (clientReq.qtype === TYPES.A) {
     return {
-      wire: buildIpResponseWire(clientReq.wire, clientReq.qtype, [], 300, 0),
+      wire: buildIpResponseWire(clientReq.wire, TYPES.A, [], 300, 0),
       rcode: 0,
       answerCount: 0,
       syntheticTtl: 300,
@@ -428,10 +425,8 @@ async function resolveYoutubeGgcFlow(
     };
   }
 
-  const targetRtype = clientIsIpv4Only ? TYPES.A : TYPES.AAAA;
-  const expectedByteLen = clientIsIpv4Only ? 4 : 16;
-  const queryWire = buildNoEcsQuery(clientReq.qname, targetRtype);
-  const res = await queryPrimaryFallback(queryWire, config.upstreams, {
+  const aaaaQueryWire = buildNoEcsQuery(clientReq.qname, TYPES.AAAA);
+  const res = await queryPrimaryFallback(aaaaQueryWire, config.upstreams, {
     timeoutMs: config.upstreams.hardTimeoutMs,
     primaryGraceMs: config.upstreams.primaryGraceMs,
     blockedCidrs: config.blockedCidrs,
@@ -443,7 +438,7 @@ async function resolveYoutubeGgcFlow(
   }
 
   if (res.rcode !== 0) {
-    if (clientReq.qtype === targetRtype) {
+    if (clientReq.qtype === TYPES.AAAA) {
       return {
         wire: alignPassthroughWire(res.wire, clientReq, res.rcode),
         rcode: res.rcode,
@@ -464,37 +459,37 @@ async function resolveYoutubeGgcFlow(
     };
   }
 
-  const ipBytes: Uint8Array[] = [];
-  const seen = new Set<string>();
+  const v6Bytes: Uint8Array[] = [];
+  const seen6 = new Set<string>();
   for (let i = 0; i < res.ips.length; i++) {
     const item = res.ips[i]!;
-    if (item.rtype !== targetRtype || item.bytes.length !== expectedByteLen) continue;
+    if (item.rtype !== TYPES.AAAA || item.bytes.length !== 16) continue;
     const bytes = Uint8Array.from(item.bytes);
     if (matchCompiledBytes(bytes, config.blockedCidrs)) continue;
     const key = bytesToHex(bytes);
-    if (!seen.has(key)) {
-      seen.add(key);
-      ipBytes.push(bytes);
+    if (!seen6.has(key)) {
+      seen6.add(key);
+      v6Bytes.push(bytes);
     }
   }
 
   const ttl =
-    extractValidRecordTtl(res.wire, queryWire, targetRtype, null, config.blockedCidrs) ?? 300;
+    extractValidRecordTtl(res.wire, aaaaQueryWire, TYPES.AAAA, null, config.blockedCidrs) ?? 300;
 
-  if (clientReq.qtype === targetRtype) {
-    const wire = buildIpResponseWire(clientReq.query, targetRtype, ipBytes, ttl, 0);
+  if (clientReq.qtype === TYPES.AAAA) {
+    const wire = buildIpResponseWire(clientReq.query, TYPES.AAAA, v6Bytes, ttl, 0);
     return {
       wire,
       rcode: 0,
-      answerCount: ipBytes.length,
-      ...(ipBytes.length === 0 ? { syntheticTtl: ttl } : {}),
+      answerCount: v6Bytes.length,
+      ...(v6Bytes.length === 0 ? { syntheticTtl: ttl } : {}),
       stage: 'special',
       group: 'google',
       upstream: res.upstream,
     };
   }
 
-  const wire = buildH3Ipv6HttpsWire(clientReq.wire, clientReq.qname, ipBytes, ttl);
+  const wire = buildH3Ipv6HttpsWire(clientReq.wire, clientReq.qname, v6Bytes, ttl);
   const answerCount = safeHttpsAnswerCount(wire);
   return {
     wire,
@@ -594,15 +589,12 @@ export async function resolveDohFlow(
   let stage1AnswerCount = 0;
   let upstreamChoice: UpstreamChoice = 'none';
 
-  const clientIsIpv4Only = Boolean(
-    clientIP && !clientIP.includes(':') && ip.isPublic(clientIP),
-  );
   const googleMode: GoogleMode | null =
     specialHit?.group === 'google'
       ? (specialHit.googleMode ?? (specialHit.v4Only ? 'relay' : 'direct'))
       : null;
   if (googleMode === 'ggc') {
-    return resolveYoutubeGgcFlow(clientReq, clientIsIpv4Only, config, env);
+    return resolveYoutubeGgcFlow(clientReq, config, env);
   }
   const classifyKey = computeClassifyKey(qname, clientIP, clientReq.clientEcsOptOut, config);
 
@@ -835,10 +827,6 @@ export async function resolveDohFlow(
     }
   }
 
-  if (group !== 'none' && clientIsIpv4Only) {
-    v4Only = true;
-  }
-
   // Step 2: ECH Enrichment (for cf / meta)
   if (group === 'cf' || group === 'meta') {
     if (qtype === TYPES.A || (qtype === TYPES.AAAA && !v4Only)) {
@@ -864,11 +852,7 @@ export async function resolveDohFlow(
         }
       } else {
         const effectiveAlpn =
-          clientIsIpv4Only && group === 'cf'
-            ? ['h2']
-            : alpnOverride && alpnOverride.length > 0
-              ? alpnOverride
-              : undefined;
+          alpnOverride && alpnOverride.length > 0 ? alpnOverride : undefined;
         const effectiveEchConfig =
           effectiveAlpn !== undefined ? { ...echConfig, alpn: effectiveAlpn } : echConfig;
         const forceAlpn = group === 'meta' || effectiveAlpn !== undefined;
