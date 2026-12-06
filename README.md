@@ -38,9 +38,9 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 - **本地保留域 0 ms 拦截与合规协议错误响应**：系统保留域（`use-application-dns.net`、`_dns.resolver.arpa`、`*.resolver.arpa`）、内网域（`localhost`、`.local`、`.lan`、`.home.arpa`、`wpad`）与私网/环回/链路本地/ULA 反向 `PTR` 零上游直接返回 `NXDOMAIN(3)`；携带合法查询头的 DNS 协议错（`BADVERS=16`、`NOTIMP=4`、`REFUSED=5`、`FORMERR=1`、`SERVFAIL=2`）一律通过 HTTP `200 OK` 返回标准 DNS 报文。
 - **主备上游 10 ms 宽限竞速与全量过滤**：`src/upstream.ts` 统一支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。默认并发竞速主力 Google（`https://dns.google/dns-query`）与备用 Quad9（`https://dns12.quad9.net/dns-query`）：主力合法即刻采纳并同步中止备用；备用先到则缓冲等待至多 `10ms` 宽限窗，主力超时、报错、返回 `TC=1` 或命中 RFC 6890 非公网 `blockedCidrs` 时 **0 ms** 切换至备用并立即中止主力。普通客户端第一阶段请求跨请求不合并。
 - **两级按需边缘缓存与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate LRU `Map`（512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；`CN` 请求按序执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
-  - X/Twitter、Pixiv（-> `cf` `v4Only`）与 `META_DOMAINS`（-> `meta` `v4Only`）在 Step 1 零第一阶段查询短路；Google 域名与未列入域名携带国内 ECS 先执行第一阶段查询并匹配 `CN_CIDRS`：命中国内节点（`'none'`）即原样透传并保留空 `AAAA`，海外节点再将 `GOOGLE_RELAY_DOMAINS` 路由至 `47.102.115.14`（`v4Only`）或 `GOOGLE_DIRECT_DOMAINS` 路由至 `google.spacetime.cc.cd`（双栈，且 `group === 'google'` 时 `HTTPS(65)` 输出空 `NOERROR`），其余域名按 `CompiledCidrs` 分类；按 `qname|ecs=...` 缓存并严格限定仅 `A` 查询注册 `classificationInFlight` 与写入 `'none'` 缓存，杜绝 IPv4-only 站点空 `AAAA` 响应毒化并发 `HTTPS(65)`。
-  - **严格 CF / Meta ECH 增强**：`cf` 查询 `cloudflare-ech.com`（5m–2h 动态 TTL，12h 陈旧回退）；`meta` 动态解析 `www.meta.com` `A` 并执行零 PKI TLS 1.3 握手，严格仅保留 `publicName === 'ech-public.atmeta.com'` 的配置（1h 新鲜 / 12h 陈旧）；锁定 `alpn=['h2']` 并展平 CNAME；冷启动 `A` 与 `HTTPS(65)` 共享单飞 ECH Promise；无法取得 ECH 时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 防止明文降级。
-  - **统一 `{ v4, v6 }` 优化与三记录同步替换**：支持优选域名（`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`，3m–30m / 4h SWR）、Meta 就近 HK->TW->SG `/24` ECS 并发探测（20m / 4h SWR）与 Google Cealing-Host 代理规则（10m / 2h SWR）；同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
+  - X/Twitter、Pixiv（-> `cf` 双栈 `v4Only: false`）与 `META_DOMAINS`（-> `meta` 双栈 `v4Only: false`）在 Step 1 零第一阶段查询短路；Google 域名与未列入域名携带国内 ECS 先执行第一阶段查询并匹配 `CN_CIDRS`：命中国内节点（`'none'`）即原样透传并保留空 `AAAA`，海外节点再将 `GOOGLE_RELAY_DOMAINS` 路由至 `47.102.115.14`（`v4Only: true`）或 `GOOGLE_DIRECT_DOMAINS` 路由至 `google.spacetime.cc.cd`（双栈，且 `group === 'google'` 时 `HTTPS(65)` 输出空 `NOERROR`），其余域名按 `CompiledCidrs` 分类；按 `qname|ecs=...` 缓存并严格限定仅 `A` 查询注册 `classificationInFlight` 与写入 `'none'` 缓存，杜绝 IPv4-only 站点空 `AAAA` 响应毒化并发 `HTTPS(65)`。
+  - **严格 CF / Meta ECH 增强**：`cf` 查询 `cloudflare-ech.com`（5m–2h 动态 TTL，12h 陈旧回退）；`meta` 动态解析 `www.meta.com` `A` 并执行零 PKI TLS 1.3 握手，严格仅保留 `publicName === 'ech-public.atmeta.com'` 的配置（1h 新鲜 / 12h 陈旧）；锁定 `alpn=['h2']` 并展平 CNAME；冷启动 `A` 与非 `v4Only` `AAAA` 均通过 `syncColdEch` 与 `HTTPS(65)` 共享单飞 ECH Promise；无法取得 ECH 时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 防止明文降级。
+  - **统一 `{ v4, v6 }` 优化与三记录同步替换**：支持优选域名（`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz` 及可选 `preferredDomains.meta`，均遵循 `v4Only`，3m–30m / 4h SWR）、Meta 多区 `/24` ECS（`jp-iij` / `kr-kt` / `us-lax` / `nl-ams`）按每批最多 `META_MAX_CONCURRENT = 4` 并发查询 `A` 与 `AAAA` 并输出 `{ v4, v6, ttl: 1200 }`（20m / 4h SWR）与 Google Cealing-Host 代理规则（10m / 2h SWR）；同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
 - **`DO` 位透传、双层 468B 填充与零侧信道出站**：保留客户端原始 `DO` 标志位；注入公网 `/24` 与 `/56` ECS（尊重 `/0` 隐私退出）；通过 `sanitizeDohResponseWire` 剥离逐跳选项、未请求回显 `ECS` 与 `DO=0` 冗余 DNSSEC 记录；按 `468B` 对齐（有 `OPT` 走 EDNS Option 12，无 `OPT` 走 `X-Padding`）；输出 `Cache-Control: private` 并仅通过内部 `console.log` 输出单行 JSON 结构化日志，HTTP 响应严禁暴露任何计时、追踪或 CORS 头。
 
 ## 工作原理与技术架构
@@ -87,8 +87,8 @@ flowchart TD
 
   subgraph Gate4["关卡 4: CN 四步管线 (特殊域名 → 严格 ECH → {v4,v6} 优化 → 透传)"]
     Step1{"Step 1: 命中 SPECIAL_DOMAINS 或执行 Stage-1 + CompiledCidrs 分类"}
-    Step2["Step 2 (cf/meta): getEchConfig (CF DNS 5m-2h / Meta TLS 严格 ech-public.atmeta.com 1h), syncColdEch 同步冷启动 A, HTTPS 注入并展平 CNAME (失败默认 SERVFAIL)"]
-    Step3["Step 3 (group !== 'none'): v4Only AAAA 快速空 NOERROR; 否则 resolveAddressSet (优选域名 / Meta HK-TW-SG / Google) + A/AAAA/HTTPS 三记录同步替换"]
+    Step2["Step 2 (cf/meta): getEchConfig (CF DNS 5m-2h / Meta TLS 严格 ech-public.atmeta.com 1h), syncColdEch 同步冷启动 A 与非 v4Only AAAA, HTTPS 注入并展平 CNAME (失败默认 SERVFAIL)"]
+    Step3["Step 3 (group !== 'none'): v4Only AAAA 快速空 NOERROR; 否则 resolveAddressSet (优选域名 / Meta jp-iij·kr-kt·us-lax·nl-ams <=4 并发 A/AAAA / Google) + A/AAAA/HTTPS 三记录同步替换"]
     Step4["Step 4 (group === 'none'): 原样透传 Stage-1 报文与原始 TTL"]
     Step1 -->|"cf / meta / cft / vrc / google"| Step2
     Step2 --> Step3
@@ -146,13 +146,13 @@ sequenceDiagram
       end
       Probe-->>Worker: 写入 L1 + L2 (CF 5m–2h / Meta 1h, 12h 陈旧)
     end
-    Note over Worker: 冷启动 A 经 syncColdEch 共享同一单飞 Promise; HTTPS(65) 缺 ECH 默认 SERVFAIL(2)
+    Note over Worker: 冷启动 A 与非 v4Only AAAA 均经 syncColdEch 共享同一单飞 Promise; HTTPS(65) 缺 ECH 默认 SERVFAIL(2)
   end
 
   opt group !== 'none'
     Worker->>Cache: resolveAddressSet 查询优选/Meta/Google 地址集 (JSON DTO, 3m–30m/20m/10m, waitUntil SWR)
     opt 缓存未命中
-      Worker->>Upstream: 查询优选域名 / Meta HK->TW->SG /24 ECS / Google 代理主机
+      Worker->>Upstream: 查询优选域名 / Meta 多区 (jp-iij·kr-kt·us-lax·nl-ams) /24 ECS (A+AAAA, <=4 并发) / Google 代理主机
     end
     Worker->>Worker: applyAddressSetToResponse 同步替换 A / AAAA / HTTPS(65) hints 并修剪 mandatory
   end
@@ -283,7 +283,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
 
 > [!NOTE]
 > - 将 `allowPlaintextFallback` 保持为 `false` 可在 CF/Meta ECH 配置完全不可用时通过 `SERVFAIL(2)` 阻止浏览器降级为明文 SNI。
-> - `preferredDomains.meta` 为可选扩展槽位：未设置时默认通过 `META_ECS_GROUPS`（HK -> TW -> SG `/24` ECS）向主上游并发采样并按就近顺序去重；设置后则切换为与 `cf`/`cft`/`vrc` 相同的优选域名通道（固定 `v4Only`）。
+> - `preferredDomains.meta` 为可选扩展槽位：未设置时默认通过 `META_ECS_GROUPS`（`jp-iij` / `kr-kt` / `us-lax` / `nl-ams` `/24` ECS）以每批最多 `META_MAX_CONCURRENT = 4` 路并发向主上游查询 `A` 与 `AAAA` 并按区域顺序去重输出 `{ v4, v6, ttl: 1200 }`；设置后则切换为与 `cf`/`cft`/`vrc` 相同的优选域名通道并同样遵循 `v4Only`。
 > - `metaProbeIps` 为可选扩展槽位：未设置时实时解析 `www.meta.com` `A` 记录作为 TLS 1.3 ECH 探测目标。
 
 ### 离线更新网段与代理规则数据

@@ -186,12 +186,8 @@ function cidrsForGroup(group: Exclude<ServiceGroup, 'none' | 'google'>): Compile
   }
 }
 
-function isValidAddressSet(
-  addressSet: AddressSet,
-  group: Exclude<ServiceGroup, 'none'>,
-  v4Only: boolean,
-): boolean {
-  if (v4Only || group === 'meta') {
+function isValidAddressSet(addressSet: AddressSet, v4Only: boolean): boolean {
+  if (v4Only) {
     return addressSet.v4.length > 0;
   }
   return addressSet.v4.length > 0 || addressSet.v6.length > 0;
@@ -279,12 +275,12 @@ function fallbackFromStage1(
   const seen6 = new Set<string>();
 
   filterValidIpBytes(stage1Ips, 4, groupCidrs, config.blockedCidrs, seen4, v4);
-  if (!v4Only && group !== 'meta') {
+  if (!v4Only) {
     filterValidIpBytes(stage1Ips, 16, groupCidrs, config.blockedCidrs, seen6, v6);
   }
 
   const candidate: AddressSet = { v4, v6, ttl: 300 };
-  return isValidAddressSet(candidate, group, v4Only) ? candidate : null;
+  return isValidAddressSet(candidate, v4Only) ? candidate : null;
 }
 
 async function resolvePreferredDomain(
@@ -298,7 +294,7 @@ async function resolvePreferredDomain(
   env?: Env,
   execCtx?: ExecutionContext,
 ): Promise<AddressSet | null> {
-  const effectiveV4Only = v4Only || group === 'meta';
+  const effectiveV4Only = v4Only;
   const normalizedDomain = normalizeDomainName(preferredDomain);
   const ecsKey = computeClientEcsKey(
     clientIP,
@@ -392,7 +388,7 @@ async function resolvePreferredDomain(
         ttl,
       };
 
-      if (!isValidAddressSet(value, group, effectiveV4Only)) {
+      if (!isValidAddressSet(value, effectiveV4Only)) {
         return null;
       }
 
@@ -412,13 +408,14 @@ async function resolvePreferredDomain(
 
 async function resolveMetaMultiRegion(
   qname: string,
+  v4Only: boolean,
   stage1Ips: readonly ExtractedIp[] | undefined,
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
-  const cacheKey = `meta:${normalizedQname}`;
+  const cacheKey = `meta:${normalizedQname}:v4=${v4Only ? 1 : 0}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -429,15 +426,24 @@ async function resolveMetaMultiRegion(
     serialize: serializeAddressSet,
     deserialize: deserializeAddressSet,
     loader: async () => {
-      const groups = config.metaEcsGroups;
-      const v4: Uint8Array[] = [];
-      const seen4 = new Set<string>();
+      const tasks: Array<{ subnet: string; rtype: number }> = [];
+      for (const ecsGroup of config.metaEcsGroups) {
+        tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
+        if (!v4Only) {
+          tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.AAAA });
+        }
+      }
 
-      for (let start = 0; start < groups.length; start += META_MAX_CONCURRENT) {
-        const batch = groups.slice(start, start + META_MAX_CONCURRENT);
+      const v4: Uint8Array[] = [];
+      const v6: Uint8Array[] = [];
+      const seen4 = new Set<string>();
+      const seen6 = new Set<string>();
+
+      for (let start = 0; start < tasks.length; start += META_MAX_CONCURRENT) {
+        const batch = tasks.slice(start, start + META_MAX_CONCURRENT);
         const results = await Promise.all(
-          batch.map((ecsGroup) => {
-            const queryWire = buildExplicitEcsQuery(normalizedQname, TYPES.A, ecsGroup.subnet, 24);
+          batch.map((task) => {
+            const queryWire = buildExplicitEcsQuery(normalizedQname, task.rtype, task.subnet, 24);
             return querySingleUpstream(queryWire, config.upstreams.primary, {
               timeoutMs: config.preferredTimeoutMs,
               blockedCidrs: config.blockedCidrs,
@@ -446,19 +452,29 @@ async function resolveMetaMultiRegion(
           }),
         );
 
-        for (let i = 0; i < results.length; i++) {
+        for (let i = 0; i < batch.length; i++) {
+          const task = batch[i]!;
           const res = results[i]!;
           if (!res.ok || res.classification !== 'positive') continue;
-          filterValidIpBytes(res.ips, 4, META_CIDRS, config.blockedCidrs, seen4, v4);
+          const isV4 = task.rtype === TYPES.A;
+          filterValidIpBytes(
+            res.ips,
+            isV4 ? 4 : 16,
+            META_CIDRS,
+            config.blockedCidrs,
+            isV4 ? seen4 : seen6,
+            isV4 ? v4 : v6,
+          );
         }
       }
 
-      if (v4.length === 0) {
+      const value: AddressSet = { v4, v6: v4Only ? [] : v6, ttl: 1200 };
+      if (!isValidAddressSet(value, v4Only)) {
         return null;
       }
 
       return {
-        value: { v4, v6: [], ttl: 1200 },
+        value,
         freshTtlMs: META_FRESH_TTL_MS,
       };
     },
@@ -468,7 +484,7 @@ async function resolveMetaMultiRegion(
     return cached.value;
   }
 
-  return fallbackFromStage1('meta', true, stage1Ips, config);
+  return fallbackFromStage1('meta', v4Only, stage1Ips, config);
 }
 
 function matchesRulePattern(normalizedQname: string, rawPattern: string): boolean {
@@ -664,7 +680,7 @@ export async function resolveAddressSet(
       return resolvePreferredDomain(
         'meta',
         preferredMeta,
-        true,
+        v4Only,
         clientIP,
         clientEcsOptOut,
         stage1Ips,
@@ -673,7 +689,7 @@ export async function resolveAddressSet(
         execCtx,
       );
     }
-    return resolveMetaMultiRegion(qname, stage1Ips, config, env, execCtx);
+    return resolveMetaMultiRegion(qname, v4Only, stage1Ips, config, env, execCtx);
   }
 
   const preferredDomain = config.preferredDomains[group];

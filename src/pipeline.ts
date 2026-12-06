@@ -57,7 +57,6 @@ function decodeClassifiedKind(kind: ClassifiedKind): { group: ServiceGroup; v4On
     case 'google-direct':
       return { group: 'google', v4Only: false };
     case 'meta':
-      return { group: 'meta', v4Only: true };
     case 'cf':
     case 'cft':
     case 'vrc':
@@ -661,7 +660,7 @@ export async function resolveDohFlow(
 
   // Step 2: ECH Enrichment (for cf / meta)
   if (group === 'cf' || group === 'meta') {
-    if (qtype === TYPES.A) {
+    if (qtype === TYPES.A || (qtype === TYPES.AAAA && !v4Only)) {
       await syncColdEch(group, config, env, execCtx);
     } else if (qtype === TYPES.HTTPS) {
       const echConfig = await getEchConfig(group, config, env, execCtx);

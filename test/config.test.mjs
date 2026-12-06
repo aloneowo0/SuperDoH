@@ -554,16 +554,16 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       assert.equal(typeof rule.v4Only, 'boolean');
     }
     const xRule = cfg.specialDomains.find((r) => r.domains.includes('x.com'));
-    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true);
+    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === false);
     assert.ok(xRule.domains.includes('twitter.com'));
     assert.ok(xRule.domains.includes('twimg.com'));
     assert.ok(xRule.domains.includes('t.co'));
 
     const pixivRule = cfg.specialDomains.find((r) => r.domains.includes('pixiv.net'));
-    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true);
+    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === false);
 
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
-    assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === true);
+    assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === false);
 
     const googleRelayIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('www.google.com'));
     const googleDirectIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('google.com'));
@@ -573,11 +573,12 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.equal(cfg.specialDomains[googleDirectIdx].group, 'google');
     assert.equal(cfg.specialDomains[googleDirectIdx].v4Only, false);
 
-    assert.ok(Array.isArray(cfg.metaEcsGroups) && cfg.metaEcsGroups.length >= 3);
-    for (const g of cfg.metaEcsGroups) {
-      assert.ok(typeof g.label === 'string' && g.label.length > 0);
-      assert.match(g.subnet, /^\d+\.\d+\.\d+\.\d+$/);
-    }
+    assert.deepEqual(cfg.metaEcsGroups, [
+      { label: 'jp-iij', subnet: '210.130.1.0' },
+      { label: 'kr-kt', subnet: '168.126.63.0' },
+      { label: 'us-lax', subnet: '64.71.128.0' },
+      { label: 'nl-ams', subnet: '145.97.39.0' },
+    ]);
 
     assert.deepEqual(cfg.preferredDomains, {
       cf: 'cloudflare.182682.xyz',
