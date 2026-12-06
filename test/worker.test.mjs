@@ -1612,9 +1612,9 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
       stage1Seen.length = 0;
       for (const [domain, expectedIp] of [
         ['x.com', '104.20.28.74'],
-        ['sub.twitter.com', '104.26.13.54'],
-        ['pbs.twimg.com', '104.26.13.54'],
-        ['t.co', '104.26.13.54'],
+        ['sub.twitter.com', '104.18.33.47'],
+        ['pbs.twimg.com', '104.18.33.47'],
+        ['t.co', '104.18.33.47'],
         ['www.pixiv.net', '104.20.28.74'],
       ]) {
         const res = await postDohWire(mf, dns.query(domain, 'A', { id: 0x4010 }), { cf: { country: 'CN' } });
@@ -1635,7 +1635,7 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
       const cnTwimgHttpsWire = new Uint8Array(await cnTwimgHttps.arrayBuffer());
       const cnTwimgHttpsSummary = ech.inspectHttps(cnTwimgHttpsWire);
       assert.deepEqual(cnTwimgHttpsSummary.alpn, ['h2']);
-      assert.deepEqual(cnTwimgHttpsSummary.ipv4Hints.map((b) => Array.from(b).join('.')), ['104.26.13.54']);
+      assert.deepEqual(cnTwimgHttpsSummary.ipv4Hints.map((b) => Array.from(b).join('.')), ['104.18.33.47']);
       const cnIgA = await postDohWire(mf, dns.query('instagram.com', 'A', { id: 0x4011 }), { cf: { country: 'CN' } });
       assert.deepEqual(
         dns.parse(new Uint8Array(await cnIgA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
@@ -2195,9 +2195,9 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.equal(seenPreferredQueries.some((q) => q.name === 'icook.tw' && q.rtype === dns.TYPES.AAAA), false);
       assert.deepEqual(seenPreferredQueries[0].ecs, { address: '203.0.114.0', sourcePrefix: 24, scopePrefix: 0 });
 
-      // 2. Dual-stack CF CIDR-classified domain: 3-record synchronous replacement across A, AAAA, HTTPS(65)
+      // 2. Dual-stack CF CIDR-classified domain (IPv6 CN client): 3-record synchronous replacement across A, AAAA, HTTPS(65)
       const dsA = await postDohWire(mf, dns.query('dualstack-cf.example', 'A', { id: 0x5010 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       assert.deepEqual(
@@ -2206,7 +2206,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       );
 
       const dsAaaa = await postDohWire(mf, dns.query('dualstack-cf.example', 'AAAA', { id: 0x5011 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       assert.deepEqual(
@@ -2215,7 +2215,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       );
 
       const dsHttps = await postDohWire(mf, dns.query('dualstack-cf.example', 'HTTPS', { id: 0x5012 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       const dsHttpsWire = new Uint8Array(await dsHttps.arrayBuffer());
@@ -2243,7 +2243,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         method: 'POST',
         headers: {
           'Content-Type': doh.DNS_MEDIA_TYPE,
-          'CF-Connecting-IP': '203.0.114.88',
+          'CF-Connecting-IP': '2001:db8::10',
           'X-Test-Country': 'CN',
         },
         body: dns.query('dualstack-cf.example', 'AAAA', { id: 0x5013 }),
@@ -2257,7 +2257,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       // 3. CFT with empty V6: A classifies cft-site.example as 'cft' and optimizes to 13.32.10.10;
       //    then AAAA overrides upstream AAAA to empty NOERROR, and HTTPS removes ipv6hint & prunes mandatory key 6
       const cftA = await postDohWire(mf, dns.query('cft-site.example', 'A', { id: 0x5019 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       assert.deepEqual(
@@ -2266,13 +2266,13 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       );
 
       const cftAaaa = await postDohWire(mf, dns.query('cft-site.example', 'AAAA', { id: 0x5020 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       assert.equal(dns.parse(new Uint8Array(await cftAaaa.arrayBuffer())).answers.length, 0);
 
       const cftHttps = await postDohWire(mf, dns.query('cft-site.example', 'HTTPS', { id: 0x5021 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       const cftHttpsMsg = dns.parse(new Uint8Array(await cftHttps.arrayBuffer()));
@@ -2334,7 +2334,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
     });
   });
 
-  it('optimizes Meta via nearest-first US-LAX/KR-KT/US-SJC v6 + JP-IIJ v4 ECS concurrency (and optional preferredDomains.meta), Google proxy rules, and passthrough for non-A/AAAA/HTTPS qtypes', async () => {
+  it('optimizes Meta via nearest-first KR-KT v4+v6 + JP-IIJ v4 + US-LAX v6 ECS concurrency (and optional preferredDomains.meta), Google proxy rules, and passthrough for non-A/AAAA/HTTPS qtypes', async () => {
     // 1. Default Meta multi-region ECS + Google proxy rules + TXT/MX passthrough
     await withSpyMiniflare({}, async (mf, ctrl) => {
       const metaEcsCalls = [];
@@ -2359,6 +2359,11 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
             const ecs = dns.edns.ecs.get(qMsg);
             metaEcsCalls.push(`${ecs?.address}:${q.rtype}`);
             if (q.rtype === dns.TYPES.A) {
+              if (ecs?.address === '168.126.63.0') {
+                return dnsWireResponse(
+                  makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.44.10', '198.51.100.250'], 60)),
+                );
+              }
               if (ecs?.address === '210.130.1.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.96.34', '198.51.100.250'], 60)),
@@ -2370,7 +2375,11 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
                 return dnsWireResponse(
                   makeDnsAnswerWire(
                     qMsg,
-                    makeAaaaRecords(q.name, ['2a03:2880:f38c:22:face:b00c:0:4420', '2001:db8::250'], 60),
+                    makeAaaaRecords(
+                      q.name,
+                      ['2a03:2880:f38c:22:face:b00c:0:4420', '2a03:2880:f38a:22:face:b00c:0:4420', '2001:db8::250'],
+                      60,
+                    ),
                   ),
                 );
               }
@@ -2384,11 +2393,6 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
                       60,
                     ),
                   ),
-                );
-              }
-              if (ecs?.address === '208.67.222.0') {
-                return dnsWireResponse(
-                  makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:22:face:b00c:0:4420'], 60)),
                 );
               }
             }
@@ -2605,22 +2609,22 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         return new MfResponse(`unexpected ${host} ${q.name}:${q.rtype}`, { status: 500 });
       });
 
-      // Meta A & AAAA: US-LAX -> KR-KT -> US-SJC v6 + JP-IIJ v4 proximity order, filtered to META_CIDRS, deduplicated, TTL 1200 (20m)
+      // Meta A & AAAA: KR-KT v4+v6 -> JP-IIJ v4 -> US-LAX v6 proximity order, filtered to META_CIDRS, deduplicated, TTL 1200 (20m)
       const igA = await postDohWire(mf, dns.query('instagram.com', 'A', { id: 0x5101 }), {
         cf: { country: 'CN' },
       });
       const igAMsg = dns.parse(new Uint8Array(await igA.arrayBuffer()));
-      assert.deepEqual(igAMsg.answers.map((a) => a.rdata.A.addr), ['57.144.96.34']);
+      assert.deepEqual(igAMsg.answers.map((a) => a.rdata.A.addr), ['57.144.44.10', '57.144.96.34']);
       assert.equal(igAMsg.answers[0].ttl, 1200);
       assert.ok(maxMetaInFlight >= 1 && maxMetaInFlight <= 4, `Meta ECS concurrency ${maxMetaInFlight} must be <= 4`);
       assert.equal(metaEcsCalls.length, 4);
       assert.deepEqual(
         new Set(metaEcsCalls),
         new Set([
-          `64.71.128.0:${dns.TYPES.AAAA}`,
+          `168.126.63.0:${dns.TYPES.A}`,
           `168.126.63.0:${dns.TYPES.AAAA}`,
-          `208.67.222.0:${dns.TYPES.AAAA}`,
           `210.130.1.0:${dns.TYPES.A}`,
+          `64.71.128.0:${dns.TYPES.AAAA}`,
         ]),
       );
 
@@ -2640,7 +2644,10 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         cf: { country: 'CN' },
       });
       const igHttpsMsg = dns.parse(new Uint8Array(await igHttps.arrayBuffer()));
-      assert.deepEqual(dns.svcb.getParam(igHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), ['57.144.96.34']);
+      assert.deepEqual(dns.svcb.getParam(igHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), [
+        '57.144.44.10',
+        '57.144.96.34',
+      ]);
       assert.deepEqual(dns.svcb.getParam(igHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT), [
         '2a03:2880:f38c:22:face:b00c:0:4420',
         '2a03:2880:f35e:22:face:b00c:0:4420',
@@ -2831,9 +2838,9 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         );
       }
 
-      // Google Tier 2 (Overseas SNI-unblocked GFE -> google.spacetime.cc.cd dual-stack A + AAAA cached 10m)
+      // Google Tier 2 (Overseas SNI-unblocked GFE -> google.spacetime.cc.cd dual-stack A + AAAA cached 10m for IPv6 CN client)
       const googA1 = await postDohWire(mf, dns.query('www.google.com.hk', 'A', { id: 0x5111 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        headers: { 'CF-Connecting-IP': '2001:db8::10' },
         cf: { country: 'CN' },
       });
       assert.deepEqual(
@@ -2852,7 +2859,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         'yt4.ggpht.com',
       ]) {
         const googA2 = await postDohWire(mf, dns.query(directDomain, 'A', { id: 0x5112 }), {
-          headers: { 'CF-Connecting-IP': '203.0.114.88' },
+          headers: { 'CF-Connecting-IP': '2001:db8::10' },
           cf: { country: 'CN' },
         });
         assert.deepEqual(
@@ -2865,7 +2872,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
 
       for (const dualStackDomain of ['www.google.com.hk', 'scholar.google.com']) {
         const googAaaa = await postDohWire(mf, dns.query(dualStackDomain, 'AAAA', { id: 0x5113 }), {
-          headers: { 'CF-Connecting-IP': '203.0.114.88' },
+          headers: { 'CF-Connecting-IP': '2001:db8::10' },
           cf: { country: 'CN' },
         });
         assert.deepEqual(
@@ -2955,6 +2962,287 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         dns.parse(new Uint8Array(await resAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
         ['2a03:2880:f327::88'],
       );
+    });
+  });
+
+  it('enforces adaptive pure-h2 + pure-IPv4 mode for IPv4-connected CN clients while preserving dual-stack + h3 for IPv6 CN clients', async () => {
+    await withSpyMiniflare({}, async (mf, ctrl) => {
+      const igEcsQueries = [];
+      const canvaQueries = [];
+
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+        }
+        if (q.name === 'www.meta.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'])));
+        }
+        if (q.name === 'icook.tw') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+        if (q.name === 'www.canva.com') {
+          canvaQueries.push({ rtype: q.rtype, ecs: dns.edns.ecs.get(qMsg)?.address ?? null });
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
+          }
+          return dnsWireResponse(
+            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700::47'], 300)),
+          );
+        }
+
+        if (q.name === 'linux.do' || q.name === 'shared-cf.example') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.5.5'], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700::5'], 300)),
+            );
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              ttl: 120,
+              alpn: ['h3', 'h2'],
+              ipv4hint: ['104.16.5.5'],
+              ipv6hint: ['2606:4700::5'],
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        if (q.name === 'www.youtube.com') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.80.14'], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4008:c13::8a'], 300)),
+            );
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              alpn: ['h3', 'h2'],
+              ipv4hint: ['142.250.80.14'],
+              ipv6hint: ['2404:6800:4008:c13::8a'],
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        if (q.name === 'rr4---sn-oguelnze.googlevideo.com') {
+          assert.equal(dns.edns.ecs.get(qMsg), null, 'GGC must query without ECS');
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, [
+                {
+                  name: q.name,
+                  rtype: dns.TYPES.CNAME,
+                  class: 1,
+                  ttl: 180,
+                  rdata: { Cname: { cname: 'rr4.sn-oguelnze.googlevideo.com' } },
+                },
+                ...makeARecords('rr4.sn-oguelnze.googlevideo.com', ['74.125.10.20'], 180),
+              ]),
+            );
+          }
+          return dnsWireResponse(
+            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4004:29::9'], 180)),
+          );
+        }
+
+        if (q.name === 'www.google.com.hk') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['172.253.117.199'], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2607:f8b0:400e:c0a::c7'], 300)),
+            );
+          }
+        }
+
+        if (q.name === 'google.spacetime.cc.cd') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.4.100'], 300)));
+          }
+          return dnsWireResponse(
+            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a00:1450:4010:c0a::b5'], 300)),
+          );
+        }
+
+        if (q.name === 'www.instagram.com') {
+          const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? null;
+          igEcsQueries.push(`${ecsAddr}:${q.rtype}`);
+          if (q.rtype === dns.TYPES.A) {
+            if (ecsAddr === '168.126.63.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.44.10'], 300)));
+            }
+            if (ecsAddr === '210.130.1.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.96.34'], 300)));
+            }
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38c:22:face:b00c:0:4420'], 300)),
+            );
+          }
+        }
+
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      const ipv4Headers = { 'CF-Connecting-IP': '203.0.114.77' };
+      const ipv6Headers = { 'CF-Connecting-IP': '2408:8207:1234:5600::1' };
+
+      // a) x.com on IPv4 CN client: HTTPS returns alpn=['h2'] + ECH + ipv4hint, AAAA = []
+      const v4XHttps = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0x6001 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      const v4XHttpsWire = new Uint8Array(await v4XHttps.arrayBuffer());
+      const v4XSummary = ech.inspectHttps(v4XHttpsWire);
+      assert.deepEqual(v4XSummary.alpn, ['h2']);
+      assert.deepEqual(v4XSummary.echConfigs, [CF_ECH_BASE64]);
+      assert.deepEqual(v4XSummary.ipv4Hints.map((b) => Array.from(b).join('.')), ['104.20.28.74']);
+      assert.deepEqual(v4XSummary.ipv6Hints, []);
+
+      const v4XAaaa = await postDohWire(mf, dns.query('x.com', 'AAAA', { id: 0x6002 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      assert.equal(dns.parse(new Uint8Array(await v4XAaaa.arrayBuffer())).answers.length, 0);
+
+      // b) linux.do & shared-cf.example on IPv4 CN client: AAAA = [], HTTPS alpn=['h2'] with no ipv6hint
+      for (const cfDomain of ['linux.do', 'shared-cf.example']) {
+        const cfAaaa = await postDohWire(mf, dns.query(cfDomain, 'AAAA', { id: 0x6003 }), {
+          headers: ipv4Headers,
+          cf: { country: 'CN' },
+        });
+        const cfAaaaMsg = dns.parse(new Uint8Array(await cfAaaa.arrayBuffer()));
+        assert.equal(cfAaaaMsg.rcode, 0);
+        assert.equal(cfAaaaMsg.answers.length, 0, `${cfDomain} AAAA must be empty for IPv4 CN client`);
+
+        const cfHttps = await postDohWire(mf, dns.query(cfDomain, 'HTTPS', { id: 0x6004 }), {
+          headers: ipv4Headers,
+          cf: { country: 'CN' },
+        });
+        const cfHttpsWire = new Uint8Array(await cfHttps.arrayBuffer());
+        const cfSummary = ech.inspectHttps(cfHttpsWire);
+        assert.deepEqual(cfSummary.alpn, ['h2'], `${cfDomain} HTTPS must force alpn=['h2'] for IPv4 CN client`);
+        assert.deepEqual(cfSummary.echConfigs, [CF_ECH_BASE64]);
+        assert.deepEqual(cfSummary.ipv4Hints.map((b) => Array.from(b).join('.')), ['104.18.33.47']);
+        assert.deepEqual(cfSummary.ipv6Hints, [], `${cfDomain} HTTPS must omit ipv6hint for IPv4 CN client`);
+      }
+
+      // c) www.youtube.com on IPv4 CN client: A = ['47.102.115.14'], AAAA = [], HTTPS = []
+      const v4YtA = await postDohWire(mf, dns.query('www.youtube.com', 'A', { id: 0x6005 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await v4YtA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['47.102.115.14'],
+      );
+      const v4YtAaaa = await postDohWire(mf, dns.query('www.youtube.com', 'AAAA', { id: 0x6006 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      assert.equal(dns.parse(new Uint8Array(await v4YtAaaa.arrayBuffer())).answers.length, 0);
+      const v4YtHttps = await postDohWire(mf, dns.query('www.youtube.com', 'HTTPS', { id: 0x6007 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      const v4YtHttpsMsg = dns.parse(new Uint8Array(await v4YtHttps.arrayBuffer()));
+      assert.equal(v4YtHttpsMsg.rcode, 0);
+      assert.equal(v4YtHttpsMsg.answers.length, 0);
+
+      // d) www.instagram.com on IPv4 CN client: multi-region A (kr-kt + jp-iij) and AAAA = []
+      const v4IgA = await postDohWire(mf, dns.query('www.instagram.com', 'A', { id: 0x6008 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await v4IgA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['57.144.44.10', '57.144.96.34'],
+      );
+      assert.deepEqual(
+        new Set(igEcsQueries),
+        new Set([`168.126.63.0:${dns.TYPES.A}`, `210.130.1.0:${dns.TYPES.A}`]),
+      );
+      const v4IgAaaa = await postDohWire(mf, dns.query('www.instagram.com', 'AAAA', { id: 0x6009 }), {
+        headers: ipv4Headers,
+        cf: { country: 'CN' },
+      });
+      assert.equal(dns.parse(new Uint8Array(await v4IgAaaa.arrayBuffer())).answers.length, 0);
+
+      // Extra: YouTube GGC & Google Direct on IPv4 CN client
+      const v4GgcA = await postDohWire(
+        mf,
+        dns.query('rr4---sn-oguelnze.googlevideo.com', 'A', { id: 0x600a }),
+        { headers: ipv4Headers, cf: { country: 'CN' } },
+      );
+      const v4GgcAMsg = dns.parse(new Uint8Array(await v4GgcA.arrayBuffer()));
+      assert.deepEqual(
+        v4GgcAMsg.answers.map((a) => ({ name: a.name, addr: a.rdata.A.addr })),
+        [{ name: 'rr4---sn-oguelnze.googlevideo.com', addr: '74.125.10.20' }],
+      );
+      const v4GgcAaaa = await postDohWire(
+        mf,
+        dns.query('rr4---sn-oguelnze.googlevideo.com', 'AAAA', { id: 0x600b }),
+        { headers: ipv4Headers, cf: { country: 'CN' } },
+      );
+      assert.equal(dns.parse(new Uint8Array(await v4GgcAaaa.arrayBuffer())).answers.length, 0);
+      const v4GgcHttps = await postDohWire(
+        mf,
+        dns.query('rr4---sn-oguelnze.googlevideo.com', 'HTTPS', { id: 0x600c }),
+        { headers: ipv4Headers, cf: { country: 'CN' } },
+      );
+      assert.equal(dns.parse(new Uint8Array(await v4GgcHttps.arrayBuffer())).answers.length, 0);
+
+      const v4GoogDirectAaaa = await postDohWire(
+        mf,
+        dns.query('www.google.com.hk', 'AAAA', { id: 0x600d }),
+        { headers: ipv4Headers, cf: { country: 'CN' } },
+      );
+      assert.equal(dns.parse(new Uint8Array(await v4GoogDirectAaaa.arrayBuffer())).answers.length, 0);
+
+      // IPv6 CN client preserves dual-stack + h3 on x.com, linux.do, and www.youtube.com
+      const v6XHttps = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0x6010 }), {
+        headers: ipv6Headers,
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(ech.inspectHttps(new Uint8Array(await v6XHttps.arrayBuffer())).alpn, ['h3', 'h2']);
+
+      const v6LinuxAaaa = await postDohWire(mf, dns.query('linux.do', 'AAAA', { id: 0x6011 }), {
+        headers: ipv6Headers,
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await v6LinuxAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+        ['2606:4700::47'],
+      );
+      const v6LinuxHttps = await postDohWire(mf, dns.query('linux.do', 'HTTPS', { id: 0x6012 }), {
+        headers: ipv6Headers,
+        cf: { country: 'CN' },
+      });
+      const v6LinuxSummary = ech.inspectHttps(new Uint8Array(await v6LinuxHttps.arrayBuffer()));
+      assert.deepEqual(v6LinuxSummary.alpn, ['h3', 'h2']);
+      assert.equal(v6LinuxSummary.ipv6Hints.length, 1);
+
+      const v6YtHttps = await postDohWire(mf, dns.query('www.youtube.com', 'HTTPS', { id: 0x6013 }), {
+        headers: ipv6Headers,
+        cf: { country: 'CN' },
+      });
+      const v6YtSummary = ech.inspectHttps(new Uint8Array(await v6YtHttps.arrayBuffer()));
+      assert.deepEqual(v6YtSummary.alpn, ['h3', 'h2']);
+      assert.equal(v6YtSummary.ipv6Hints.length, 1);
+      assert.ok(canvaQueries.some((q) => q.ecs === '2408:8207:1234:5600::'));
     });
   });
 });
