@@ -554,13 +554,13 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       assert.equal(typeof rule.v4Only, 'boolean');
     }
     const xRule = cfg.specialDomains.find((r) => r.domains.includes('x.com'));
-    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true && xRule.preferredDomain === 'time.is');
+    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true && xRule.preferredDomain === 'icook.tw');
     assert.ok(xRule.domains.includes('twitter.com'));
     assert.ok(xRule.domains.includes('twimg.com'));
     assert.ok(xRule.domains.includes('t.co'));
 
     const pixivRule = cfg.specialDomains.find((r) => r.domains.includes('pixiv.net'));
-    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true && pixivRule.preferredDomain === 'time.is');
+    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true && pixivRule.preferredDomain === 'icook.tw');
 
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
     assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === false);

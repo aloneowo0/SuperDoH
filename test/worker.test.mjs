@@ -1498,11 +1498,11 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'])));
         }
 
-        if (q.name === 'time.is') {
+        if (q.name === 'icook.tw') {
           if (q.rtype === dns.TYPES.A) {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.26.13.54'], 300)));
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
           }
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:20::ac43:449d'], 300)));
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:10::ac42:9e73'], 300)));
         }
         if (q.name === 'cloudflare.182682.xyz') {
           if (q.rtype === dns.TYPES.A) {
@@ -1605,11 +1605,11 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
       // 2. Non-Google CN special domains: 0 Stage-1 queries; Google domains run Stage-1 first and adapt via CN_CIDRS
       stage1Seen.length = 0;
       for (const [domain, expectedIp] of [
-        ['x.com', '104.26.13.54'],
-        ['sub.twitter.com', '104.26.13.54'],
-        ['pbs.twimg.com', '104.26.13.54'],
-        ['t.co', '104.26.13.54'],
-        ['www.pixiv.net', '104.26.13.54'],
+        ['x.com', '104.20.28.74'],
+        ['sub.twitter.com', '104.20.28.74'],
+        ['pbs.twimg.com', '104.20.28.74'],
+        ['t.co', '104.20.28.74'],
+        ['www.pixiv.net', '104.20.28.74'],
       ]) {
         const res = await postDohWire(mf, dns.query(domain, 'A', { id: 0x4010 }), { cf: { country: 'CN' } });
         const parsed = dns.parse(new Uint8Array(await res.arrayBuffer()));
@@ -1739,8 +1739,8 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
         const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         const q = qMsg.questions[0];
         if (q.name === 'cloudflare-ech.com') return new MfResponse('down', { status: 503 });
-        if (q.name === 'time.is' && q.rtype === dns.TYPES.A) {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.26.13.54'], 300)));
+        if (q.name === 'icook.tw' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
         }
         if (q.name === 'cloudflare.182682.xyz') {
           if (q.rtype === dns.TYPES.A) {
@@ -1777,11 +1777,11 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
           if (cfDown) return new MfResponse('cf ech down', { status: 503 });
           return dnsWireResponse(makeCfEchHttpsWire(qMsg, currentCfEch, currentCfTtl));
         }
-        if (q.name === 'time.is') {
+        if (q.name === 'icook.tw') {
           if (q.rtype === dns.TYPES.A) {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.26.13.54'], 300)));
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
           }
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:20::ac43:449d'], 300)));
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:10::ac42:9e73'], 300)));
         }
         if (q.name === 'cloudflare.182682.xyz') {
           if (q.rtype === dns.TYPES.A) {
@@ -1988,11 +1988,11 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
         }
 
-        if (q.name === 'time.is') {
+        if (q.name === 'icook.tw') {
           seenPreferredQueries.push({ name: q.name, rtype: q.rtype, ecs: dns.edns.ecs.get(qMsg) });
           if (q.rtype === dns.TYPES.A) {
             return dnsWireResponse(
-              makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.26.13.54', '198.51.100.99'], 60)),
+              makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74', '198.51.100.99'], 60)),
             );
           }
         }
@@ -2130,9 +2130,9 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
       });
 
-      // 1. x.com (v4Only: true, preferredDomain: 'time.is'):
+      // 1. x.com (v4Only: true, preferredDomain: 'icook.tw'):
       //    AAAA fast-path returns empty NOERROR with 0 preferred lookups;
-      //    A queries ONLY TYPES.A on time.is with domestic /24 ECS, filters out 198.51.100.99, and clamps TTL 60 -> 180s
+      //    A queries ONLY TYPES.A on icook.tw with domestic /24 ECS, filters out 198.51.100.99, and clamps TTL 60 -> 180s
       const xAaaa = await postDohWire(mf, dns.query('x.com', 'AAAA', { id: 0x5001 }), {
         headers: { 'CF-Connecting-IP': '203.0.114.88' },
         cf: { country: 'CN' },
@@ -2147,10 +2147,10 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         cf: { country: 'CN' },
       });
       const xAMsg = dns.parse(new Uint8Array(await xA.arrayBuffer()));
-      assert.deepEqual(xAMsg.answers.map((a) => a.rdata.A.addr), ['104.26.13.54']);
+      assert.deepEqual(xAMsg.answers.map((a) => a.rdata.A.addr), ['104.20.28.74']);
       assert.equal(xAMsg.answers[0].ttl, 180, 'Preferred TTL 60 must be clamped up to 180s (3m)');
-      assert.equal(seenPreferredQueries.some((q) => q.name === 'time.is' && q.rtype === dns.TYPES.A), true);
-      assert.equal(seenPreferredQueries.some((q) => q.name === 'time.is' && q.rtype === dns.TYPES.AAAA), false);
+      assert.equal(seenPreferredQueries.some((q) => q.name === 'icook.tw' && q.rtype === dns.TYPES.A), true);
+      assert.equal(seenPreferredQueries.some((q) => q.name === 'icook.tw' && q.rtype === dns.TYPES.AAAA), false);
       assert.deepEqual(seenPreferredQueries[0].ecs, { address: '203.0.114.0', sourcePrefix: 24, scopePrefix: 0 });
 
       // 2. Dual-stack CF CIDR-classified domain: 3-record synchronous replacement across A, AAAA, HTTPS(65)
@@ -2182,7 +2182,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.equal(dsHttpsMsg.answers.length, 1);
       assert.equal(dsHttpsMsg.answers[0].name, 'dualstack-cf.example');
       assert.equal(dsHttpsMsg.answers[0].rdata.Https.target, '.');
-      assert.deepEqual(ech.inspectHttps(dsHttpsWire).alpn, ['h2']);
+      assert.deepEqual(ech.inspectHttps(dsHttpsWire).alpn, ['h3', 'h2']);
       assert.equal(dns.svcb.getParam(dsHttpsMsg.answers[0], dns.SVC_PARAMS.NO_DEFAULT_ALPN), undefined);
       assert.deepEqual(dns.svcb.getParam(dsHttpsMsg.answers[0], dns.SVC_PARAMS.MANDATORY), [
         dns.SVC_PARAMS.ALPN,

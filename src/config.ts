@@ -84,9 +84,9 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
     domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
     group: 'cf',
     v4Only: true,
-    preferredDomain: 'time.is',
+    preferredDomain: 'icook.tw',
   },
-  { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'time.is' },
+  { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
   { domains: META_DOMAINS, group: 'meta', v4Only: false },
   ...(GOOGLE_RELAY_DOMAINS.length > 0
     ? [{ domains: GOOGLE_RELAY_DOMAINS, group: 'google' as const, v4Only: true }]

@@ -35,7 +35,8 @@ const CF_ECH_MIN_TTL_S = 300; // 5m
 const CF_ECH_MAX_TTL_S = 7200; // 2h
 const META_ECH_FRESH_TTL_MS = 3_600_000; // 1h
 const ECH_STALE_TTL_MS = 43_200_000; // 12h
-const LOCKED_ALPN: readonly string[] = ['h2'];
+const CF_ALPN: readonly string[] = ['h3', 'h2'];
+const META_ALPN: readonly string[] = ['h2'];
 
 function normalizePublicName(name: string): string {
   return name.trim().toLowerCase().replace(/\.+$/, '');
@@ -200,7 +201,7 @@ async function loadCfEchConfig(
 
   const ttlSeconds = extractCfEchTtlSeconds(res.wire, queryWire);
   return {
-    value: { base64, alpn: LOCKED_ALPN },
+    value: { base64, alpn: CF_ALPN },
     freshTtlMs: ttlSeconds * 1000,
   };
 }
@@ -253,7 +254,7 @@ async function loadMetaEchConfig(
         hostname,
         port: 443,
         serverName: META_PROBE_HOST,
-        alpn: LOCKED_ALPN,
+        alpn: META_ALPN,
         timeoutMs: config.probeTimeoutMs,
       };
       const probeResult = connectFn
@@ -266,7 +267,7 @@ async function loadMetaEchConfig(
       );
       if (filteredBase64 !== null) {
         return {
-          value: { base64: filteredBase64, alpn: LOCKED_ALPN },
+          value: { base64: filteredBase64, alpn: META_ALPN },
           freshTtlMs: META_ECH_FRESH_TTL_MS,
         };
       }
@@ -290,7 +291,7 @@ export async function getEchConfig(
 ): Promise<CachedEchConfig | null> {
   const cached = await getOrLoadCached<CachedEchConfig>({
     namespace: ECH_CACHE_NAMESPACE,
-    key: group,
+    key: group === 'cf' ? 'cf:h3h2' : 'meta',
     freshTtlMs: META_ECH_FRESH_TTL_MS,
     staleTtlMs: ECH_STALE_TTL_MS,
     execCtx,
@@ -337,7 +338,7 @@ function pruneMandatoryKey(record: DnsRecord, keyToRemove: number): void {
 }
 
 /**
- * Inject ECH config, lock `alpn=['h2']`, and flatten CNAMEs to `qname` on an `HTTPS(65)` response.
+ * Inject ECH config, lock `echConfig.alpn` (`['h3', 'h2']` for CF, `['h2']` for Meta), and flatten CNAMEs to `qname` on an `HTTPS(65)` response.
  * When `responseWire === null` (e.g. special domains skipping Stage-1), synthesizes from an empty `NOERROR` wire.
  */
 export function applyEchToHttpsResponse(
@@ -347,7 +348,7 @@ export function applyEchToHttpsResponse(
   ttl?: number,
 ): { wire: Uint8Array; changed: boolean } {
   const resolvedTtl = ttl ?? 300;
-  const alpn = echConfig.alpn.length > 0 ? echConfig.alpn : LOCKED_ALPN;
+  const alpn = echConfig.alpn.length > 0 ? echConfig.alpn : META_ALPN;
 
   if (responseWire === null) {
     const emptyWire = buildIpResponseWire(clientWire, TYPES.HTTPS, [], resolvedTtl, 0);
