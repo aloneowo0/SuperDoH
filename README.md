@@ -40,7 +40,7 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 - **两级按需边缘缓存与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate LRU `Map`（512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；`CN` 请求按序执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
   - `x.com`、Pixiv（-> `cf`、`v4Only: true`、`preferredDomain: 'icook.tw'`，默认 `alpn: ['h3', 'h2']`）、`twimg.com`/`t.co`/`twitter.com`（-> `cf`、`v4Only: true`、`preferredDomain: 'cloudflare.182682.xyz'`、`alpn: ['h2']`，实现 IP 与 ALPN 隔离）与 `META_DOMAINS`（-> `meta` 双栈 `v4Only: false`）在 Step 1 零第一阶段查询短路；`YOUTUBE_GGC_DOMAINS`（`googlevideo.com`、`c.youtube.com`）走无 ECS 纯 IPv6 + HTTP/3（`h3`）通道（`A` 返回空 `NOERROR`，`AAAA` 无 ECS 展平 CNAME，`HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>`）；`YOUTUBE_HYBRID_DOMAINS`（`youtube.com`、`youtubei.googleapis.com`、`i.ytimg.com`、`yt3.ggpht.com` 等）、Google 域名与未列入域名携带国内 ECS 先执行第一阶段查询并匹配 `CN_CIDRS`：命中国内节点（`'none'`）即原样透传并保留空 `AAAA`，未列入的非 Google 域名若第一阶段 `AAAA` 返回空 `NOERROR` 则直接原样透传空 `AAAA`（绝不为纯 IPv4 域名伪造 IPv6）；海外节点中 `YOUTUBE_HYBRID_DOMAINS` 采用混合双栈 H3（`A` 回落 `47.102.115.14`、`AAAA` 取 `google.spacetime.cc.cd` IPv6、`HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>` 且不含 `ipv4hint`），其余 Google 按规则路由至 `GOOGLE_RELAY_DOMAINS`（`47.102.115.14` `v4Only: true`）或 `GOOGLE_DIRECT_DOMAINS`（`google.spacetime.cc.cd` 双栈，非 H3 混合 Google 域名 `HTTPS(65)` 输出空 `NOERROR`），其余域名按 `CompiledCidrs` 分类；按 `qname|ecs=...` 缓存并严格限定仅 `A` 查询注册 `classificationInFlight` 与写入 `'none'` 缓存，`HTTPS(65)` 无 hints 时查缓存或回退轻量 `A` 探测（非 Google 域名仅含 `ipv4Hints` 且无 `ipv6Hints` 时自动标记 `v4Only: true`）。
   - **严格 CF / Meta ECH 增强**：`cf` 查询 `cloudflare-ech.com`（5m–2h 动态 TTL，12h 陈旧回退）；`meta` 动态解析 `www.meta.com` `A` 并执行零 PKI TLS 1.3 握手，严格仅保留 `publicName === 'ech-public.atmeta.com'` 的配置（1h 新鲜 / 12h 陈旧）；`cf` 在合成响应或上游未声明 `alpn` 时注入 `alpn=['h3', 'h2']`，上游 ServiceMode `HTTPS` 已声明非空 `alpn`（如禁用 HTTP/3 站点的 `['h2']`）时予以保留（`twimg.com`/`t.co`/`twitter.com` 等规则级 `alpn: ['h2']` 除外），`meta` 强制锁定 `alpn=['h2']` 并展平 CNAME；冷启动 `A` 与非 `v4Only` `AAAA` 均通过 `syncColdEch` 与 `HTTPS(65)` 共享单飞 ECH Promise；无法取得 ECH 时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 防止明文降级。
-  - **统一 `{ v4, v6 }` 优化与三记录同步替换**：支持优选域名（`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`、规则级 `preferredDomain: 'icook.tw'` / `'cloudflare.182682.xyz'` 及可选 `preferredDomains.meta`，均遵循 `v4Only`，3m–30m / 4h SWR）、Meta 多区 `/24` ECS（`kr-kt` v4+v6 · `jp-iij` v4 · `us-sjc` v4+v6 · `de-fra` v4 按近到远共 6 路，并将 `cdninstagram.com`/单级 `*.cdninstagram.com` 收敛至 `www.instagram.com`、`*.fbcdn.net`/`*.(xx|xy|xz).fbcdn.net` 收敛至 `www.facebook.com` 共享 VIP 查询与缓存并保留原属主名）按单批 `META_MAX_CONCURRENT = 6` 并发查询并输出 `{ v4, v6, ttl: 1200 }`（20m / 4h SWR）与 Google Cealing-Host 代理规则（10m / 2h SWR）；同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
+  - **统一 `{ v4, v6 }` 优化与三记录同步替换**：支持优选域名（`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`、规则级 `preferredDomain: 'icook.tw'` / `'cloudflare.182682.xyz'` 及可选 `preferredDomains.meta`，均遵循 `v4Only`，3m–30m / 4h SWR）、Meta 多区 `/24` ECS（`kr-kt` · `jp-iij` · `us-lax` · `us-sjc` 四区全双栈按近到远共 8 路，并将 `cdninstagram.com`/单级 `*.cdninstagram.com` 收敛至 `www.instagram.com`、`*.fbcdn.net`/`*.(xx|xy|xz).fbcdn.net` 收敛至 `www.facebook.com` 共享 VIP 查询与缓存并保留原属主名）按 `META_MAX_CONCURRENT = 6` 分批并发（`6 + 2`）查询并输出 `{ v4, v6, ttl: 1200 }`（20m / 4h SWR）与 Google Cealing-Host 代理规则（10m / 2h SWR）；同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
 - **`DO` 位透传、双层 468B 填充与零侧信道出站**：保留客户端原始 `DO` 标志位；注入公网 `/24` 与 `/56` ECS（尊重 `/0` 隐私退出）；通过 `sanitizeDohResponseWire` 剥离逐跳选项、未请求回显 `ECS` 与 `DO=0` 冗余 DNSSEC 记录；按 `468B` 对齐（有 `OPT` 走 EDNS Option 12，无 `OPT` 走 `X-Padding`）；输出 `Cache-Control: private` 并仅通过内部 `console.log` 输出单行 JSON 结构化日志，HTTP 响应严禁暴露任何计时、追踪或 CORS 头。
 
 ## 工作原理与技术架构
@@ -88,7 +88,7 @@ flowchart TD
   subgraph Gate4["关卡 4: CN 四步管线 (特殊域名 → 严格 ECH → {v4,v6} 优化 → 透传)"]
     Step1{"Step 1: 命中 SPECIAL_DOMAINS 或执行 Stage-1 + CompiledCidrs 分类"}
     Step2["Step 2 (cf/meta): getEchConfig (CF DNS 5m-2h / Meta TLS 严格 ech-public.atmeta.com 1h), syncColdEch 同步冷启动 A 与非 v4Only AAAA, HTTPS 注入并展平 CNAME (失败默认 SERVFAIL)"]
-    Step3["Step 3 (group !== 'none'): v4Only AAAA 快速空 NOERROR; 否则 resolveAddressSet (优选域名 / Meta kr-kt·jp-iij·us-sjc·de-fra 单批6路 · cdninstagram/fbcdn 共享VIP收敛 / Google) + A/AAAA/HTTPS 三记录同步替换"]
+    Step3["Step 3 (group !== 'none'): v4Only AAAA 快速空 NOERROR; 否则 resolveAddressSet (优选域名 / Meta kr-kt·jp-iij·us-lax·us-sjc 四区双栈 6+2 分批并发 · cdninstagram/fbcdn 共享VIP收敛 / Google) + A/AAAA/HTTPS 三记录同步替换"]
     Step4["Step 4 (group === 'none'): 原样透传 Stage-1 报文与原始 TTL"]
     Step1 -->|"cf / meta / cft / vrc / google"| Step2
     Step2 --> Step3
@@ -152,7 +152,7 @@ sequenceDiagram
   opt group !== 'none'
     Worker->>Cache: resolveAddressSet 查询优选/Meta/Google 地址集 (JSON DTO, 3m–30m/20m/10m, waitUntil SWR)
     opt 缓存未命中
-      Worker->>Upstream: 查询优选域名 / Meta 多区 (kr-kt · jp-iij · us-sjc · de-fra + cdninstagram/fbcdn 共享VIP) /24 ECS (单批6路) / Google 代理主机
+      Worker->>Upstream: 查询优选域名 / Meta 多区 (kr-kt · jp-iij · us-lax · us-sjc 四区双栈 + cdninstagram/fbcdn 共享VIP) /24 ECS (META_MAX_CONCURRENT=6 分批) / Google 代理主机
     end
     Worker->>Worker: applyAddressSetToResponse 同步替换 A / AAAA / HTTPS(65) hints 并修剪 mandatory
   end
@@ -283,7 +283,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
 
 > [!NOTE]
 > - 将 `allowPlaintextFallback` 保持为 `false` 可在 CF/Meta ECH 配置完全不可用时通过 `SERVFAIL(2)` 阻止浏览器降级为明文 SNI。
-> - `preferredDomains.meta` 为可选扩展槽位：未设置时默认通过 `META_ECS_GROUPS`（`kr-kt` v4+v6 + `jp-iij` v4 + `us-sjc` v4+v6 + `de-fra` v4 按近到远共 6 路，且将 `cdninstagram.com`/单级 `*.cdninstagram.com` 收敛至 `www.instagram.com`、`*.fbcdn.net`/`*.(xx|xy|xz).fbcdn.net` 收敛至 `www.facebook.com` 共享 VIP 查询与缓存并保留原属主名）以单批 `META_MAX_CONCURRENT = 6` 路并发向主上游查询并按区域顺序去重输出 `{ v4, v6, ttl: 1200 }`；设置后则切换为与 `cf`/`cft`/`vrc` 相同的优选域名通道并同样遵循 `v4Only`。
+> - `preferredDomains.meta` 为可选扩展槽位：未设置时默认通过 `META_ECS_GROUPS`（`kr-kt`、`jp-iij`、`us-lax`、`us-sjc` 四区全双栈按近到远共 8 路，且将 `cdninstagram.com`/单级 `*.cdninstagram.com` 收敛至 `www.instagram.com`、`*.fbcdn.net`/`*.(xx|xy|xz).fbcdn.net` 收敛至 `www.facebook.com` 共享 VIP 查询与缓存并保留原属主名）以 `META_MAX_CONCURRENT = 6` 分批并发（`6 + 2` 批次）向主上游查询并按区域顺序去重输出 `{ v4, v6, ttl: 1200 }`；设置后则切换为与 `cf`/`cft`/`vrc` 相同的优选域名通道并同样遵循 `v4Only`。
 > - `metaProbeIps` 为可选扩展槽位：未设置时实时解析 `www.meta.com` `A` 记录作为 TLS 1.3 ECH 探测目标。
 
 ### 离线更新网段与代理规则数据
@@ -302,7 +302,7 @@ npm run sync-data -- --proxy http://127.0.0.1:7889
 > **已知运行边界**：
 > 1. **本地严格 DNSSEC 校验**：`CN` 管线改写 IP 或注入 ECH 参数会自动清除 `AD` 位并剥离对应 RRset 的 `RRSIG`；常规浏览器与系统解析器不受影响，但在本地开启强制 DNSSEC 签名验证的解析器会拒绝被改写的记录；非 `CN` 与未命中分流的透传请求保持上游原貌与原始 `DO` 语义。
 > 2. **本地预览地区识别**：本地运行 `npm run dev` 时 `request.cf?.country` 默认为空（走非 `CN` 透传路径）；`test/worker.test.mjs` 通过 Miniflare 模拟 `cf.country === 'CN'` 完整覆盖了所有 `CN` 管线场景。
-> 3. **Workers 并发连接配额**：Cloudflare Workers Free 计划限制单次请求同时维持最多 6 个出站连接，Meta 多区 ECS 默认配置为 4 区共 6 路并发（`META_MAX_CONCURRENT = 6`），在单批内完成全部采样且不超出配额上限。
+> 3. **Workers 并发连接配额**：Cloudflare Workers Free 计划限制单次请求同时维持最多 6 个出站连接，Meta 多区 ECS 默认配置为 4 区双栈共 8 路，通过 `META_MAX_CONCURRENT = 6` 分批并发（`6 + 2` 批次）在不超出配额上限的前提下完成全部采样。
 
 ## 工作区子包
 
