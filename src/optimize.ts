@@ -265,10 +265,14 @@ function fallbackFromStage1(
   v4Only: boolean,
   stage1Ips: readonly ExtractedIp[] | undefined,
   config: WorkerConfig,
+  normalizedQname?: string,
 ): AddressSet | null {
   if (!stage1Ips || stage1Ips.length === 0) return null;
 
-  const groupCidrs = cidrsForGroup(group);
+  const groupCidrs =
+    group === 'meta' && normalizedQname !== undefined && isMetaFnaDomain(normalizedQname)
+      ? null
+      : cidrsForGroup(group);
   const v4: Uint8Array[] = [];
   const v6: Uint8Array[] = [];
   const seen4 = new Set<string>();
@@ -406,44 +410,32 @@ async function resolvePreferredDomain(
   return fallbackFromStage1(group, effectiveV4Only, stage1Ips, config);
 }
 
-const SINGLE_LABEL_CDNINSTAGRAM_RE = /^[^.]+\.cdninstagram\.com$/;
-const SINGLE_LABEL_FBCDN_RE = /^[^.]+\.fbcdn\.net$/;
-const SINGLE_LABEL_REGION_FBCDN_RE = /^[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
+const SCONTENT_CDNINSTAGRAM_RE = /^scontent-[^.]+\.cdninstagram\.com$/;
+const SCONTENT_REGION_FBCDN_RE = /^scontent-[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
 
 /**
- * Converge `cdninstagram.com` and wildcard-compatible `fbcdn.net` hostnames onto Meta's
- * clean, shared-certificate web VIPs (`www.instagram.com` / `www.facebook.com`) for
- * multi-region ECS lookups and caching while keeping DNS answer owner names untouched.
+ * Canonicalize same-suffix `scontent-*` shard hostnames onto their shared CDN VIP
+ * (`scontent.cdninstagram.com` / `scontent.(xx|xy|xz).fbcdn.net`) for multi-region ECS
+ * lookups and caching while keeping DNS answer owner names untouched and avoiding
+ * cross-root-domain or web-vs-CDN VIP mixing.
  */
 function canonicalizeMetaLookupDomain(normalizedQname: string): string {
-  if (normalizedQname === 'cdninstagram.com' || SINGLE_LABEL_CDNINSTAGRAM_RE.test(normalizedQname)) {
-    return 'www.instagram.com';
+  if (SCONTENT_CDNINSTAGRAM_RE.test(normalizedQname)) {
+    return 'scontent.cdninstagram.com';
   }
-  if (SINGLE_LABEL_FBCDN_RE.test(normalizedQname) || SINGLE_LABEL_REGION_FBCDN_RE.test(normalizedQname)) {
-    return 'www.facebook.com';
+  const fbcdnMatch = SCONTENT_REGION_FBCDN_RE.exec(normalizedQname);
+  if (fbcdnMatch) {
+    return `scontent.${fbcdnMatch[1]}.fbcdn.net`;
   }
   return normalizedQname;
 }
 
-function isPreferredMetaV4(ip: Uint8Array): boolean {
-  return ip.length === 4 && ip[0] === 57 && (ip[1]! & 0xfc) === 144;
-}
-
 /**
- * Stable-partition Meta IPv4s so preferred `57.144.0.0/14` (`57.144.*`–`57.147.*`) addresses
- * precede legacy Meta ranges (`157.240.*`, `31.13.*`, `163.70.*`, etc.) while preserving region order.
+ * FNA (Facebook Network Appliance) edge caches run inside third-party ISP networks
+ * outside `META_CIDRS`, so only `blockedCidrs` bogon/private filtering applies to them.
  */
-function partitionPreferredMetaV4(ips: readonly Uint8Array[]): Uint8Array[] {
-  const preferred: Uint8Array[] = [];
-  const legacy: Uint8Array[] = [];
-  for (const ip of ips) {
-    if (isPreferredMetaV4(ip)) {
-      preferred.push(ip);
-    } else {
-      legacy.push(ip);
-    }
-  }
-  return legacy.length === 0 ? preferred : [...preferred, ...legacy];
+function isMetaFnaDomain(normalizedQname: string): boolean {
+  return normalizedQname === 'fna.fbcdn.net' || normalizedQname.endsWith('.fna.fbcdn.net');
 }
 
 async function resolveMetaMultiRegion(
@@ -456,10 +448,11 @@ async function resolveMetaMultiRegion(
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
   const lookupDomain = canonicalizeMetaLookupDomain(normalizedQname);
+  const groupCidrs = isMetaFnaDomain(normalizedQname) ? null : META_CIDRS;
   const ecsSig = config.metaEcsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
-  const cacheKey = `meta2:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
+  const cacheKey = `meta3:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -506,7 +499,7 @@ async function resolveMetaMultiRegion(
           filterValidIpBytes(
             res.ips,
             isV4 ? 4 : 16,
-            META_CIDRS,
+            groupCidrs,
             config.blockedCidrs,
             isV4 ? seen4 : seen6,
             isV4 ? v4 : v6,
@@ -515,7 +508,7 @@ async function resolveMetaMultiRegion(
       }
 
       const value: AddressSet = {
-        v4: partitionPreferredMetaV4(v4),
+        v4,
         v6: v4Only ? [] : v6,
         ttl: 1200,
       };
@@ -534,7 +527,7 @@ async function resolveMetaMultiRegion(
     return cached.value;
   }
 
-  return fallbackFromStage1('meta', v4Only, stage1Ips, config);
+  return fallbackFromStage1('meta', v4Only, stage1Ips, config, normalizedQname);
 }
 
 function matchesRulePattern(normalizedQname: string, rawPattern: string): boolean {
