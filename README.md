@@ -35,10 +35,21 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 
 ## 0.2.0 更新要点
 
-- **纯 `workerd` 架构重写与工作区化**：顶层 Worker 与 [`@superdoh/dns`](./packages/dns)（`0.2.0`，Rust `domain 0.13.1` WASM）及 [`@superdoh/ech-probe`](./packages/ech-probe) 解耦，零 `nodejs_compat`，采用 Static Assets 伪装 + Fail-Closed 单一二进制 `ENTRANCE` + 主备 10 ms 宽限竞速 + L1/L2 边缘缓存。
-- **Cloudflare 默认 `['h3', 'h2']` ECH ALPN 与域池隔离**：`cf` 组 ECH 默认注入 `['h3', 'h2']`，并完整保留上游权威 `ServiceMode` `HTTPS(65)` 非空 `alpn` 与非 Google 域名的纯 IPv4 hints（仅含 `ipv4hint` 时自动标记 `v4Only`）；将 `x.com`、`pixiv.net`（`icook.tw`、`['h3', 'h2']`）与 `twimg.com`/`t.co`/`twitter.com`（`cloudflare.182682.xyz`、强制 `['h2']`）彻底隔离。
-- **Meta 四区全双栈 ECS 聚合与同后缀分片收敛**：`META_ECS_GROUPS` 升级为 `hk-hkt`、`kr-kt`、`jp-iij`、`us-sjc` 四区全双栈（共 8 路，按 `META_MAX_CONCURRENT = 6` 分 `6 + 2` 批次并发查询、按区域顺序去重）；新增同后缀 HEv3 分片收敛（`cdninstagram.com`、`(xx|xy|xz).fbcdn.net`、`media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net` 并保留原属主名）、`*.fna.fbcdn.net` 运营商缓存豁免 `META_CIDRS`（保留 `blockedCidrs` 与 ECH），并剔除 `atmeta.com`/`metaquest.com`/根 `facebook.net` 等非边缘域（保留 `connect.facebook.net`）。
-- **Google & YouTube 四模分流与 Stage-1 `CN_CIDRS` 透传**：划分为 `YOUTUBE_GGC_DOMAINS`（原生 IPv6 + `h3,h2`）、`YOUTUBE_HYBRID_DOMAINS`（17 域双栈 `h3` + `47.102.115.14` IPv4 回落）、`GOOGLE_RELAY_DOMAINS`（`47.102.115.14` `v4Only`）与 `GOOGLE_DIRECT_DOMAINS`（`google.spacetime.cc.cd` 双栈），非 GGC 域名均先经 Stage-1 `CN_CIDRS` 检测命中国内边缘即原样透传。
+相比 `v0.1.0` 单体 JS Worker，**`0.2.0` 是一次从底层协议栈到边缘调度管线的完整架构重写**：
+
+- **TypeScript + Rust/WASM Monorepo 架构重写（零 `nodejs_compat`）**：
+  - 从 `0.1.0` 单体 JS Worker（`_worker.js` + `superdoh.config.js` + 构建生成配置）重构为严格类型化的 TypeScript 工作区，运行于纯 Web 标准 `workerd` 运行时（启用 `no_nodejs_compat` / `no_nodejs_compat_v2`）。
+  - 拆分为两个独立跨运行时子包：[`@superdoh/dns`](./packages/dns)（`0.2.0`，基于 Rust `domain 0.13.1` 编译 WASM 的 Sans-I/O DNS 线格式解析、DNSSEC 安全编辑、SVCB/HTTPS/ECH SvcParam 处理及 RFC 8484 DoH / RFC 1035 TCP 分帧器）与 [`@superdoh/ech-probe`](./packages/ech-probe)（轻量纯 WebCrypto 零 PKI TLS 1.3 ECH `retry_configs` 握手探测器，含可选 `./verified` X.509 证书链校验入口）。
+- **隐蔽入口、静态伪装与上游传输层升级**：
+  - 以 Workers Static Assets（`public/`）边缘静态站点伪装取代 `0.1.0` 内置向导页与 `PROXY` 反代，仅在精确命中秘密 `ENTRANCE` 时响应严格二进制 RFC 8484 DoH（移除 `/dns-query`、`application/dns-json` 与配置向导暴露面，非入口与非法探针统一返回字节级一致的静态 `404.html`）；新增 RFC 8467 `468B` 双层响应填充（EDNS Option 12 / `X-Padding`）、RFC 7871 `/24` & `/56` ECS 隐私截断（尊重 `/0` 退出）、RFC 6890 Bogon 保留地址过滤与本地保留域/私网 `PTR` 0 ms `NXDOMAIN` 拦截。
+  - 将 `0.1.0` 多上游并发 DoH 竞速重构为主备上游 **10 ms 宽限竞速**（`src/upstream.ts`），在标准 DoH（`https://`）外新增原生 **TCP（`tcp://`，RFC 1035）** 与 **DoT（`tls://` / `dot://`，TLS 853）** 传输支持；响应头零追踪/计时/CORS 暴露，内部日志收敛为单条结构化 JSON 汇总事件（`{ region, stage, group, upstream, rcode, ms }`）。
+- **CN 四步智能流水线与两级 SWR 缓存**：
+  - 引入 Isolate 内存单飞 `inFlight` 去重 + L1 LRU `Map`（512 项）+ L2 Cloudflare `caches.default`（JSON DTO 持久化与 `ctx.waitUntil` `stale-while-revalidate` 后台刷新）两级边缘缓存。
+  - 确立清晰的 `CN` 四步分流流水线：国内域名/IP（`SPECIAL_DOMAINS` + `CN_CIDRS`）原样直通 → CF/Meta 严格抗降级 ECH 注入（缺失默认返回 `SERVFAIL(2)`，冷启动 `A`/`AAAA` 共享 `syncColdEch` 单飞 Promise）→ 统一 `{ v4, v6 }` 双栈三记录（`A`/`AAAA`/`HTTPS`）同步改写与 `mandatory` 修剪 → 兜底原样透传。
+- **各平台解锁与优选能力升级（对比 `0.1.0`）**：
+  - **Cloudflare / X (Twitter) / Pixiv**：在动态获取 CF ECH 基础上，默认注入 `['h3', 'h2']` ALPN（保留上游 `ServiceMode` `HTTPS(65)` 非空 `alpn` 及非 Google 域名的纯 IPv4 hints 自动 `v4Only`）；将 `0.1.0` 单一 `remap` 列表拆分为隔离优选池——`x.com` / `pixiv.net` 走 `icook.tw`（继承 `['h3', 'h2']`），`twimg.com` / `t.co` / `twitter.com` 走 `cloudflare.182682.xyz` 并固定 `['h2']`。
+  - **Meta（Instagram / Facebook / Threads / WhatsApp）**：彻底取代 `0.1.0` 的硬编码静态 `META_ECH_B64` 与静态 IP 映射（`meta-route.js`）——改为实时解析 `www.meta.com` 并经 TLS 1.3 握手动态提取 `ech-public.atmeta.com` ECH（`1h` 新鲜 / `12h` 陈旧，缺失严格 `SERVFAIL` 抗降级）；IP 解析升级为近到远四区全双栈 `/24` ECS 并发探测聚合（`hk-hkt` / `kr-kt` / `jp-iij` / `us-sjc` 共 8 路，按 `META_MAX_CONCURRENT = 6` 分 `6 + 2` 批并发、按区域顺序去重），支持同后缀 CDN 分片域名规范化（`cdninstagram.com`、`(xx|xy|xz).fbcdn.net`、`media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net` 并保留原属主名）以对齐双栈 HEv3 候选集，兼容 `*.fna.fbcdn.net` 运营商边缘缓存豁免 `META_CIDRS`（保留 `blockedCidrs` 与 ECH），并剔除 `atmeta.com` / `metaquest.com` / 根 `facebook.net` 等非边缘域（保留 `connect.facebook.net`）。
+  - **Google / YouTube 四模式精细分流与原生 IPv6 H3 视频直连**：从 `0.1.0` 单一 IPv4 Cealing-Host 规则匹配升级为 `CN_CIDRS` 国内 GGC/直连边缘优先透传 + 海外四模式精细分流：`YOUTUBE_GGC_DOMAINS`（无 ECS 原生 IPv6 + `h3,h2` 视频直连）、`YOUTUBE_HYBRID_DOMAINS`（17 域双栈 IPv6 `h3` + `47.102.115.14` IPv4 反代兜底）、`GOOGLE_RELAY_DOMAINS`（`v4Only` 中继）与 `GOOGLE_DIRECT_DOMAINS`（双栈直连代理）。
 
 ## 核心特性
 
