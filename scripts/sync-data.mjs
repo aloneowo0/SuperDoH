@@ -30,6 +30,7 @@ export const GEOIP_FILES = Object.freeze({
   CF: 'cloudflare.txt',
   CFT: 'cloudfront.txt',
   META: 'facebook.txt',
+  CN: 'cn.txt',
 });
 
 export const VERCEL_CIDRS = Object.freeze([
@@ -257,7 +258,7 @@ function normalizeCompiledEntry(entry) {
 
 /**
  * Generate `src/data/cidrs.ts` source code from CIDR lists or precompiled intervals.
- * @param {{ CF?: readonly string[] | { v4Pairs: number[], v6Pairs: [bigint, bigint][] }, CFT?: any, META?: any, VRC?: any }} cidrsByKey
+ * @param {{ CF?: readonly string[] | { v4Pairs: number[], v6Pairs: [bigint, bigint][] }, CFT?: any, META?: any, VRC?: any, CN?: any }} cidrsByKey
  * @returns {string}
  */
 export function generateCidrsTs(cidrsByKey) {
@@ -265,12 +266,14 @@ export function generateCidrsTs(cidrsByKey) {
   const cft = normalizeCompiledEntry(cidrsByKey.CFT);
   const meta = normalizeCompiledEntry(cidrsByKey.META);
   const vrc = normalizeCompiledEntry(cidrsByKey.VRC ?? VERCEL_CIDRS);
+  const cn = normalizeCompiledEntry(cidrsByKey.CN);
 
   const sections = [
     ['CF_CIDRS', cf],
     ['CFT_CIDRS', cft],
     ['META_CIDRS', meta],
     ['VRC_CIDRS', vrc],
+    ['CN_CIDRS', cn],
   ];
 
   const blocks = sections.map(
@@ -977,6 +980,7 @@ export async function syncData(options = {}) {
       CFT: cidrsByKey.CFT.length,
       META: cidrsByKey.META.length,
       VRC: cidrsByKey.VRC.length,
+      CN: cidrsByKey.CN.length,
       googleRules: googleRules ? googleRules.length : 0,
     },
   };
@@ -1015,7 +1019,7 @@ if (isMain) {
   syncData(cliOpts)
     .then((res) => {
       console.log(
-        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, googleRules=${res.counts.googleRules}`,
+        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}`,
       );
     })
     .catch((err) => {

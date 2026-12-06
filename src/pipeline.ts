@@ -7,6 +7,7 @@
 
 import {
   TYPES,
+  ip,
   normalizeDomainName,
   reply,
   type ExtractedIp,
@@ -14,7 +15,7 @@ import {
 import { inspectHttps } from '@superdoh/dns/ech';
 import { readCached, writeCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
-import { CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
+import { CF_CIDRS, CFT_CIDRS, CN_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
 import { applyEchToHttpsResponse, getEchConfig, syncColdEch } from './ech.js';
 import {
   buildExplicitEcsQuery,
@@ -39,12 +40,78 @@ import { queryPrimaryFallback, type PrimaryFallbackResult } from './upstream.js'
 const CLASSIFY_CACHE_NAMESPACE = 'classify';
 const CLASSIFY_TTL_MS = 60_000;
 
+type GoogleMode = 'relay' | 'direct';
+type ClassifiedKind = 'none' | 'cf' | 'cft' | 'vrc' | 'meta' | 'google-relay' | 'google-direct';
+
 /**
- * In-flight A-record classification promises keyed by normalized `qname`.
+ * In-flight A-record classification promises keyed by `${qname}|ecs=${ecsKey}`.
  * Strictly registered by `TYPES.A` queries so concurrent `HTTPS(65)` (or empty `AAAA`)
  * queries can share classification without coalescing ordinary client Stage-1 wires.
  */
-const classificationInFlight = new Map<string, Promise<ServiceGroup>>();
+const classificationInFlight = new Map<string, Promise<ClassifiedKind>>();
+
+function decodeClassifiedKind(kind: ClassifiedKind): { group: ServiceGroup; v4Only: boolean } {
+  switch (kind) {
+    case 'google-relay':
+      return { group: 'google', v4Only: true };
+    case 'google-direct':
+      return { group: 'google', v4Only: false };
+    case 'meta':
+      return { group: 'meta', v4Only: true };
+    case 'cf':
+    case 'cft':
+    case 'vrc':
+    case 'none':
+      return { group: kind, v4Only: false };
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    out += (b >>> 4).toString(16) + (b & 0xf).toString(16);
+  }
+  return out;
+}
+
+function maskIpBytes(bytes: Uint8Array, prefixBits: number): Uint8Array {
+  const out = new Uint8Array(bytes.length);
+  const clamped = Math.max(0, Math.min(bytes.length * 8, prefixBits));
+  const fullBytes = clamped >>> 3;
+  const remBits = clamped & 7;
+  for (let i = 0; i < fullBytes; i++) {
+    out[i] = bytes[i]!;
+  }
+  if (remBits > 0 && fullBytes < bytes.length) {
+    const mask = (0xff << (8 - remBits)) & 0xff;
+    out[fullBytes] = bytes[fullBytes]! & mask;
+  }
+  return out;
+}
+
+function computeClassifyKey(
+  qname: string,
+  clientIP: string | null | undefined,
+  clientEcsOptOut: boolean,
+  config: WorkerConfig,
+): string {
+  let ecsKey: string;
+  if (clientEcsOptOut) {
+    ecsKey = 'optout';
+  } else if (!clientIP || !ip.isPublic(clientIP)) {
+    ecsKey = 'none';
+  } else {
+    const raw = ip.parseBytes(clientIP);
+    if (!raw) {
+      ecsKey = 'none';
+    } else {
+      const prefix = raw.byteLength === 4 ? config.ecsPrefix4 : config.ecsPrefix6;
+      ecsKey = `${bytesToHex(maskIpBytes(raw, prefix))}/${prefix}`;
+    }
+  }
+  return `${qname}|ecs=${ecsKey}`;
+}
 
 function matchesDomainPattern(normalizedQname: string, rawPattern: string): boolean {
   const trimmed = rawPattern.trim();
@@ -83,6 +150,49 @@ function classifyIpBytes(
     if (matchCompiledBytes(b, VRC_CIDRS)) return 'vrc';
   }
   return 'none';
+}
+
+function hasCnIp(bytesList: readonly (readonly number[] | Uint8Array)[]): boolean {
+  for (let i = 0; i < bytesList.length; i++) {
+    if (matchCompiledBytes(bytesList[i]!, CN_CIDRS)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyStage1(
+  bytesList: readonly (readonly number[] | Uint8Array)[],
+  googleMode: GoogleMode | null,
+): ClassifiedKind {
+  if (hasCnIp(bytesList)) {
+    return 'none';
+  }
+  if (googleMode === 'relay') return 'google-relay';
+  if (googleMode === 'direct') return 'google-direct';
+  return classifyIpBytes(bytesList);
+}
+
+async function cacheDetectedKindIfAbsent(
+  classifyKey: string,
+  kind: ClassifiedKind,
+  execCtx?: ExecutionContext,
+): Promise<void> {
+  const existing = await readCached<ClassifiedKind>({
+    namespace: CLASSIFY_CACHE_NAMESPACE,
+    key: classifyKey,
+    staleTtlMs: CLASSIFY_TTL_MS,
+  });
+  if (existing === null) {
+    writeCached({
+      namespace: CLASSIFY_CACHE_NAMESPACE,
+      key: classifyKey,
+      value: kind,
+      freshTtlMs: CLASSIFY_TTL_MS,
+      staleTtlMs: CLASSIFY_TTL_MS,
+      execCtx,
+    });
+  }
 }
 
 function hintsToExtractedIps(
@@ -172,22 +282,24 @@ async function runStage1Query(
 
 async function runFallbackAClassification(
   qname: string,
+  classifyKey: string,
+  googleMode: GoogleMode | null,
   clientReq: ParsedBinaryDohRequest,
   clientIP: string | null | undefined,
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
-): Promise<{ group: ServiceGroup; ips: readonly ExtractedIp[] }> {
-  let resolveInFlight!: (group: ServiceGroup) => void;
-  const inFlightPromise = new Promise<ServiceGroup>((resolve) => {
+): Promise<{ kind: ClassifiedKind; ips: readonly ExtractedIp[] }> {
+  let resolveInFlight!: (kind: ClassifiedKind) => void;
+  const inFlightPromise = new Promise<ClassifiedKind>((resolve) => {
     resolveInFlight = resolve;
   });
-  const registered = !classificationInFlight.has(qname);
+  const registered = !classificationInFlight.has(classifyKey);
   if (registered) {
-    classificationInFlight.set(qname, inFlightPromise);
+    classificationInFlight.set(classifyKey, inFlightPromise);
   }
 
-  let resolvedGroup: ServiceGroup = 'none';
+  let resolvedKind: ClassifiedKind = 'none';
   try {
     const baseA = buildNoEcsQuery(qname, TYPES.A);
     const aQueryWire = clientReq.clientEcsOptOut
@@ -201,25 +313,38 @@ async function runFallbackAClassification(
       connectFn: env?.__DNS_CONNECT__,
     });
 
-    if (!aRes.ok || aRes.rcode !== 0) {
-      return { group: 'none', ips: [] };
+    if (!aRes.ok || aRes.rcode !== 0 || aRes.ips.length === 0) {
+      if (aRes.ok && aRes.rcode === 0 && aRes.ips.length === 0) {
+        writeCached({
+          namespace: CLASSIFY_CACHE_NAMESPACE,
+          key: classifyKey,
+          value: 'none' satisfies ClassifiedKind,
+          freshTtlMs: CLASSIFY_TTL_MS,
+          staleTtlMs: CLASSIFY_TTL_MS,
+          execCtx,
+        });
+      }
+      return { kind: 'none', ips: [] };
     }
 
-    resolvedGroup = classifyIpBytes(aRes.ips.map((item) => item.bytes));
+    resolvedKind = classifyStage1(
+      aRes.ips.map((item) => item.bytes),
+      googleMode,
+    );
     writeCached({
       namespace: CLASSIFY_CACHE_NAMESPACE,
-      key: qname,
-      value: resolvedGroup,
+      key: classifyKey,
+      value: resolvedKind,
       freshTtlMs: CLASSIFY_TTL_MS,
       staleTtlMs: CLASSIFY_TTL_MS,
       execCtx,
     });
-    return { group: resolvedGroup, ips: aRes.ips };
+    return { kind: resolvedKind, ips: aRes.ips };
   } finally {
-    if (registered && classificationInFlight.get(qname) === inFlightPromise) {
-      classificationInFlight.delete(qname);
+    if (registered && classificationInFlight.get(classifyKey) === inFlightPromise) {
+      classificationInFlight.delete(classifyKey);
     }
-    resolveInFlight(resolvedGroup);
+    resolveInFlight(resolvedKind);
   }
 }
 
@@ -307,22 +432,26 @@ export async function resolveDohFlow(
   let stage1AnswerCount = 0;
   let upstreamChoice: UpstreamChoice = 'none';
 
-  // Step 1: Special domains (0 Stage-1 queries) or Stage-1 upstream query + classification
-  if (specialHit !== null) {
+  const googleMode: GoogleMode | null =
+    specialHit?.group === 'google' ? (specialHit.v4Only ? 'relay' : 'direct') : null;
+  const classifyKey = computeClassifyKey(qname, clientIP, clientReq.clientEcsOptOut, config);
+
+  // Step 1: Non-Google special domains (0 Stage-1 queries) or Stage-1 upstream query + classification
+  if (specialHit !== null && specialHit.group !== 'google') {
     group = specialHit.group;
     v4Only = specialHit.v4Only;
     isSpecial = true;
   } else if (qtype === TYPES.A) {
-    let resolveInFlight!: (resolved: ServiceGroup) => void;
-    const inFlightPromise = new Promise<ServiceGroup>((resolve) => {
+    let resolveInFlight!: (resolved: ClassifiedKind) => void;
+    const inFlightPromise = new Promise<ClassifiedKind>((resolve) => {
       resolveInFlight = resolve;
     });
-    const registered = !classificationInFlight.has(qname);
+    const registered = !classificationInFlight.has(classifyKey);
     if (registered) {
-      classificationInFlight.set(qname, inFlightPromise);
+      classificationInFlight.set(classifyKey, inFlightPromise);
     }
 
-    let resolvedGroup: ServiceGroup = 'none';
+    let resolvedKind: ClassifiedKind = 'none';
     try {
       const res = await runStage1Query(clientReq, clientIP, config, env);
       if (!res.ok) {
@@ -346,22 +475,27 @@ export async function resolveDohFlow(
         };
       }
 
-      resolvedGroup = classifyIpBytes(res.ips.map((item) => item.bytes));
-      group = resolvedGroup;
-      v4Only = group === 'meta';
+      resolvedKind =
+        res.ips.length === 0
+          ? 'none'
+          : classifyStage1(
+              res.ips.map((item) => item.bytes),
+              googleMode,
+            );
+      ({ group, v4Only } = decodeClassifiedKind(resolvedKind));
       writeCached({
         namespace: CLASSIFY_CACHE_NAMESPACE,
-        key: qname,
-        value: resolvedGroup,
+        key: classifyKey,
+        value: resolvedKind,
         freshTtlMs: CLASSIFY_TTL_MS,
         staleTtlMs: CLASSIFY_TTL_MS,
         execCtx,
       });
     } finally {
-      if (registered && classificationInFlight.get(qname) === inFlightPromise) {
-        classificationInFlight.delete(qname);
+      if (registered && classificationInFlight.get(classifyKey) === inFlightPromise) {
+        classificationInFlight.delete(classifyKey);
       }
-      resolveInFlight(resolvedGroup);
+      resolveInFlight(resolvedKind);
     }
   } else if (qtype === TYPES.AAAA) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
@@ -386,40 +520,60 @@ export async function resolveDohFlow(
       };
     }
 
-    const detected: ServiceGroup =
-      res.ips.length > 0 ? classifyIpBytes(res.ips.map((item) => item.bytes)) : 'none';
-    if (detected !== 'none') {
-      const existing = await readCached<ServiceGroup>({
+    if (res.ips.length > 0) {
+      const ipBytes = res.ips.map((item) => item.bytes);
+      if (!hasCnIp(ipBytes)) {
+        const detectedKind = classifyStage1(ipBytes, googleMode);
+        if (detectedKind !== 'none') {
+          await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
+          ({ group, v4Only } = decodeClassifiedKind(detectedKind));
+        } else {
+          const existing = await readCached<ClassifiedKind>({
+            namespace: CLASSIFY_CACHE_NAMESPACE,
+            key: classifyKey,
+            staleTtlMs: CLASSIFY_TTL_MS,
+          });
+          if (existing !== null) {
+            ({ group, v4Only } = decodeClassifiedKind(existing.value));
+          }
+        }
+      }
+    } else {
+      let existing = await readCached<ClassifiedKind>({
         namespace: CLASSIFY_CACHE_NAMESPACE,
-        key: qname,
+        key: classifyKey,
         staleTtlMs: CLASSIFY_TTL_MS,
       });
-      if (existing === null) {
-        writeCached({
+      if (existing === null && googleMode !== null) {
+        await Promise.resolve();
+        existing = await readCached<ClassifiedKind>({
           namespace: CLASSIFY_CACHE_NAMESPACE,
-          key: qname,
-          value: detected,
-          freshTtlMs: CLASSIFY_TTL_MS,
+          key: classifyKey,
           staleTtlMs: CLASSIFY_TTL_MS,
-          execCtx,
         });
       }
-      group = detected;
-      v4Only = group === 'meta';
-    } else {
-      const existing = await readCached<ServiceGroup>({
-        namespace: CLASSIFY_CACHE_NAMESPACE,
-        key: qname,
-        staleTtlMs: CLASSIFY_TTL_MS,
-      });
+
       if (existing !== null) {
-        group = existing.value;
-        v4Only = group === 'meta';
-      } else if (res.ips.length === 0) {
-        const pending = classificationInFlight.get(qname);
+        ({ group, v4Only } = decodeClassifiedKind(existing.value));
+      } else {
+        const pending = classificationInFlight.get(classifyKey);
         if (pending !== undefined) {
-          group = await pending;
-          v4Only = group === 'meta';
+          ({ group, v4Only } = decodeClassifiedKind(await pending));
+        } else if (googleMode === 'direct') {
+          const fallbackA = await runFallbackAClassification(
+            qname,
+            classifyKey,
+            googleMode,
+            clientReq,
+            clientIP,
+            config,
+            env,
+            execCtx,
+          );
+          ({ group, v4Only } = decodeClassifiedKind(fallbackA.kind));
+        } else if (googleMode === 'relay') {
+          group = 'google';
+          v4Only = true;
         }
       }
     }
@@ -458,61 +612,45 @@ export async function resolveDohFlow(
 
     const hasHints = ipv4Hints.length > 0 || ipv6Hints.length > 0;
     if (hasHints) {
-      const detected = classifyIpBytes([...ipv4Hints, ...ipv6Hints]);
-      if (detected !== 'none') {
-        const existing = await readCached<ServiceGroup>({
-          namespace: CLASSIFY_CACHE_NAMESPACE,
-          key: qname,
-          staleTtlMs: CLASSIFY_TTL_MS,
-        });
-        if (existing === null) {
-          writeCached({
-            namespace: CLASSIFY_CACHE_NAMESPACE,
-            key: qname,
-            value: detected,
-            freshTtlMs: CLASSIFY_TTL_MS,
-            staleTtlMs: CLASSIFY_TTL_MS,
-            execCtx,
-          });
-        }
-        group = detected;
-        v4Only = group === 'meta';
+      const detectedKind = classifyStage1([...ipv4Hints, ...ipv6Hints], googleMode);
+      if (detectedKind !== 'none') {
+        await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
+        ({ group, v4Only } = decodeClassifiedKind(detectedKind));
         stage1Ips = hintsToExtractedIps(qname, ipv4Hints, ipv6Hints);
       }
     } else {
-      let cached = await readCached<ServiceGroup>({
+      let cached = await readCached<ClassifiedKind>({
         namespace: CLASSIFY_CACHE_NAMESPACE,
-        key: qname,
+        key: classifyKey,
         staleTtlMs: CLASSIFY_TTL_MS,
       });
       if (cached === null) {
         await Promise.resolve();
-        cached = await readCached<ServiceGroup>({
+        cached = await readCached<ClassifiedKind>({
           namespace: CLASSIFY_CACHE_NAMESPACE,
-          key: qname,
+          key: classifyKey,
           staleTtlMs: CLASSIFY_TTL_MS,
         });
       }
 
       if (cached !== null) {
-        group = cached.value;
-        v4Only = group === 'meta';
+        ({ group, v4Only } = decodeClassifiedKind(cached.value));
       } else {
-        const pending = classificationInFlight.get(qname);
+        const pending = classificationInFlight.get(classifyKey);
         if (pending !== undefined) {
-          group = await pending;
-          v4Only = group === 'meta';
+          ({ group, v4Only } = decodeClassifiedKind(await pending));
         } else {
           const fallbackA = await runFallbackAClassification(
             qname,
+            classifyKey,
+            googleMode,
             clientReq,
             clientIP,
             config,
             env,
             execCtx,
           );
-          group = fallbackA.group;
-          v4Only = group === 'meta';
+          ({ group, v4Only } = decodeClassifiedKind(fallbackA.kind));
           if (fallbackA.ips.length > 0) {
             stage1Ips = fallbackA.ips;
           }
@@ -620,7 +758,7 @@ export async function resolveDohFlow(
     }
 
     const optimizedWire = applyAddressSetToResponse(
-      workingWire,
+      group === 'google' ? null : workingWire,
       clientReq,
       addressSet,
       preserveGoogleAaaa,
