@@ -83,7 +83,7 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
   { domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'], group: 'cf', v4Only: true },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true },
   { domains: META_DOMAINS, group: 'meta', v4Only: true },
-  { domains: GOOGLE_MATCH_DOMAINS, group: 'google', v4Only: true },
+  { domains: GOOGLE_MATCH_DOMAINS, group: 'google', v4Only: false },
 ];
 
 export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [

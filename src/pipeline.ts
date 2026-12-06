@@ -588,7 +588,38 @@ export async function resolveDohFlow(
       };
     }
 
-    const optimizedWire = applyAddressSetToResponse(workingWire, clientReq, addressSet);
+    const preserveGoogleAaaa = group === 'google' && !v4Only;
+    if (preserveGoogleAaaa && qtype === TYPES.AAAA && addressSet.v6.length === 0) {
+      if (workingWire === null) {
+        const res = await runStage1Query(clientReq, clientIP, config, env);
+        if (!res.ok) {
+          return buildUpstreamFailureResult(clientReq, res.filtered);
+        }
+        return {
+          wire: res.wire,
+          rcode: res.rcode,
+          answerCount: res.answerCount,
+          stage: 'passthrough',
+          group,
+          upstream: res.upstream,
+        };
+      }
+      return {
+        wire: workingWire,
+        rcode: stage1Rcode,
+        answerCount: stage1AnswerCount,
+        stage: 'passthrough',
+        group,
+        upstream: upstreamChoice,
+      };
+    }
+
+    const optimizedWire = applyAddressSetToResponse(
+      workingWire,
+      clientReq,
+      addressSet,
+      preserveGoogleAaaa,
+    );
     const answerCount =
       qtype === TYPES.A
         ? addressSet.v4.length

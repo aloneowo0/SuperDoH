@@ -191,7 +191,7 @@ function isValidAddressSet(
   group: Exclude<ServiceGroup, 'none'>,
   v4Only: boolean,
 ): boolean {
-  if (v4Only || group === 'meta' || group === 'google') {
+  if (v4Only || group === 'meta') {
     return addressSet.v4.length > 0;
   }
   return addressSet.v4.length > 0 || addressSet.v6.length > 0;
@@ -479,12 +479,13 @@ function matchesRulePattern(normalizedQname: string, rawPattern: string): boolea
 
 async function resolveGoogleProxyHostname(
   hostname: string,
+  v4Only: boolean,
   clientIP: string | null | undefined,
   clientEcsOptOut: boolean,
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
-): Promise<readonly Uint8Array[]> {
+): Promise<{ readonly v4: readonly Uint8Array[]; readonly v6: readonly Uint8Array[] }> {
   const normalizedHost = normalizeDomainName(hostname);
   const ecsKey = computeClientEcsKey(
     clientIP,
@@ -492,7 +493,7 @@ async function resolveGoogleProxyHostname(
     config.ecsPrefix4,
     config.ecsPrefix6,
   );
-  const cacheKey = `google:${normalizedHost}:ecs=${ecsKey}`;
+  const cacheKey = `google:${normalizedHost}:v4=${v4Only ? 1 : 0}:ecs=${ecsKey}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -503,44 +504,60 @@ async function resolveGoogleProxyHostname(
     serialize: serializeAddressSet,
     deserialize: deserializeAddressSet,
     loader: async () => {
-      const queryWire = buildClientEcsQuery(
+      const q4Wire = buildClientEcsQuery(
         normalizedHost,
         TYPES.A,
         clientIP,
         clientEcsOptOut,
         config,
       );
-      const res = await queryPrimaryFallback(queryWire, config.upstreams, {
+      const q6Wire = v4Only
+        ? null
+        : buildClientEcsQuery(normalizedHost, TYPES.AAAA, clientIP, clientEcsOptOut, config);
+
+      const upstreamOpts = {
         timeoutMs: config.preferredTimeoutMs,
         primaryGraceMs: config.upstreams.primaryGraceMs,
         blockedCidrs: config.blockedCidrs,
         connectFn: env?.__DNS_CONNECT__,
-      });
+      };
 
-      if (!res.ok || res.classification !== 'positive') {
-        return null;
-      }
+      const [res4, res6] = await Promise.all([
+        queryPrimaryFallback(q4Wire, config.upstreams, upstreamOpts),
+        q6Wire !== null
+          ? queryPrimaryFallback(q6Wire, config.upstreams, upstreamOpts)
+          : Promise.resolve(null),
+      ]);
 
       const v4: Uint8Array[] = [];
-      const seen = new Set<string>();
-      filterValidIpBytes(res.ips, 4, null, config.blockedCidrs, seen, v4);
+      const v6: Uint8Array[] = [];
+      const seen4 = new Set<string>();
+      const seen6 = new Set<string>();
 
-      if (v4.length === 0) {
+      if (res4.ok && res4.classification === 'positive') {
+        filterValidIpBytes(res4.ips, 4, null, config.blockedCidrs, seen4, v4);
+      }
+      if (res6 !== null && res6.ok && res6.classification === 'positive') {
+        filterValidIpBytes(res6.ips, 16, null, config.blockedCidrs, seen6, v6);
+      }
+
+      if (v4.length === 0 && v6.length === 0) {
         return null;
       }
 
       return {
-        value: { v4, v6: [], ttl: 600 },
+        value: { v4, v6: v4Only ? [] : v6, ttl: 600 },
         freshTtlMs: GOOGLE_FRESH_TTL_MS,
       };
     },
   });
 
-  return cached ? cached.value.v4 : [];
+  return cached ? { v4: cached.value.v4, v6: cached.value.v6 } : { v4: [], v6: [] };
 }
 
 async function resolveGoogleProxy(
   qname: string,
+  v4Only: boolean,
   clientIP: string | null | undefined,
   clientEcsOptOut: boolean,
   config: WorkerConfig,
@@ -554,17 +571,27 @@ async function resolveGoogleProxy(
   if (!rule) return null;
 
   const v4: Uint8Array[] = [];
-  const seen = new Set<string>();
+  const v6: Uint8Array[] = [];
+  const seen4 = new Set<string>();
+  const seen6 = new Set<string>();
 
   for (let i = 0; i < rule.ips.length; i++) {
     const target = rule.ips[i]!;
     const literalBytes = ip.parseBytes(target);
     if (literalBytes !== null) {
-      if (literalBytes.byteLength === 4 && !matchCompiledBytes(literalBytes, config.blockedCidrs)) {
-        const key = bytesKey(literalBytes);
-        if (!seen.has(key)) {
-          seen.add(key);
-          v4.push(literalBytes);
+      if (!matchCompiledBytes(literalBytes, config.blockedCidrs)) {
+        if (literalBytes.byteLength === 4) {
+          const key = bytesKey(literalBytes);
+          if (!seen4.has(key)) {
+            seen4.add(key);
+            v4.push(literalBytes);
+          }
+        } else if (!v4Only && literalBytes.byteLength === 16) {
+          const key = bytesKey(literalBytes);
+          if (!seen6.has(key)) {
+            seen6.add(key);
+            v6.push(literalBytes);
+          }
         }
       }
       continue;
@@ -572,27 +599,38 @@ async function resolveGoogleProxy(
 
     const resolved = await resolveGoogleProxyHostname(
       target,
+      v4Only,
       clientIP,
       clientEcsOptOut,
       config,
       env,
       execCtx,
     );
-    for (let j = 0; j < resolved.length; j++) {
-      const b = resolved[j]!;
+    for (let j = 0; j < resolved.v4.length; j++) {
+      const b = resolved.v4[j]!;
       const key = bytesKey(b);
-      if (!seen.has(key)) {
-        seen.add(key);
+      if (!seen4.has(key)) {
+        seen4.add(key);
         v4.push(b);
+      }
+    }
+    if (!v4Only) {
+      for (let j = 0; j < resolved.v6.length; j++) {
+        const b = resolved.v6[j]!;
+        const key = bytesKey(b);
+        if (!seen6.has(key)) {
+          seen6.add(key);
+          v6.push(b);
+        }
       }
     }
   }
 
-  if (v4.length === 0) {
+  if (v4.length === 0 && v6.length === 0) {
     return null;
   }
 
-  return { v4, v6: [], ttl: 600 };
+  return { v4, v6: v4Only ? [] : v6, ttl: 600 };
 }
 
 /**
@@ -611,7 +649,7 @@ export async function resolveAddressSet(
   execCtx?: ExecutionContext,
 ): Promise<AddressSet | null> {
   if (group === 'google') {
-    return resolveGoogleProxy(qname, clientIP, clientEcsOptOut, config, env, execCtx);
+    return resolveGoogleProxy(qname, v4Only, clientIP, clientEcsOptOut, config, env, execCtx);
   }
 
   if (group === 'meta') {
@@ -681,6 +719,7 @@ export function applyAddressSetToResponse(
   responseWire: Uint8Array | null,
   clientReq: ParsedBinaryDohRequest,
   addressSet: AddressSet,
+  preserveEmptyV6 = false,
 ): Uint8Array {
   if (clientReq.qtype === TYPES.A) {
     return buildIpResponseWire(clientReq.query, TYPES.A, addressSet.v4, addressSet.ttl, 0);
@@ -744,12 +783,13 @@ export function applyAddressSetToResponse(
         } else {
           svcb.removeParam(rr, SVC_PARAMS.IPV4HINT);
         }
+        const hadV6Hint = svcb.getParam(rr, SVC_PARAMS.IPV6HINT) !== undefined;
         if (hasV6) {
           svcb.setParam(rr, SVC_PARAMS.IPV6HINT, v6Strings);
-        } else {
+        } else if (!preserveEmptyV6) {
           svcb.removeParam(rr, SVC_PARAMS.IPV6HINT);
         }
-        pruneMandatoryHints(rr, hasV4, hasV6);
+        pruneMandatoryHints(rr, hasV4, hasV6 || (preserveEmptyV6 && hadV6Hint));
         invalidated.push({ name: rr.name, rtype: rr.rtype, class: rr.class });
       }
       return invalidated;

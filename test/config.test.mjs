@@ -507,7 +507,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === true);
 
     const googleRule = cfg.specialDomains.find((r) => r.domains.includes('google.com'));
-    assert.ok(googleRule && googleRule.group === 'google' && googleRule.v4Only === true);
+    assert.ok(googleRule && googleRule.group === 'google' && googleRule.v4Only === false);
 
     assert.ok(Array.isArray(cfg.metaEcsGroups) && cfg.metaEcsGroups.length >= 3);
     for (const g of cfg.metaEcsGroups) {

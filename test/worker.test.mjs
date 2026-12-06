@@ -1511,6 +1511,11 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.99'], 300)));
         }
         if (q.name === 'google.spacetime.cc.cd') {
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a00:1450:4010:c0a::b5'], 300)),
+            );
+          }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.4.100'], 300)));
         }
 
@@ -2236,9 +2241,20 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           );
         }
 
-        if (q.name === 'google.spacetime.cc.cd' && q.rtype === dns.TYPES.A) {
+        if (q.name === 'google.spacetime.cc.cd') {
           googleHostLookups++;
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a00:1450:4010:c0a::b5'], 300)),
+            );
+          }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.4.100'], 300)));
+        }
+
+        if (q.name === 'gemini.google.com' && q.rtype === dns.TYPES.AAAA) {
+          return dnsWireResponse(
+            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4008:c13::8a'], 240)),
+          );
         }
 
         return new MfResponse(`unexpected ${host} ${q.name}:${q.rtype}`, { status: 500 });
@@ -2274,13 +2290,21 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       ]);
       assert.equal(ech.extractHttpsEch(igHttpsMsg).length, 1);
 
-      // Google: gemini literal + www.google.com hostname cached 10m + HTTPS(65) empty NOERROR + AAAA empty NOERROR
+      // Google: gemini literal (A replaced, AAAA NOT clobbered!) + www.google.com hostname A & AAAA cached 10m
       const gemA = await postDohWire(mf, dns.query('gemini.google.com', 'A', { id: 0x5110 }), {
         cf: { country: 'CN' },
       });
       assert.deepEqual(
         dns.parse(new Uint8Array(await gemA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
         ['47.102.115.14'],
+      );
+
+      const gemAaaa = await postDohWire(mf, dns.query('gemini.google.com', 'AAAA', { id: 0x5115 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await gemAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+        ['2404:6800:4008:c13::8a'],
       );
 
       const googA1 = await postDohWire(mf, dns.query('www.google.com', 'A', { id: 0x5111 }), {
@@ -2304,9 +2328,13 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.equal(googleHostLookups, googLookups1, 'Google proxy hostname cache must reuse 10m entry');
 
       const googAaaa = await postDohWire(mf, dns.query('www.google.com', 'AAAA', { id: 0x5113 }), {
+        headers: { 'CF-Connecting-IP': '203.0.114.88' },
         cf: { country: 'CN' },
       });
-      assert.equal(dns.parse(new Uint8Array(await googAaaa.arrayBuffer())).answers.length, 0);
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await googAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+        ['2a00:1450:4010:c0a::b5'],
+      );
 
       const googHttps = await postDohWire(mf, dns.query('www.google.com', 'HTTPS', { id: 0x5114 }), {
         cf: { country: 'CN' },
