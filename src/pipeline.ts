@@ -126,12 +126,12 @@ function matchesDomainPattern(normalizedQname: string, rawPattern: string): bool
 function matchSpecialDomain(
   normalizedQname: string,
   rules: readonly SpecialDomainRule[],
-): { group: Exclude<ServiceGroup, 'none'>; v4Only: boolean } | null {
+): { group: Exclude<ServiceGroup, 'none'>; v4Only: boolean; preferredDomain?: string | undefined } | null {
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i]!;
     for (let j = 0; j < rule.domains.length; j++) {
       if (matchesDomainPattern(normalizedQname, rule.domains[j]!)) {
-        return { group: rule.group, v4Only: rule.v4Only };
+        return { group: rule.group, v4Only: rule.v4Only, preferredDomain: rule.preferredDomain };
       }
     }
   }
@@ -424,6 +424,7 @@ export async function resolveDohFlow(
 
   let group: ServiceGroup = 'none';
   let v4Only = false;
+  let preferredDomainOverride: string | undefined;
   let isSpecial = false;
   let workingWire: Uint8Array | null = null;
   let stage1Ips: readonly ExtractedIp[] | undefined;
@@ -439,6 +440,7 @@ export async function resolveDohFlow(
   if (specialHit !== null && specialHit.group !== 'google') {
     group = specialHit.group;
     v4Only = specialHit.v4Only;
+    preferredDomainOverride = specialHit.preferredDomain;
     isSpecial = true;
   } else if (qtype === TYPES.A) {
     let resolveInFlight!: (resolved: ClassifiedKind) => void;
@@ -537,13 +539,13 @@ export async function resolveDohFlow(
           }
         }
       }
-    } else {
+    } else if (googleMode !== null) {
       let existing = await readCached<ClassifiedKind>({
         namespace: CLASSIFY_CACHE_NAMESPACE,
         key: classifyKey,
         staleTtlMs: CLASSIFY_TTL_MS,
       });
-      if (existing === null && googleMode !== null) {
+      if (existing === null) {
         await Promise.resolve();
         existing = await readCached<ClassifiedKind>({
           namespace: CLASSIFY_CACHE_NAMESPACE,
@@ -712,6 +714,7 @@ export async function resolveDohFlow(
       config,
       env,
       execCtx,
+      preferredDomainOverride,
     );
     if (addressSet === null) {
       return {

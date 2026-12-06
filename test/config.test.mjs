@@ -554,13 +554,13 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       assert.equal(typeof rule.v4Only, 'boolean');
     }
     const xRule = cfg.specialDomains.find((r) => r.domains.includes('x.com'));
-    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === false);
+    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true && xRule.preferredDomain === 'time.is');
     assert.ok(xRule.domains.includes('twitter.com'));
     assert.ok(xRule.domains.includes('twimg.com'));
     assert.ok(xRule.domains.includes('t.co'));
 
     const pixivRule = cfg.specialDomains.find((r) => r.domains.includes('pixiv.net'));
-    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === false);
+    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true && pixivRule.preferredDomain === 'time.is');
 
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
     assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === false);
@@ -574,10 +574,10 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.equal(cfg.specialDomains[googleDirectIdx].v4Only, false);
 
     assert.deepEqual(cfg.metaEcsGroups, [
-      { label: 'jp-iij', subnet: '210.130.1.0' },
-      { label: 'kr-kt', subnet: '168.126.63.0' },
-      { label: 'us-lax', subnet: '64.71.128.0' },
-      { label: 'nl-ams', subnet: '145.97.39.0' },
+      { label: 'us-lax', subnet: '64.71.128.0', v4: false, v6: true },
+      { label: 'kr-kt', subnet: '168.126.63.0', v4: false, v6: true },
+      { label: 'us-sjc', subnet: '208.67.222.0', v4: false, v6: true },
+      { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: false },
     ]);
 
     assert.deepEqual(cfg.preferredDomains, {

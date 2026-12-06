@@ -80,8 +80,13 @@ export const META_DOMAINS: readonly string[] = [
 ];
 
 export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
-  { domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'], group: 'cf', v4Only: false },
-  { domains: ['pixiv.net'], group: 'cf', v4Only: false },
+  {
+    domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
+    group: 'cf',
+    v4Only: true,
+    preferredDomain: 'time.is',
+  },
+  { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'time.is' },
   { domains: META_DOMAINS, group: 'meta', v4Only: false },
   ...(GOOGLE_RELAY_DOMAINS.length > 0
     ? [{ domains: GOOGLE_RELAY_DOMAINS, group: 'google' as const, v4Only: true }]
@@ -92,10 +97,10 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
 ];
 
 export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [
-  { label: 'jp-iij', subnet: '210.130.1.0' },
-  { label: 'kr-kt', subnet: '168.126.63.0' },
-  { label: 'us-lax', subnet: '64.71.128.0' },
-  { label: 'nl-ams', subnet: '145.97.39.0' },
+  { label: 'us-lax', subnet: '64.71.128.0', v4: false, v6: true },
+  { label: 'kr-kt', subnet: '168.126.63.0', v4: false, v6: true },
+  { label: 'us-sjc', subnet: '208.67.222.0', v4: false, v6: true },
+  { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: false },
 ];
 
 export const PREFERRED_DOMAINS: PreferredDomainsConfig = {

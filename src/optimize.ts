@@ -415,7 +415,10 @@ async function resolveMetaMultiRegion(
   execCtx?: ExecutionContext,
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
-  const cacheKey = `meta:${normalizedQname}:v4=${v4Only ? 1 : 0}`;
+  const ecsSig = config.metaEcsGroups
+    .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
+    .join(',');
+  const cacheKey = `meta:${normalizedQname}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -428,8 +431,10 @@ async function resolveMetaMultiRegion(
     loader: async () => {
       const tasks: Array<{ subnet: string; rtype: number }> = [];
       for (const ecsGroup of config.metaEcsGroups) {
-        tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
-        if (!v4Only) {
+        if (ecsGroup.v4 !== false) {
+          tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
+        }
+        if (!v4Only && ecsGroup.v6 !== false) {
           tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.AAAA });
         }
       }
@@ -669,13 +674,17 @@ export async function resolveAddressSet(
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
+  preferredDomainOverride?: string | undefined,
 ): Promise<AddressSet | null> {
   if (group === 'google') {
     return resolveGoogleProxy(qname, v4Only, clientIP, clientEcsOptOut, config, env, execCtx);
   }
 
   if (group === 'meta') {
-    const preferredMeta = config.preferredDomains.meta;
+    const preferredMeta =
+      preferredDomainOverride && preferredDomainOverride.trim().length > 0
+        ? preferredDomainOverride
+        : config.preferredDomains.meta;
     if (preferredMeta && preferredMeta.trim().length > 0) {
       return resolvePreferredDomain(
         'meta',
@@ -692,7 +701,10 @@ export async function resolveAddressSet(
     return resolveMetaMultiRegion(qname, v4Only, stage1Ips, config, env, execCtx);
   }
 
-  const preferredDomain = config.preferredDomains[group];
+  const preferredDomain =
+    preferredDomainOverride && preferredDomainOverride.trim().length > 0
+      ? preferredDomainOverride
+      : config.preferredDomains[group];
   return resolvePreferredDomain(
     group,
     preferredDomain,

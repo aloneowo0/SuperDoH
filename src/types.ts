@@ -28,6 +28,7 @@ export interface SpecialDomainRule {
   readonly domains: readonly string[];
   readonly group: Exclude<ServiceGroup, 'none'>;
   readonly v4Only: boolean;
+  readonly preferredDomain?: string | undefined;
 }
 
 export interface GoogleProxyRule {
@@ -39,6 +40,8 @@ export interface GoogleProxyRule {
 export interface MetaEcsGroup {
   readonly label: string;
   readonly subnet: string;
+  readonly v4?: boolean | undefined;
+  readonly v6?: boolean | undefined;
 }
 
 export interface PreferredDomainsConfig {
