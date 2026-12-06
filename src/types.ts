@@ -28,6 +28,7 @@ export interface SpecialDomainRule {
   readonly domains: readonly string[];
   readonly group: Exclude<ServiceGroup, 'none'>;
   readonly v4Only: boolean;
+  readonly googleMode?: 'ggc' | 'hybrid' | 'relay' | 'direct' | undefined;
   readonly preferredDomain?: string | undefined;
   readonly alpn?: readonly string[] | undefined;
 }
@@ -35,7 +36,9 @@ export interface SpecialDomainRule {
 export interface GoogleProxyRule {
   readonly domains: readonly string[];
   readonly ips: readonly string[];
+  readonly v6Ips?: readonly string[] | undefined;
   readonly v4Only?: boolean | undefined;
+  readonly h3Ipv6OnlyHint?: boolean | undefined;
 }
 
 export interface MetaEcsGroup {

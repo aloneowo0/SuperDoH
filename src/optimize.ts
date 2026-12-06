@@ -216,11 +216,11 @@ function filterValidIpBytes(
   }
 }
 
-function extractValidRecordTtl(
+export function extractValidRecordTtl(
   responseWire: Uint8Array,
   queryWire: Uint8Array,
   expectedRtype: number,
-  groupCidrs: CompiledCidrs,
+  groupCidrs: CompiledCidrs | null,
   blockedCidrs: CompiledCidrs,
 ): number | null {
   let minTtl = Number.POSITIVE_INFINITY;
@@ -239,7 +239,7 @@ function extractValidRecordTtl(
       const bytes = ip.parseBytes(addrStr);
       if (!bytes) continue;
       if (matchCompiledBytes(bytes, blockedCidrs)) continue;
-      if (!matchCompiledBytes(bytes, groupCidrs)) continue;
+      if (groupCidrs !== null && !matchCompiledBytes(bytes, groupCidrs)) continue;
       if (rr.ttl < minTtl) {
         minTtl = rr.ttl;
       }
@@ -503,9 +503,11 @@ function matchesRulePattern(normalizedQname: string, rawPattern: string): boolea
   return normalizedQname === clean || normalizedQname.endsWith(`.${clean}`);
 }
 
+type GoogleHostnameMode = 'both' | 'v4' | 'v6';
+
 async function resolveGoogleProxyHostname(
   hostname: string,
-  v4Only: boolean,
+  mode: GoogleHostnameMode,
   clientIP: string | null | undefined,
   clientEcsOptOut: boolean,
   config: WorkerConfig,
@@ -519,7 +521,10 @@ async function resolveGoogleProxyHostname(
     config.ecsPrefix4,
     config.ecsPrefix6,
   );
-  const cacheKey = `google:${normalizedHost}:v4=${v4Only ? 1 : 0}:ecs=${ecsKey}`;
+  const cacheKey =
+    mode === 'v6'
+      ? `google:${normalizedHost}:v6only=1:ecs=${ecsKey}`
+      : `google:${normalizedHost}:v4=${mode === 'v4' ? 1 : 0}:ecs=${ecsKey}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -530,16 +535,14 @@ async function resolveGoogleProxyHostname(
     serialize: serializeAddressSet,
     deserialize: deserializeAddressSet,
     loader: async () => {
-      const q4Wire = buildClientEcsQuery(
-        normalizedHost,
-        TYPES.A,
-        clientIP,
-        clientEcsOptOut,
-        config,
-      );
-      const q6Wire = v4Only
-        ? null
-        : buildClientEcsQuery(normalizedHost, TYPES.AAAA, clientIP, clientEcsOptOut, config);
+      const q4Wire =
+        mode === 'v6'
+          ? null
+          : buildClientEcsQuery(normalizedHost, TYPES.A, clientIP, clientEcsOptOut, config);
+      const q6Wire =
+        mode === 'v4'
+          ? null
+          : buildClientEcsQuery(normalizedHost, TYPES.AAAA, clientIP, clientEcsOptOut, config);
 
       const upstreamOpts = {
         timeoutMs: config.preferredTimeoutMs,
@@ -549,7 +552,9 @@ async function resolveGoogleProxyHostname(
       };
 
       const [res4, res6] = await Promise.all([
-        queryPrimaryFallback(q4Wire, config.upstreams, upstreamOpts),
+        q4Wire !== null
+          ? queryPrimaryFallback(q4Wire, config.upstreams, upstreamOpts)
+          : Promise.resolve(null),
         q6Wire !== null
           ? queryPrimaryFallback(q6Wire, config.upstreams, upstreamOpts)
           : Promise.resolve(null),
@@ -560,10 +565,10 @@ async function resolveGoogleProxyHostname(
       const seen4 = new Set<string>();
       const seen6 = new Set<string>();
 
-      if (res4.ok && res4.classification === 'positive') {
+      if (res4 !== null && q4Wire !== null && res4.ok && res4.classification === 'positive') {
         filterValidIpBytes(res4.ips, 4, null, config.blockedCidrs, seen4, v4);
       }
-      if (res6 !== null && res6.ok && res6.classification === 'positive') {
+      if (res6 !== null && q6Wire !== null && res6.ok && res6.classification === 'positive') {
         filterValidIpBytes(res6.ips, 16, null, config.blockedCidrs, seen6, v6);
       }
 
@@ -572,13 +577,77 @@ async function resolveGoogleProxyHostname(
       }
 
       return {
-        value: { v4, v6: v4Only ? [] : v6, ttl: 600 },
+        value: {
+          v4: mode === 'v6' ? [] : v4,
+          v6: mode === 'v4' ? [] : v6,
+          ttl: 600,
+        },
         freshTtlMs: GOOGLE_FRESH_TTL_MS,
       };
     },
   });
 
   return cached ? { v4: cached.value.v4, v6: cached.value.v6 } : { v4: [], v6: [] };
+}
+
+function pushUniqueBytes(bytes: Uint8Array, seen: Set<string>, out: Uint8Array[]): void {
+  const key = bytesKey(bytes);
+  if (!seen.has(key)) {
+    seen.add(key);
+    out.push(bytes);
+  }
+}
+
+async function collectGoogleTargets(
+  targets: readonly string[],
+  mode: GoogleHostnameMode,
+  clientIP: string | null | undefined,
+  clientEcsOptOut: boolean,
+  config: WorkerConfig,
+  seen4: Set<string>,
+  v4: Uint8Array[],
+  seen6: Set<string>,
+  v6: Uint8Array[],
+  env?: Env,
+  execCtx?: ExecutionContext,
+): Promise<void> {
+  const allowV4 = mode !== 'v6';
+  const allowV6 = mode !== 'v4';
+
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i]!;
+    const literalBytes = ip.parseBytes(target);
+    if (literalBytes !== null) {
+      if (!matchCompiledBytes(literalBytes, config.blockedCidrs)) {
+        if (allowV4 && literalBytes.byteLength === 4) {
+          pushUniqueBytes(literalBytes, seen4, v4);
+        } else if (allowV6 && literalBytes.byteLength === 16) {
+          pushUniqueBytes(literalBytes, seen6, v6);
+        }
+      }
+      continue;
+    }
+
+    const resolved = await resolveGoogleProxyHostname(
+      target,
+      mode,
+      clientIP,
+      clientEcsOptOut,
+      config,
+      env,
+      execCtx,
+    );
+    if (allowV4) {
+      for (let j = 0; j < resolved.v4.length; j++) {
+        pushUniqueBytes(resolved.v4[j]!, seen4, v4);
+      }
+    }
+    if (allowV6) {
+      for (let j = 0; j < resolved.v6.length; j++) {
+        pushUniqueBytes(resolved.v6[j]!, seen6, v6);
+      }
+    }
+  }
 }
 
 async function resolveGoogleProxy(
@@ -602,55 +671,49 @@ async function resolveGoogleProxy(
   const seen4 = new Set<string>();
   const seen6 = new Set<string>();
 
-  for (let i = 0; i < rule.ips.length; i++) {
-    const target = rule.ips[i]!;
-    const literalBytes = ip.parseBytes(target);
-    if (literalBytes !== null) {
-      if (!matchCompiledBytes(literalBytes, config.blockedCidrs)) {
-        if (literalBytes.byteLength === 4) {
-          const key = bytesKey(literalBytes);
-          if (!seen4.has(key)) {
-            seen4.add(key);
-            v4.push(literalBytes);
-          }
-        } else if (!effectiveV4Only && literalBytes.byteLength === 16) {
-          const key = bytesKey(literalBytes);
-          if (!seen6.has(key)) {
-            seen6.add(key);
-            v6.push(literalBytes);
-          }
-        }
-      }
-      continue;
-    }
-
-    const resolved = await resolveGoogleProxyHostname(
-      target,
-      effectiveV4Only,
+  if (rule.v6Ips && rule.v6Ips.length > 0) {
+    await collectGoogleTargets(
+      rule.ips,
+      'v4',
       clientIP,
       clientEcsOptOut,
       config,
+      seen4,
+      v4,
+      seen6,
+      v6,
       env,
       execCtx,
     );
-    for (let j = 0; j < resolved.v4.length; j++) {
-      const b = resolved.v4[j]!;
-      const key = bytesKey(b);
-      if (!seen4.has(key)) {
-        seen4.add(key);
-        v4.push(b);
-      }
-    }
     if (!effectiveV4Only) {
-      for (let j = 0; j < resolved.v6.length; j++) {
-        const b = resolved.v6[j]!;
-        const key = bytesKey(b);
-        if (!seen6.has(key)) {
-          seen6.add(key);
-          v6.push(b);
-        }
-      }
+      await collectGoogleTargets(
+        rule.v6Ips,
+        'v6',
+        clientIP,
+        clientEcsOptOut,
+        config,
+        seen4,
+        v4,
+        seen6,
+        v6,
+        env,
+        execCtx,
+      );
     }
+  } else {
+    await collectGoogleTargets(
+      rule.ips,
+      effectiveV4Only ? 'v4' : 'both',
+      clientIP,
+      clientEcsOptOut,
+      config,
+      seen4,
+      v4,
+      seen6,
+      v6,
+      env,
+      execCtx,
+    );
   }
 
   if (v4.length === 0 && v6.length === 0) {
@@ -743,17 +806,49 @@ function pruneMandatoryHints(record: DnsRecord, keepV4Hint: boolean, keepV6Hint:
 }
 
 /**
+ * Synthesize a clean flattened ServiceMode `HTTPS(65)` record (`1 . alpn="h3,h2" ipv6hint=...`)
+ * without ECH or `ipv4hint`. Returns a clean empty `NOERROR` `HTTPS` wire when `v6Bytes` is empty.
+ */
+export function buildH3Ipv6HttpsWire(
+  clientWire: Uint8Array,
+  qname: string,
+  v6Bytes: readonly Uint8Array[],
+  ttl: number = 300,
+): Uint8Array {
+  const emptyWire = buildIpResponseWire(clientWire, TYPES.HTTPS, [], ttl, 0);
+  if (v6Bytes.length === 0) {
+    return emptyWire;
+  }
+  const v6Strings = v6Bytes.map(formatIpv6);
+  try {
+    const editor = edit(emptyWire);
+    editor.https(qname, {
+      priority: 1,
+      target: '.',
+      ttl,
+      alpn: ['h3', 'h2'],
+      ipv6Hint: v6Strings,
+    });
+    return editor.toResponseWire(clientWire) ?? emptyWire;
+  } catch {
+    return emptyWire;
+  }
+}
+
+/**
  * Synchronously apply an `AddressSet` across `A`, `AAAA`, and `HTTPS(65)` responses:
  * - `A`: flat `A` response with `addressSet.v4`.
  * - `AAAA`: flat `AAAA` response with `addressSet.v6` (empty `NOERROR` when `v6` is empty).
  * - `HTTPS(65)`: updates `ipv4hint`/`ipv6hint` on ServiceMode records, flattens CNAMEs to `qname`,
  *   prunes `mandatory` keys 4/6 when absent, or strips CNAME/AliasMode to clean empty `NOERROR`.
+ *   When `h3Ipv6OnlyHint` is true, synthesizes `1 . alpn="h3,h2" ipv6hint=<v6>` (or empty `NOERROR` if `v6` is empty).
  */
 export function applyAddressSetToResponse(
   responseWire: Uint8Array | null,
   clientReq: ParsedBinaryDohRequest,
   addressSet: AddressSet,
   preserveEmptyV6 = false,
+  h3Ipv6OnlyHint = false,
 ): Uint8Array {
   if (clientReq.qtype === TYPES.A) {
     return buildIpResponseWire(clientReq.query, TYPES.A, addressSet.v4, addressSet.ttl, 0);
@@ -765,6 +860,10 @@ export function applyAddressSetToResponse(
 
   if (clientReq.qtype !== TYPES.HTTPS) {
     return responseWire ?? buildIpResponseWire(clientReq.wire, clientReq.qtype, [], addressSet.ttl, 0);
+  }
+
+  if (h3Ipv6OnlyHint) {
+    return buildH3Ipv6HttpsWire(clientReq.wire, clientReq.qname, addressSet.v6, addressSet.ttl);
   }
 
   if (responseWire === null) {

@@ -7,6 +7,7 @@
 
 import {
   TYPES,
+  edit,
   ip,
   normalizeDomainName,
   reply,
@@ -25,7 +26,12 @@ import {
   prepareQuery,
 } from './edns.js';
 import { isLocalReservedDomain } from './entrance.js';
-import { applyAddressSetToResponse, resolveAddressSet } from './optimize.js';
+import {
+  applyAddressSetToResponse,
+  buildH3Ipv6HttpsWire,
+  extractValidRecordTtl,
+  resolveAddressSet,
+} from './optimize.js';
 import type {
   DnsFlowResult,
   Env,
@@ -40,8 +46,17 @@ import { queryPrimaryFallback, type PrimaryFallbackResult } from './upstream.js'
 const CLASSIFY_CACHE_NAMESPACE = 'classify';
 const CLASSIFY_TTL_MS = 60_000;
 
-type GoogleMode = 'relay' | 'direct';
-type ClassifiedKind = 'none' | 'cf' | 'cft' | 'vrc' | 'meta' | 'google-relay' | 'google-direct';
+type GoogleMode = 'ggc' | 'hybrid' | 'relay' | 'direct';
+type ClassifiedKind =
+  | 'none'
+  | 'cf'
+  | 'cft'
+  | 'vrc'
+  | 'meta'
+  | 'google-ggc'
+  | 'google-hybrid'
+  | 'google-relay'
+  | 'google-direct';
 
 /**
  * In-flight A-record classification promises keyed by `${qname}|ecs=${ecsKey}`.
@@ -50,18 +65,26 @@ type ClassifiedKind = 'none' | 'cf' | 'cft' | 'vrc' | 'meta' | 'google-relay' | 
  */
 const classificationInFlight = new Map<string, Promise<ClassifiedKind>>();
 
-function decodeClassifiedKind(kind: ClassifiedKind): { group: ServiceGroup; v4Only: boolean } {
+function decodeClassifiedKind(kind: ClassifiedKind): {
+  group: ServiceGroup;
+  v4Only: boolean;
+  googleMode: GoogleMode | null;
+} {
   switch (kind) {
+    case 'google-ggc':
+      return { group: 'google', v4Only: false, googleMode: 'ggc' };
+    case 'google-hybrid':
+      return { group: 'google', v4Only: false, googleMode: 'hybrid' };
     case 'google-relay':
-      return { group: 'google', v4Only: true };
+      return { group: 'google', v4Only: true, googleMode: 'relay' };
     case 'google-direct':
-      return { group: 'google', v4Only: false };
+      return { group: 'google', v4Only: false, googleMode: 'direct' };
     case 'meta':
     case 'cf':
     case 'cft':
     case 'vrc':
     case 'none':
-      return { group: kind, v4Only: false };
+      return { group: kind, v4Only: false, googleMode: null };
   }
 }
 
@@ -129,6 +152,7 @@ function matchSpecialDomain(
 ): {
   group: Exclude<ServiceGroup, 'none'>;
   v4Only: boolean;
+  googleMode?: GoogleMode | undefined;
   preferredDomain?: string | undefined;
   alpn?: readonly string[] | undefined;
 } | null {
@@ -139,6 +163,7 @@ function matchSpecialDomain(
         return {
           group: rule.group,
           v4Only: rule.v4Only,
+          googleMode: rule.googleMode,
           preferredDomain: rule.preferredDomain,
           alpn: rule.alpn,
         };
@@ -177,6 +202,8 @@ function classifyStage1(
   if (hasCnIp(bytesList)) {
     return 'none';
   }
+  if (googleMode === 'ggc') return 'google-ggc';
+  if (googleMode === 'hybrid') return 'google-hybrid';
   if (googleMode === 'relay') return 'google-relay';
   if (googleMode === 'direct') return 'google-direct';
   return classifyIpBytes(bytesList);
@@ -357,6 +384,124 @@ async function runFallbackAClassification(
   }
 }
 
+function alignPassthroughWire(
+  responseWire: Uint8Array,
+  clientReq: ParsedBinaryDohRequest,
+  rcode: number,
+): Uint8Array {
+  try {
+    const editor = edit(responseWire);
+    editor.message.id = clientReq.query.id;
+    const aligned = editor.toResponseWire(clientReq.wire);
+    if (aligned !== null) {
+      return aligned;
+    }
+  } catch {
+    // Fall back to empty rcode wire below if alignment fails.
+  }
+  return buildIpResponseWire(clientReq.wire, clientReq.qtype, [], 300, rcode);
+}
+
+/**
+ * Resolve YouTube GGC domains (`googlevideo.com`, `c.youtube.com`) over IPv6 + HTTP/3 (`h3`):
+ * - `A`: empty `NOERROR` (0 upstream queries) to avoid GFW-blackholed GGC IPv4s.
+ * - `AAAA` / `HTTPS`: upstream `AAAA` without ECS (`buildNoEcsQuery`) so CN ECS never steers
+ *   to domestic non-YouTube GGC edges, flattening CNAMEs onto `qname` and synthesizing `h3,h2` `ipv6hint`.
+ */
+async function resolveYoutubeGgcFlow(
+  clientReq: ParsedBinaryDohRequest,
+  config: WorkerConfig,
+  env?: Env,
+): Promise<DnsFlowResult> {
+  if (clientReq.qtype === TYPES.A) {
+    return {
+      wire: buildIpResponseWire(clientReq.wire, TYPES.A, [], 300, 0),
+      rcode: 0,
+      answerCount: 0,
+      syntheticTtl: 300,
+      stage: 'special',
+      group: 'google',
+      upstream: 'none',
+    };
+  }
+
+  const aaaaQueryWire = buildNoEcsQuery(clientReq.qname, TYPES.AAAA);
+  const res = await queryPrimaryFallback(aaaaQueryWire, config.upstreams, {
+    timeoutMs: config.upstreams.hardTimeoutMs,
+    primaryGraceMs: config.upstreams.primaryGraceMs,
+    blockedCidrs: config.blockedCidrs,
+    connectFn: env?.__DNS_CONNECT__,
+  });
+
+  if (!res.ok) {
+    return buildUpstreamFailureResult(clientReq, res.filtered);
+  }
+
+  if (res.rcode !== 0) {
+    if (clientReq.qtype === TYPES.AAAA) {
+      return {
+        wire: alignPassthroughWire(res.wire, clientReq, res.rcode),
+        rcode: res.rcode,
+        answerCount: res.answerCount,
+        stage: 'passthrough',
+        group: 'google',
+        upstream: res.upstream,
+      };
+    }
+    return {
+      wire: buildIpResponseWire(clientReq.wire, TYPES.HTTPS, [], 300, res.rcode),
+      rcode: res.rcode,
+      answerCount: 0,
+      syntheticTtl: 300,
+      stage: 'passthrough',
+      group: 'google',
+      upstream: res.upstream,
+    };
+  }
+
+  const v6Bytes: Uint8Array[] = [];
+  const seen6 = new Set<string>();
+  for (let i = 0; i < res.ips.length; i++) {
+    const item = res.ips[i]!;
+    if (item.rtype !== TYPES.AAAA || item.bytes.length !== 16) continue;
+    const bytes = Uint8Array.from(item.bytes);
+    if (matchCompiledBytes(bytes, config.blockedCidrs)) continue;
+    const key = bytesToHex(bytes);
+    if (!seen6.has(key)) {
+      seen6.add(key);
+      v6Bytes.push(bytes);
+    }
+  }
+
+  const ttl =
+    extractValidRecordTtl(res.wire, aaaaQueryWire, TYPES.AAAA, null, config.blockedCidrs) ?? 300;
+
+  if (clientReq.qtype === TYPES.AAAA) {
+    const wire = buildIpResponseWire(clientReq.query, TYPES.AAAA, v6Bytes, ttl, 0);
+    return {
+      wire,
+      rcode: 0,
+      answerCount: v6Bytes.length,
+      ...(v6Bytes.length === 0 ? { syntheticTtl: ttl } : {}),
+      stage: 'special',
+      group: 'google',
+      upstream: res.upstream,
+    };
+  }
+
+  const wire = buildH3Ipv6HttpsWire(clientReq.wire, clientReq.qname, v6Bytes, ttl);
+  const answerCount = safeHttpsAnswerCount(wire);
+  return {
+    wire,
+    rcode: 0,
+    answerCount,
+    ...(answerCount === 0 ? { syntheticTtl: ttl } : {}),
+    stage: 'special',
+    group: 'google',
+    upstream: res.upstream,
+  };
+}
+
 export async function resolveDohFlow(
   clientReq: ParsedBinaryDohRequest,
   clientIP: string | null | undefined,
@@ -434,6 +579,7 @@ export async function resolveDohFlow(
 
   let group: ServiceGroup = 'none';
   let v4Only = false;
+  let resolvedGoogleMode: GoogleMode | null = null;
   let preferredDomainOverride: string | undefined;
   let alpnOverride: readonly string[] | undefined;
   let isSpecial = false;
@@ -444,7 +590,12 @@ export async function resolveDohFlow(
   let upstreamChoice: UpstreamChoice = 'none';
 
   const googleMode: GoogleMode | null =
-    specialHit?.group === 'google' ? (specialHit.v4Only ? 'relay' : 'direct') : null;
+    specialHit?.group === 'google'
+      ? (specialHit.googleMode ?? (specialHit.v4Only ? 'relay' : 'direct'))
+      : null;
+  if (googleMode === 'ggc') {
+    return resolveYoutubeGgcFlow(clientReq, config, env);
+  }
   const classifyKey = computeClassifyKey(qname, clientIP, clientReq.clientEcsOptOut, config);
 
   // Step 1: Non-Google special domains (0 Stage-1 queries) or Stage-1 upstream query + classification
@@ -495,7 +646,7 @@ export async function resolveDohFlow(
               res.ips.map((item) => item.bytes),
               googleMode,
             );
-      ({ group, v4Only } = decodeClassifiedKind(resolvedKind));
+      ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(resolvedKind));
       writeCached({
         namespace: CLASSIFY_CACHE_NAMESPACE,
         key: classifyKey,
@@ -539,7 +690,7 @@ export async function resolveDohFlow(
         const detectedKind = classifyStage1(ipBytes, googleMode);
         if (detectedKind !== 'none') {
           await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
-          ({ group, v4Only } = decodeClassifiedKind(detectedKind));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(detectedKind));
         } else {
           const existing = await readCached<ClassifiedKind>({
             namespace: CLASSIFY_CACHE_NAMESPACE,
@@ -547,7 +698,7 @@ export async function resolveDohFlow(
             staleTtlMs: CLASSIFY_TTL_MS,
           });
           if (existing !== null) {
-            ({ group, v4Only } = decodeClassifiedKind(existing.value));
+            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(existing.value));
           }
         }
       }
@@ -567,12 +718,12 @@ export async function resolveDohFlow(
       }
 
       if (existing !== null) {
-        ({ group, v4Only } = decodeClassifiedKind(existing.value));
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(existing.value));
       } else {
         const pending = classificationInFlight.get(classifyKey);
         if (pending !== undefined) {
-          ({ group, v4Only } = decodeClassifiedKind(await pending));
-        } else if (googleMode === 'direct') {
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(await pending));
+        } else if (googleMode === 'direct' || googleMode === 'hybrid') {
           const fallbackA = await runFallbackAClassification(
             qname,
             classifyKey,
@@ -583,10 +734,11 @@ export async function resolveDohFlow(
             env,
             execCtx,
           );
-          ({ group, v4Only } = decodeClassifiedKind(fallbackA.kind));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(fallbackA.kind));
         } else if (googleMode === 'relay') {
           group = 'google';
           v4Only = true;
+          resolvedGoogleMode = 'relay';
         }
       }
     }
@@ -628,7 +780,7 @@ export async function resolveDohFlow(
       const detectedKind = classifyStage1([...ipv4Hints, ...ipv6Hints], googleMode);
       if (detectedKind !== 'none') {
         await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
-        ({ group, v4Only } = decodeClassifiedKind(detectedKind));
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(detectedKind));
         if (googleMode === null && ipv4Hints.length > 0 && ipv6Hints.length === 0) {
           v4Only = true;
         }
@@ -650,11 +802,11 @@ export async function resolveDohFlow(
       }
 
       if (cached !== null) {
-        ({ group, v4Only } = decodeClassifiedKind(cached.value));
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(cached.value));
       } else {
         const pending = classificationInFlight.get(classifyKey);
         if (pending !== undefined) {
-          ({ group, v4Only } = decodeClassifiedKind(await pending));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(await pending));
         } else {
           const fallbackA = await runFallbackAClassification(
             qname,
@@ -666,7 +818,7 @@ export async function resolveDohFlow(
             env,
             execCtx,
           );
-          ({ group, v4Only } = decodeClassifiedKind(fallbackA.kind));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(fallbackA.kind));
           if (fallbackA.ips.length > 0) {
             stage1Ips = fallbackA.ips;
           }
@@ -785,11 +937,13 @@ export async function resolveDohFlow(
       };
     }
 
+    const h3Ipv6OnlyHint = group === 'google' && resolvedGoogleMode === 'hybrid';
     const optimizedWire = applyAddressSetToResponse(
       group === 'google' ? null : workingWire,
       clientReq,
       addressSet,
       preserveGoogleAaaa,
+      h3Ipv6OnlyHint,
     );
     const answerCount =
       qtype === TYPES.A

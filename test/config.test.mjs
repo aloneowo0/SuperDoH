@@ -9,6 +9,8 @@ import esbuild from 'esbuild';
 
 import {
   VERCEL_CIDRS,
+  YOUTUBE_GGC_DOMAINS,
+  YOUTUBE_HYBRID_DOMAINS,
   compileCidrIntervals,
   extractCealingGoogleRules,
   fetchRemoteText,
@@ -203,7 +205,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.deepEqual(minimalMod.CN_CIDRS.v6, []);
   });
 
-  it('extractCealingGoogleRules separates SNI-blocked relay rules (v4Only=true) ahead of SNI-unblocked GFE direct rules (v4Only=false)', () => {
+  it('extractCealingGoogleRules separates YouTube hybrid H3 rule (top), SNI-blocked relay rules (v4Only=true), and SNI-unblocked GFE direct rules (v4Only=false) while excluding GGC domains', () => {
     assert.deepEqual(extractCealingGoogleRules(null), []);
     assert.deepEqual(extractCealingGoogleRules('not-an-array'), []);
 
@@ -211,30 +213,40 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
       [['*example.org'], 'ex.org', '192.0.2.1'],
       [['*google.com'], 'g.cn', '[2001:db8::1]'],
       [['*google.com'], 'g.cn', ''],
-      [['#*google*', '*google.com#$', '^excluded.google.com', '*youtube.com', '*.ggpht.com'], 'g.cn', '142.250.4.100'],
+      [
+        ['#*google*', '*google.com#$', '^excluded.google.com', '*youtube.com', '*googlevideo.com', '*c.youtube.com', '*.ggpht.com'],
+        'g.cn',
+        '142.250.4.100',
+      ],
       [['*gstatic.com', '*youtube.com'], 'g.cn', '142.250.4.100'],
-      [['*gemini.google.com'], '', '47.102.115.14'],
+      [['*gemini.google.com', '*googlevideo.com'], '', '47.102.115.14'],
     ]);
 
-    assert.equal(rules.length, 2);
+    assert.equal(rules.length, 3);
 
-    // Rule 0 MUST be the v4Only relay rule so exact/blocked subdomains win before broader GFE suffixes
-    const relayRule = rules[0];
+    // Rule 0 MUST be the YouTube hybrid H3 rule (v4 -> relay, v6 -> google.spacetime.cc.cd)
+    const hybridRule = rules[0];
+    assert.deepEqual(hybridRule.domains, [...YOUTUBE_HYBRID_DOMAINS]);
+    assert.deepEqual(hybridRule.ips, ['47.102.115.14']);
+    assert.deepEqual(hybridRule.v6Ips, ['google.spacetime.cc.cd']);
+    assert.equal(hybridRule.v4Only, false);
+    assert.equal(hybridRule.h3Ipv6OnlyHint, true);
+
+    // Rule 1 MUST be the v4Only relay rule without YouTube hybrid or GGC domains
+    const relayRule = rules[1];
     assert.deepEqual(relayRule.ips, ['47.102.115.14']);
     assert.equal(relayRule.v4Only, true);
     assert.ok(relayRule.domains.includes('gemini.google.com'));
     assert.ok(relayRule.domains.includes('=google.com'));
     assert.ok(relayRule.domains.includes('=google.com.hk'));
     assert.ok(relayRule.domains.includes('www.google.com'));
-    assert.ok(relayRule.domains.includes('youtube.com'));
-    assert.ok(relayRule.domains.includes('youtubei.googleapis.com'));
-    assert.ok(relayRule.domains.includes('i.ytimg.com'));
-    assert.ok(relayRule.domains.includes('yt3.ggpht.com'));
-    assert.ok(relayRule.domains.includes('googlevideo.com'));
+    for (const ytDomain of [...YOUTUBE_GGC_DOMAINS, ...YOUTUBE_HYBRID_DOMAINS]) {
+      assert.ok(!relayRule.domains.includes(ytDomain), `relayRule must exclude ${ytDomain}`);
+    }
     assert.equal(new Set(relayRule.domains).size, relayRule.domains.length);
 
-    // Rule 1 MUST be the dual-stack direct GFE rule without bare 'google' TLD or SNI-blocked suffixes
-    const gcnRule = rules[1];
+    // Rule 2 MUST be the dual-stack direct GFE rule without bare 'google' TLD, relay, hybrid, or GGC domains
+    const gcnRule = rules[2];
     assert.deepEqual(gcnRule.ips, ['142.250.4.100']);
     assert.equal(gcnRule.v4Only, false);
     assert.ok(!gcnRule.domains.includes('google'), 'Bare TLD token google must be stripped');
@@ -245,25 +257,39 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.ok(gcnRule.domains.includes('googleusercontent.com'));
     assert.ok(gcnRule.domains.includes('ytimg.com'));
     assert.ok(gcnRule.domains.includes('ggpht.com'));
-    assert.ok(!gcnRule.domains.includes('youtube.com'));
-    assert.ok(!gcnRule.domains.includes('googlevideo.com'));
+    for (const ytDomain of [...YOUTUBE_GGC_DOMAINS, ...YOUTUBE_HYBRID_DOMAINS]) {
+      assert.ok(!gcnRule.domains.includes(ytDomain), `gcnRule must exclude ${ytDomain}`);
+    }
     assert.ok(!gcnRule.domains.some((d) => d.includes('^excluded')));
     assert.equal(new Set(gcnRule.domains).size, gcnRule.domains.length);
   });
 
-  it('generateGoogleProxyTs emits valid TypeScript using GOOGLE_RELAY_DOMAINS, GOOGLE_DIRECT_DOMAINS, GoogleProxyRule, and deduplicated GOOGLE_MATCH_DOMAINS', () => {
+  it('generateGoogleProxyTs emits valid TypeScript using YOUTUBE_GGC_DOMAINS, YOUTUBE_HYBRID_DOMAINS, GOOGLE_RELAY_DOMAINS, GOOGLE_DIRECT_DOMAINS, GoogleProxyRule, and deduplicated GOOGLE_MATCH_DOMAINS', () => {
     const ts = generateGoogleProxyTs([
-      { domains: ['gemini.google.com', '=google.com', 'youtube.com'], ips: ['47.102.115.14'], v4Only: true },
+      {
+        domains: ['youtube.com', 'i.ytimg.com'],
+        ips: ['47.102.115.14'],
+        v6Ips: ['google.spacetime.cc.cd'],
+        v4Only: false,
+        h3Ipv6OnlyHint: true,
+      },
+      { domains: ['gemini.google.com', '=google.com'], ips: ['47.102.115.14'], v4Only: true },
       { domains: ['google.com', 'gstatic.com'], ips: ['google.spacetime.cc.cd'], v4Only: false },
     ]);
 
     assert.match(ts, /import type \{ GoogleProxyRule \} from '\.\.\/types\.js';/);
+    assert.match(ts, /export const YOUTUBE_GGC_DOMAINS: readonly string\[\] =/);
+    assert.match(ts, /export const YOUTUBE_HYBRID_DOMAINS: readonly string\[\] =/);
     assert.match(ts, /export const GOOGLE_RELAY_DOMAINS: readonly string\[\] =/);
     assert.match(ts, /export const GOOGLE_DIRECT_DOMAINS: readonly string\[\] =/);
     assert.match(ts, /export const GOOGLE_PROXY_RULES: readonly GoogleProxyRule\[\] =/);
     assert.match(ts, /export const GOOGLE_MATCH_DOMAINS: readonly string\[\] =/);
+    assert.match(ts, /v6Ips: \['google\.spacetime\.cc\.cd'\]/);
+    assert.match(ts, /h3Ipv6OnlyHint: true/);
 
     const transformed = esbuild.transformSync(ts, { loader: 'ts', format: 'esm' });
+    assert.match(transformed.code, /YOUTUBE_GGC_DOMAINS/);
+    assert.match(transformed.code, /YOUTUBE_HYBRID_DOMAINS/);
     assert.match(transformed.code, /GOOGLE_RELAY_DOMAINS/);
     assert.match(transformed.code, /GOOGLE_DIRECT_DOMAINS/);
     assert.match(transformed.code, /GOOGLE_PROXY_RULES/);
@@ -575,13 +601,47 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
     assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === false);
 
+    const ytGgcIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('googlevideo.com'));
+    const ytHybridIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('youtube.com'));
     const googleRelayIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('www.google.com'));
     const googleDirectIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('google.com'));
-    assert.ok(googleRelayIdx >= 0 && googleDirectIdx > googleRelayIdx, 'Google relay rule must precede direct GFE rule');
+    assert.ok(
+      ytGgcIdx >= 0 && ytHybridIdx > ytGgcIdx && googleRelayIdx > ytHybridIdx && googleDirectIdx > googleRelayIdx,
+      'Special rules must be ordered: YOUTUBE_GGC_DOMAINS -> YOUTUBE_HYBRID_DOMAINS -> GOOGLE_RELAY_DOMAINS -> GOOGLE_DIRECT_DOMAINS',
+    );
+    assert.equal(cfg.specialDomains[ytGgcIdx].group, 'google');
+    assert.equal(cfg.specialDomains[ytGgcIdx].googleMode, 'ggc');
+    assert.equal(cfg.specialDomains[ytHybridIdx].group, 'google');
+    assert.equal(cfg.specialDomains[ytHybridIdx].v4Only, false);
+    assert.equal(cfg.specialDomains[ytHybridIdx].googleMode, 'hybrid');
     assert.equal(cfg.specialDomains[googleRelayIdx].group, 'google');
     assert.equal(cfg.specialDomains[googleRelayIdx].v4Only, true);
     assert.equal(cfg.specialDomains[googleDirectIdx].group, 'google');
     assert.equal(cfg.specialDomains[googleDirectIdx].v4Only, false);
+
+    assert.deepEqual(googleMod.YOUTUBE_GGC_DOMAINS, ['googlevideo.com', 'c.youtube.com']);
+    assert.deepEqual(googleMod.YOUTUBE_HYBRID_DOMAINS, [
+      'youtube.com',
+      'youtube.com.hk',
+      'youtube.com.tw',
+      'youtube-nocookie.com',
+      'youtubei.googleapis.com',
+      'i.ytimg.com',
+      'ytimg.l.google.com',
+      'yt3.ggpht.com',
+    ]);
+    for (const ggcDomain of googleMod.YOUTUBE_GGC_DOMAINS) {
+      assert.ok(!googleMod.GOOGLE_RELAY_DOMAINS.includes(ggcDomain));
+      assert.ok(!googleMod.GOOGLE_DIRECT_DOMAINS.includes(ggcDomain));
+      assert.ok(!googleMod.GOOGLE_MATCH_DOMAINS.includes(ggcDomain));
+    }
+    assert.deepEqual(googleMod.GOOGLE_PROXY_RULES[0], {
+      domains: [...googleMod.YOUTUBE_HYBRID_DOMAINS],
+      ips: ['47.102.115.14'],
+      v6Ips: ['google.spacetime.cc.cd'],
+      v4Only: false,
+      h3Ipv6OnlyHint: true,
+    });
 
     assert.deepEqual(cfg.metaEcsGroups, [
       { label: 'us-lax', subnet: '64.71.128.0', v4: false, v6: true },

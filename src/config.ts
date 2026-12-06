@@ -2,7 +2,12 @@
  * Pure static TypeScript Worker configuration and CN pipeline routing rules.
  */
 
-import { GOOGLE_DIRECT_DOMAINS, GOOGLE_RELAY_DOMAINS } from './data/google-proxy.js';
+import {
+  GOOGLE_DIRECT_DOMAINS,
+  GOOGLE_RELAY_DOMAINS,
+  YOUTUBE_GGC_DOMAINS,
+  YOUTUBE_HYBRID_DOMAINS,
+} from './data/google-proxy.js';
 import type {
   CompiledCidrs,
   MetaEcsGroup,
@@ -95,11 +100,46 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
   },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
   { domains: META_DOMAINS, group: 'meta', v4Only: false },
+  ...(YOUTUBE_GGC_DOMAINS.length > 0
+    ? [
+        {
+          domains: YOUTUBE_GGC_DOMAINS,
+          group: 'google' as const,
+          v4Only: false,
+          googleMode: 'ggc' as const,
+        },
+      ]
+    : []),
+  ...(YOUTUBE_HYBRID_DOMAINS.length > 0
+    ? [
+        {
+          domains: YOUTUBE_HYBRID_DOMAINS,
+          group: 'google' as const,
+          v4Only: false,
+          googleMode: 'hybrid' as const,
+          alpn: ['h3', 'h2'],
+        },
+      ]
+    : []),
   ...(GOOGLE_RELAY_DOMAINS.length > 0
-    ? [{ domains: GOOGLE_RELAY_DOMAINS, group: 'google' as const, v4Only: true }]
+    ? [
+        {
+          domains: GOOGLE_RELAY_DOMAINS,
+          group: 'google' as const,
+          v4Only: true,
+          googleMode: 'relay' as const,
+        },
+      ]
     : []),
   ...(GOOGLE_DIRECT_DOMAINS.length > 0
-    ? [{ domains: GOOGLE_DIRECT_DOMAINS, group: 'google' as const, v4Only: false }]
+    ? [
+        {
+          domains: GOOGLE_DIRECT_DOMAINS,
+          group: 'google' as const,
+          v4Only: false,
+          googleMode: 'direct' as const,
+        },
+      ]
     : []),
 ];
 

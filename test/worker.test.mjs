@@ -2472,8 +2472,68 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
             );
           }
         }
-        if (q.name === 'rr1---sn-j5o76n7l.googlevideo.com' && q.rtype === dns.TYPES.A) {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['58.63.233.66'], 180)));
+        // Domestic CN_CIDRS YouTube edge passthrough check
+        if (q.name === 'cn-edge.youtube.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['180.163.151.161'], 222)));
+        }
+
+        // YouTube GGC domains (googlevideo.com, c.youtube.com): must query AAAA WITHOUT ECS
+        if (
+          q.name === 'rr4---sn-oguelnze.googlevideo.com' ||
+          q.name === 'rr3---sn-oguesndl.c.youtube.com'
+        ) {
+          assert.equal(q.rtype, dns.TYPES.AAAA, `${q.name} must only query upstream AAAA`);
+          assert.equal(dns.edns.ecs.get(qMsg), null, `${q.name} must query upstream WITHOUT ECS`);
+          if (q.name === 'rr4---sn-oguelnze.googlevideo.com') {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, [
+                {
+                  name: q.name,
+                  rtype: dns.TYPES.CNAME,
+                  class: 1,
+                  ttl: 180,
+                  rdata: { Cname: { cname: 'rr4.sn-oguelnze.googlevideo.com' } },
+                },
+                ...makeAaaaRecords('rr4.sn-oguelnze.googlevideo.com', ['2404:6800:4004:29::9'], 180),
+              ]),
+            );
+          }
+          return dnsWireResponse(
+            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4004:29::9'], 180)),
+          );
+        }
+
+        // Overseas YOUTUBE_HYBRID_DOMAINS (A -> 47.102.115.14, AAAA -> spacetime v6, HTTPS -> h3/h2 ipv6hint)
+        if (
+          [
+            'www.youtube.com',
+            'youtube.com.hk',
+            'youtube.com.tw',
+            'youtube-nocookie.com',
+            'youtubei.googleapis.com',
+            'i.ytimg.com',
+            'ytimg.l.google.com',
+            'yt3.ggpht.com',
+          ].includes(q.name)
+        ) {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.80.14'], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4008:c13::8a'], 300)),
+            );
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            if (q.name === 'www.youtube.com') {
+              const rec = makeServiceHttpsRecord(q.name, {
+                alpn: ['h3', 'h2'],
+                ipv4hint: ['142.250.80.14'],
+              });
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+            }
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
         }
 
         // Overseas GOOGLE_RELAY_DOMAINS (SNI-blocked / AI geo-locked)
@@ -2483,11 +2543,6 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
             'www.google.com',
             'google.com',
             'google.com.hk',
-            'www.youtube.com',
-            'youtubei.googleapis.com',
-            'i.ytimg.com',
-            'yt3.ggpht.com',
-            'rr1---sn-ni5f-tfbl.googlevideo.com',
           ].includes(q.name)
         ) {
           if (q.rtype === dns.TYPES.A) {
@@ -2648,14 +2703,105 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.deepEqual(fontsAaaaMsg.answers.map((a) => a.rdata.Aaaa.addr), ['240e:983:1a04:7::1002']);
       assert.equal(fontsAaaaMsg.answers[0].ttl, 240);
 
-      const cnGgcA = await postDohWire(
-        mf,
-        dns.query('rr1---sn-j5o76n7l.googlevideo.com', 'A', { id: 0x5109 }),
-        { cf: { country: 'CN' } },
-      );
-      const cnGgcAMsg = dns.parse(new Uint8Array(await cnGgcA.arrayBuffer()));
-      assert.deepEqual(cnGgcAMsg.answers.map((a) => a.rdata.A.addr), ['58.63.233.66']);
-      assert.equal(cnGgcAMsg.answers[0].ttl, 180);
+      // YouTube Hybrid (Overseas GFE -> A = 47.102.115.14, AAAA = spacetime v6, HTTPS = h3/h2 + ipv6hint only)
+      const cnYtEdgeA = await postDohWire(mf, dns.query('cn-edge.youtube.com', 'A', { id: 0x5109 }), {
+        cf: { country: 'CN' },
+      });
+      const cnYtEdgeAMsg = dns.parse(new Uint8Array(await cnYtEdgeA.arrayBuffer()));
+      assert.deepEqual(cnYtEdgeAMsg.answers.map((a) => a.rdata.A.addr), ['180.163.151.161']);
+      assert.equal(cnYtEdgeAMsg.answers[0].ttl, 222);
+
+      for (const hybridDomain of [
+        'www.youtube.com',
+        'youtube.com.hk',
+        'youtube.com.tw',
+        'youtube-nocookie.com',
+        'youtubei.googleapis.com',
+        'i.ytimg.com',
+        'ytimg.l.google.com',
+        'yt3.ggpht.com',
+      ]) {
+        const hybA = await postDohWire(mf, dns.query(hybridDomain, 'A', { id: 0x5130 }), {
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await hybA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+          ['47.102.115.14'],
+          `${hybridDomain} A must resolve to IPv4 relay fallback 47.102.115.14`,
+        );
+
+        const hybAaaa = await postDohWire(mf, dns.query(hybridDomain, 'AAAA', { id: 0x5131 }), {
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await hybAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+          ['2a00:1450:4010:c0a::b5'],
+          `${hybridDomain} AAAA must resolve to google.spacetime.cc.cd IPv6`,
+        );
+
+        const hybHttps = await postDohWire(mf, dns.query(hybridDomain, 'HTTPS', { id: 0x5132 }), {
+          cf: { country: 'CN' },
+        });
+        const hybHttpsWire = new Uint8Array(await hybHttps.arrayBuffer());
+        const hybSummary = ech.inspectHttps(hybHttpsWire);
+        assert.equal(hybSummary.serviceModeCount, 1, `${hybridDomain} HTTPS must synthesize 1 ServiceMode record`);
+        assert.deepEqual(hybSummary.alpn, ['h3', 'h2']);
+        assert.deepEqual(
+          hybSummary.ipv6Hints.map((b) => Array.from(b)),
+          [Array.from(dns.ip.parseBytes('2a00:1450:4010:c0a::b5'))],
+        );
+        assert.deepEqual(hybSummary.ipv4Hints, [], `${hybridDomain} HTTPS must omit ipv4hint`);
+        assert.deepEqual(hybSummary.echConfigs, [], `${hybridDomain} HTTPS must omit echConfigs`);
+        const hybHttpsMsg = dns.parse(hybHttpsWire);
+        assert.deepEqual(
+          dns.svcb.getParam(hybHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT),
+          ['2a00:1450:4010:c0a::b5'],
+        );
+      }
+
+      // YouTube GGC (googlevideo.com, c.youtube.com -> empty A, no-ECS flattened AAAA, h3/h2 ipv6hint HTTPS)
+      for (const ggcDomain of [
+        'rr4---sn-oguelnze.googlevideo.com',
+        'rr3---sn-oguesndl.c.youtube.com',
+      ]) {
+        const ggcA = await postDohWire(mf, dns.query(ggcDomain, 'A', { id: 0x5133 }), {
+          cf: { country: 'CN' },
+        });
+        const ggcAMsg = dns.parse(new Uint8Array(await ggcA.arrayBuffer()));
+        assert.equal(ggcAMsg.rcode, 0);
+        assert.equal(ggcAMsg.answers.length, 0, `${ggcDomain} A must return flat empty NOERROR`);
+
+        const ggcAaaa = await postDohWire(mf, dns.query(ggcDomain, 'AAAA', { id: 0x5134 }), {
+          cf: { country: 'CN' },
+        });
+        const ggcAaaaMsg = dns.parse(new Uint8Array(await ggcAaaa.arrayBuffer()));
+        assert.equal(ggcAaaaMsg.rcode, 0);
+        assert.deepEqual(
+          ggcAaaaMsg.answers.map((a) => ({ name: a.name, rtype: a.rtype, addr: a.rdata.Aaaa.addr })),
+          [{ name: ggcDomain, rtype: dns.TYPES.AAAA, addr: '2404:6800:4004:29::9' }],
+          `${ggcDomain} AAAA must flatten CNAMEs and return no-ECS IPv6`,
+        );
+
+        const ggcHttps = await postDohWire(mf, dns.query(ggcDomain, 'HTTPS', { id: 0x5135 }), {
+          cf: { country: 'CN' },
+        });
+        const ggcHttpsWire = new Uint8Array(await ggcHttps.arrayBuffer());
+        const ggcSummary = ech.inspectHttps(ggcHttpsWire);
+        assert.equal(ggcSummary.serviceModeCount, 1);
+        assert.deepEqual(ggcSummary.alpn, ['h3', 'h2']);
+        assert.deepEqual(
+          ggcSummary.ipv6Hints.map((b) => Array.from(b)),
+          [Array.from(dns.ip.parseBytes('2404:6800:4004:29::9'))],
+        );
+        assert.deepEqual(ggcSummary.ipv4Hints, []);
+        assert.deepEqual(ggcSummary.echConfigs, []);
+        const ggcHttpsMsg = dns.parse(ggcHttpsWire);
+        assert.equal(ggcHttpsMsg.answers[0].name, ggcDomain);
+        assert.deepEqual(
+          dns.svcb.getParam(ggcHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT),
+          ['2404:6800:4004:29::9'],
+        );
+      }
 
       // Google Tier 1 (Overseas SNI-blocked & AI geo-locked -> 47.102.115.14, v4Only=true -> empty NOERROR on AAAA!)
       for (const relayDomain of [
@@ -2663,11 +2809,6 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         'www.google.com',
         'google.com',
         'google.com.hk',
-        'www.youtube.com',
-        'youtubei.googleapis.com',
-        'i.ytimg.com',
-        'yt3.ggpht.com',
-        'rr1---sn-ni5f-tfbl.googlevideo.com',
       ]) {
         const relA = await postDohWire(mf, dns.query(relayDomain, 'A', { id: 0x5110 }), {
           cf: { country: 'CN' },

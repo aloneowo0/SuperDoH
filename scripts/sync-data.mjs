@@ -293,7 +293,32 @@ ${blocks.join('\n\n')}
 }
 
 /**
- * Empirically verified Google & YouTube domains whose TLS SNI is reset by GFW (`ECONNRESET`
+ * YouTube GGC media cache domains resolved strictly over IPv6 + HTTP/3 (`h3`) without ECS
+ * (returning empty `A` so browsers never hit GFW-blackholed overseas GGC IPv4s or broken CN caches).
+ */
+export const YOUTUBE_GGC_DOMAINS = Object.freeze([
+  'googlevideo.com',
+  'c.youtube.com',
+]);
+
+/**
+ * YouTube web, API, thumbnail, and avatar GFE domains supporting hybrid dual-stack routing:
+ * `A` -> IPv4 relay (`47.102.115.14`), `AAAA` -> clean GFE IPv6 (`google.spacetime.cc.cd`),
+ * and `HTTPS(65)` -> `1 . alpn="h3,h2" ipv6hint=<v6>` (no `ipv4hint`).
+ */
+export const YOUTUBE_HYBRID_DOMAINS = Object.freeze([
+  'youtube.com',
+  'youtube.com.hk',
+  'youtube.com.tw',
+  'youtube-nocookie.com',
+  'youtubei.googleapis.com',
+  'i.ytimg.com',
+  'ytimg.l.google.com',
+  'yt3.ggpht.com',
+]);
+
+/**
+ * Empirically verified Google domains whose TLS SNI is reset by GFW (`ECONNRESET`
  * on both IPv4 & IPv6) or geo-restricted on CN client IPs — routed to the IPv4 relay (`v4Only: true`)
  * so they neither fail Happy Eyeballs over IPv6 nor trigger GFW residual IP blackholing on GFE IPs.
  * Prefix `=` denotes exact-only match (leaving subdomains to `GOOGLE_DIRECT_SUPPLEMENTS`).
@@ -319,7 +344,6 @@ export const GOOGLE_RELAY_SUPPLEMENTS = Object.freeze([
   'play.google.com',
   'scholar.l.google.com',
   'pki-goog.l.google.com',
-  'ytimg.l.google.com',
 
   // SNI-blocked foreign Search & Scholar ccTLDs
   'google.co.jp',
@@ -341,16 +365,6 @@ export const GOOGLE_RELAY_SUPPLEMENTS = Object.freeze([
   'google.co.id',
   'scholar.google.com.tw',
   'scholar.google.co.jp',
-
-  // SNI-blocked YouTube & Video streaming domains
-  'youtube.com',
-  'youtube.com.hk',
-  'youtube.com.tw',
-  'youtube-nocookie.com',
-  'youtubei.googleapis.com',
-  'i.ytimg.com',
-  'yt3.ggpht.com',
-  'googlevideo.com',
 
   // SNI-blocked other Google platforms
   'dns.google',
@@ -466,10 +480,21 @@ export const GOOGLE_DIRECT_SUPPLEMENTS = Object.freeze([
   'googleadservices.com',
 ]);
 
+function isExcludedYoutubeDomain(pattern) {
+  const clean = pattern.startsWith('=') ? pattern.slice(1) : pattern;
+  for (const d of YOUTUBE_GGC_DOMAINS) {
+    if (clean === d || clean.endsWith(`.${d}`)) return true;
+  }
+  for (const d of YOUTUBE_HYBRID_DOMAINS) {
+    if (clean === d || clean.endsWith(`.${d}`)) return true;
+  }
+  return false;
+}
+
 /**
  * Extract and merge Google / YouTube proxy rules from Cealing-Host JSON data.
  * @param {unknown} data
- * @returns {Array<{ domains: string[], ips: string[], v4Only: boolean }>}
+ * @returns {Array<{ domains: string[], ips: string[], v6Ips?: string[] | undefined, v4Only: boolean, h3Ipv6OnlyHint?: boolean | undefined }>}
  */
 export function extractCealingGoogleRules(data) {
   if (!Array.isArray(data)) return [];
@@ -540,7 +565,9 @@ export function extractCealingGoogleRules(data) {
 
   const relayEntry = merged.find((entry) => entry.sni !== 'g.cn');
   if (relayEntry) {
-    relayEntry.match = relayEntry.match.concat(GOOGLE_RELAY_SUPPLEMENTS);
+    relayEntry.match = relayEntry.match
+      .filter((d) => !isExcludedYoutubeDomain(d))
+      .concat(GOOGLE_RELAY_SUPPLEMENTS);
   }
 
   const relaySuffixExclude = new Set(
@@ -551,9 +578,13 @@ export function extractCealingGoogleRules(data) {
 
   for (const entry of merged) {
     if (entry.sni === 'g.cn') {
-      const filtered = entry.match.filter((d) => !relaySuffixExclude.has(d));
+      const filtered = entry.match.filter(
+        (d) => !relaySuffixExclude.has(d) && !isExcludedYoutubeDomain(d),
+      );
       entry.match = filtered.concat(
-        GOOGLE_DIRECT_SUPPLEMENTS.filter((d) => !relaySuffixExclude.has(d)),
+        GOOGLE_DIRECT_SUPPLEMENTS.filter(
+          (d) => !relaySuffixExclude.has(d) && !isExcludedYoutubeDomain(d),
+        ),
       );
       break;
     }
@@ -567,6 +598,18 @@ export function extractCealingGoogleRules(data) {
 
   // Relay (`v4Only: true`) rules MUST precede broader direct GFE (`v4Only: false`) suffix rules.
   rules.sort((a, b) => Number(b.v4Only) - Number(a.v4Only));
+
+  // YouTube hybrid dual-stack H3 rule sits at the TOP of GOOGLE_PROXY_RULES ahead of relay/direct rules.
+  if (relayEntry) {
+    rules.unshift({
+      domains: [...YOUTUBE_HYBRID_DOMAINS],
+      ips: [...relayEntry.ips],
+      v6Ips: ['google.spacetime.cc.cd'],
+      v4Only: false,
+      h3Ipv6OnlyHint: true,
+    });
+  }
+
   return rules;
 }
 
@@ -584,7 +627,7 @@ function formatDomainArrayLines(domains, indent = '  ') {
 
 /**
  * Generate `src/data/google-proxy.ts` source code from extracted Google proxy rules.
- * @param {readonly { domains: readonly string[], ips: readonly string[], v4Only?: boolean | undefined }[]} rules
+ * @param {readonly { domains: readonly string[], ips: readonly string[], v6Ips?: readonly string[] | undefined, v4Only?: boolean | undefined, h3Ipv6OnlyHint?: boolean | undefined }[]} rules
  * @returns {string}
  */
 export function generateGoogleProxyTs(rules) {
@@ -596,14 +639,16 @@ export function generateGoogleProxyTs(rules) {
   const seenDomains = new Set();
 
   for (const rule of rules) {
-    const isRelay = rule.v4Only === true;
+    const isHybrid =
+      rule.h3Ipv6OnlyHint === true || (Array.isArray(rule.v6Ips) && rule.v6Ips.length > 0);
+    const isRelay = !isHybrid && rule.v4Only === true;
     for (const d of rule.domains) {
       if (isRelay) {
         if (!seenRelay.has(d)) {
           seenRelay.add(d);
           relayDomains.push(d);
         }
-      } else if (!seenDirect.has(d)) {
+      } else if (!isHybrid && !seenDirect.has(d)) {
         seenDirect.add(d);
         directDomains.push(d);
       }
@@ -617,11 +662,27 @@ export function generateGoogleProxyTs(rules) {
   const ruleBlocks = rules.map((rule) => {
     const domainsStr = rule.domains.map(formatTsString).join(', ');
     const ipsStr = rule.ips.map(formatTsString).join(', ');
+    const v6IpsField =
+      Array.isArray(rule.v6Ips) && rule.v6Ips.length > 0
+        ? `\n    v6Ips: [${rule.v6Ips.map(formatTsString).join(', ')}],`
+        : '';
     const v4OnlyField =
       typeof rule.v4Only === 'boolean' ? `\n    v4Only: ${rule.v4Only},` : '';
-    return `  {\n    domains: [${domainsStr}],\n    ips: [${ipsStr}],${v4OnlyField}\n  },`;
+    const h3HintField =
+      typeof rule.h3Ipv6OnlyHint === 'boolean'
+        ? `\n    h3Ipv6OnlyHint: ${rule.h3Ipv6OnlyHint},`
+        : '';
+    return `  {\n    domains: [${domainsStr}],\n    ips: [${ipsStr}],${v6IpsField}${v4OnlyField}${h3HintField}\n  },`;
   });
 
+  const ggcBlock =
+    YOUTUBE_GGC_DOMAINS.length > 0
+      ? `[\n${formatDomainArrayLines(YOUTUBE_GGC_DOMAINS)}\n]`
+      : '[]';
+  const hybridBlock =
+    YOUTUBE_HYBRID_DOMAINS.length > 0
+      ? `[\n${formatDomainArrayLines(YOUTUBE_HYBRID_DOMAINS)}\n]`
+      : '[]';
   const relayBlock =
     relayDomains.length > 0
       ? `[\n${formatDomainArrayLines(relayDomains)}\n]`
@@ -641,6 +702,10 @@ export function generateGoogleProxyTs(rules) {
  */
 
 import type { GoogleProxyRule } from '../types.js';
+
+export const YOUTUBE_GGC_DOMAINS: readonly string[] = ${ggcBlock};
+
+export const YOUTUBE_HYBRID_DOMAINS: readonly string[] = ${hybridBlock};
 
 export const GOOGLE_RELAY_DOMAINS: readonly string[] = ${relayBlock};
 
