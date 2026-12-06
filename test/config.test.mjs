@@ -644,8 +644,10 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     });
 
     assert.deepEqual(cfg.metaEcsGroups, [
-      { label: 'us-lax', subnet: '64.71.128.0', v4: true, v6: true },
       { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
+      { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: false },
+      { label: 'us-sjc', subnet: '208.67.222.0', v4: true, v6: true },
+      { label: 'de-fra', subnet: '80.150.6.0', v4: true, v6: false },
     ]);
 
     assert.deepEqual(cfg.preferredDomains, {
