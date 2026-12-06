@@ -2,7 +2,7 @@
  * Pure static TypeScript Worker configuration and CN pipeline routing rules.
  */
 
-import { GOOGLE_MATCH_DOMAINS } from './data/google-proxy.js';
+import { GOOGLE_DIRECT_DOMAINS, GOOGLE_RELAY_DOMAINS } from './data/google-proxy.js';
 import type {
   CompiledCidrs,
   MetaEcsGroup,
@@ -83,7 +83,12 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
   { domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'], group: 'cf', v4Only: true },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true },
   { domains: META_DOMAINS, group: 'meta', v4Only: true },
-  { domains: GOOGLE_MATCH_DOMAINS, group: 'google', v4Only: false },
+  ...(GOOGLE_RELAY_DOMAINS.length > 0
+    ? [{ domains: GOOGLE_RELAY_DOMAINS, group: 'google' as const, v4Only: true }]
+    : []),
+  ...(GOOGLE_DIRECT_DOMAINS.length > 0
+    ? [{ domains: GOOGLE_DIRECT_DOMAINS, group: 'google' as const, v4Only: false }]
+    : []),
 ];
 
 export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [

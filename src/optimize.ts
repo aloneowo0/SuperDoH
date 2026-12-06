@@ -472,7 +472,12 @@ async function resolveMetaMultiRegion(
 }
 
 function matchesRulePattern(normalizedQname: string, rawPattern: string): boolean {
-  const clean = normalizeDomainName(rawPattern).replace(/^\.+/, '');
+  const trimmed = rawPattern.trim();
+  if (trimmed.startsWith('=')) {
+    const exact = normalizeDomainName(trimmed.slice(1)).replace(/^\.+/, '');
+    return exact.length > 0 && exact !== '.' && normalizedQname === exact;
+  }
+  const clean = normalizeDomainName(trimmed).replace(/^\.+/, '');
   if (clean.length === 0 || clean === '.') return false;
   return normalizedQname === clean || normalizedQname.endsWith(`.${clean}`);
 }
@@ -570,6 +575,7 @@ async function resolveGoogleProxy(
   );
   if (!rule) return null;
 
+  const effectiveV4Only = v4Only || rule.v4Only === true;
   const v4: Uint8Array[] = [];
   const v6: Uint8Array[] = [];
   const seen4 = new Set<string>();
@@ -586,7 +592,7 @@ async function resolveGoogleProxy(
             seen4.add(key);
             v4.push(literalBytes);
           }
-        } else if (!v4Only && literalBytes.byteLength === 16) {
+        } else if (!effectiveV4Only && literalBytes.byteLength === 16) {
           const key = bytesKey(literalBytes);
           if (!seen6.has(key)) {
             seen6.add(key);
@@ -599,7 +605,7 @@ async function resolveGoogleProxy(
 
     const resolved = await resolveGoogleProxyHostname(
       target,
-      v4Only,
+      effectiveV4Only,
       clientIP,
       clientEcsOptOut,
       config,
@@ -614,7 +620,7 @@ async function resolveGoogleProxy(
         v4.push(b);
       }
     }
-    if (!v4Only) {
+    if (!effectiveV4Only) {
       for (let j = 0; j < resolved.v6.length; j++) {
         const b = resolved.v6[j]!;
         const key = bytesKey(b);
@@ -630,7 +636,7 @@ async function resolveGoogleProxy(
     return null;
   }
 
-  return { v4, v6: v4Only ? [] : v6, ttl: 600 };
+  return { v4, v6: effectiveV4Only ? [] : v6, ttl: 600 };
 }
 
 /**

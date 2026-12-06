@@ -190,7 +190,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.match(transformed.code, /CF_CIDRS/);
   });
 
-  it('extractCealingGoogleRules filters, normalizes, merges, and supplements Google/YouTube rules', () => {
+  it('extractCealingGoogleRules separates SNI-blocked relay rules (v4Only=true) ahead of SNI-unblocked GFE direct rules (v4Only=false)', () => {
     assert.deepEqual(extractCealingGoogleRules(null), []);
     assert.deepEqual(extractCealingGoogleRules('not-an-array'), []);
 
@@ -198,41 +198,61 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
       [['*example.org'], 'ex.org', '192.0.2.1'],
       [['*google.com'], 'g.cn', '[2001:db8::1]'],
       [['*google.com'], 'g.cn', ''],
-      [['*google.com#$', '^excluded.google.com', '*youtube.com'], 'g.cn', '142.250.4.100'],
+      [['#*google*', '*google.com#$', '^excluded.google.com', '*youtube.com', '*.ggpht.com'], 'g.cn', '142.250.4.100'],
       [['*gstatic.com', '*youtube.com'], 'g.cn', '142.250.4.100'],
       [['*gemini.google.com'], '', '47.102.115.14'],
     ]);
 
     assert.equal(rules.length, 2);
 
-    const gcnRule = rules.find((r) => r.ips[0] === '142.250.4.100');
-    assert.ok(gcnRule);
+    // Rule 0 MUST be the v4Only relay rule so exact/blocked subdomains win before broader GFE suffixes
+    const relayRule = rules[0];
+    assert.deepEqual(relayRule.ips, ['47.102.115.14']);
+    assert.equal(relayRule.v4Only, true);
+    assert.ok(relayRule.domains.includes('gemini.google.com'));
+    assert.ok(relayRule.domains.includes('=google.com'));
+    assert.ok(relayRule.domains.includes('=google.com.hk'));
+    assert.ok(relayRule.domains.includes('www.google.com'));
+    assert.ok(relayRule.domains.includes('youtube.com'));
+    assert.ok(relayRule.domains.includes('youtubei.googleapis.com'));
+    assert.ok(relayRule.domains.includes('i.ytimg.com'));
+    assert.ok(relayRule.domains.includes('yt3.ggpht.com'));
+    assert.ok(relayRule.domains.includes('googlevideo.com'));
+    assert.equal(new Set(relayRule.domains).size, relayRule.domains.length);
+
+    // Rule 1 MUST be the dual-stack direct GFE rule without bare 'google' TLD or SNI-blocked suffixes
+    const gcnRule = rules[1];
+    assert.deepEqual(gcnRule.ips, ['142.250.4.100']);
+    assert.equal(gcnRule.v4Only, false);
+    assert.ok(!gcnRule.domains.includes('google'), 'Bare TLD token google must be stripped');
     assert.ok(gcnRule.domains.includes('google.com'));
-    assert.ok(gcnRule.domains.includes('youtube.com'));
+    assert.ok(gcnRule.domains.includes('google.com.hk'));
     assert.ok(gcnRule.domains.includes('gstatic.com'));
-    assert.ok(gcnRule.domains.includes('googlevideo.com'));
+    assert.ok(gcnRule.domains.includes('googleapis.com'));
     assert.ok(gcnRule.domains.includes('googleusercontent.com'));
+    assert.ok(gcnRule.domains.includes('ytimg.com'));
+    assert.ok(gcnRule.domains.includes('ggpht.com'));
+    assert.ok(!gcnRule.domains.includes('youtube.com'));
+    assert.ok(!gcnRule.domains.includes('googlevideo.com'));
     assert.ok(!gcnRule.domains.some((d) => d.includes('^excluded')));
     assert.equal(new Set(gcnRule.domains).size, gcnRule.domains.length);
-
-    const geminiRule = rules.find((r) => r.ips[0] === '47.102.115.14');
-    assert.deepEqual(geminiRule, {
-      domains: ['gemini.google.com'],
-      ips: ['47.102.115.14'],
-    });
   });
 
-  it('generateGoogleProxyTs emits valid TypeScript using GoogleProxyRule and deduplicated GOOGLE_MATCH_DOMAINS', () => {
+  it('generateGoogleProxyTs emits valid TypeScript using GOOGLE_RELAY_DOMAINS, GOOGLE_DIRECT_DOMAINS, GoogleProxyRule, and deduplicated GOOGLE_MATCH_DOMAINS', () => {
     const ts = generateGoogleProxyTs([
-      { domains: ['gemini.google.com', 'google.com'], ips: ['47.102.115.14'] },
-      { domains: ['google.com', 'youtube.com'], ips: ['google.spacetime.cc.cd'] },
+      { domains: ['gemini.google.com', '=google.com', 'youtube.com'], ips: ['47.102.115.14'], v4Only: true },
+      { domains: ['google.com', 'gstatic.com'], ips: ['google.spacetime.cc.cd'], v4Only: false },
     ]);
 
     assert.match(ts, /import type \{ GoogleProxyRule \} from '\.\.\/types\.js';/);
+    assert.match(ts, /export const GOOGLE_RELAY_DOMAINS: readonly string\[\] =/);
+    assert.match(ts, /export const GOOGLE_DIRECT_DOMAINS: readonly string\[\] =/);
     assert.match(ts, /export const GOOGLE_PROXY_RULES: readonly GoogleProxyRule\[\] =/);
     assert.match(ts, /export const GOOGLE_MATCH_DOMAINS: readonly string\[\] =/);
 
     const transformed = esbuild.transformSync(ts, { loader: 'ts', format: 'esm' });
+    assert.match(transformed.code, /GOOGLE_RELAY_DOMAINS/);
+    assert.match(transformed.code, /GOOGLE_DIRECT_DOMAINS/);
     assert.match(transformed.code, /GOOGLE_PROXY_RULES/);
     assert.match(transformed.code, /GOOGLE_MATCH_DOMAINS/);
 
@@ -506,8 +526,13 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
     assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === true);
 
-    const googleRule = cfg.specialDomains.find((r) => r.domains.includes('google.com'));
-    assert.ok(googleRule && googleRule.group === 'google' && googleRule.v4Only === false);
+    const googleRelayIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('www.google.com'));
+    const googleDirectIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('google.com'));
+    assert.ok(googleRelayIdx >= 0 && googleDirectIdx > googleRelayIdx, 'Google relay rule must precede direct GFE rule');
+    assert.equal(cfg.specialDomains[googleRelayIdx].group, 'google');
+    assert.equal(cfg.specialDomains[googleRelayIdx].v4Only, true);
+    assert.equal(cfg.specialDomains[googleDirectIdx].group, 'google');
+    assert.equal(cfg.specialDomains[googleDirectIdx].v4Only, false);
 
     assert.ok(Array.isArray(cfg.metaEcsGroups) && cfg.metaEcsGroups.length >= 3);
     for (const g of cfg.metaEcsGroups) {

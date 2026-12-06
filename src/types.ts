@@ -33,6 +33,7 @@ export interface SpecialDomainRule {
 export interface GoogleProxyRule {
   readonly domains: readonly string[];
   readonly ips: readonly string[];
+  readonly v4Only?: boolean | undefined;
 }
 
 export interface MetaEcsGroup {

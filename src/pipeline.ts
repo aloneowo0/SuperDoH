@@ -47,7 +47,12 @@ const CLASSIFY_TTL_MS = 60_000;
 const classificationInFlight = new Map<string, Promise<ServiceGroup>>();
 
 function matchesDomainPattern(normalizedQname: string, rawPattern: string): boolean {
-  const clean = normalizeDomainName(rawPattern).replace(/^\.+/, '');
+  const trimmed = rawPattern.trim();
+  if (trimmed.startsWith('=')) {
+    const exact = normalizeDomainName(trimmed.slice(1)).replace(/^\.+/, '');
+    return exact.length > 0 && exact !== '.' && normalizedQname === exact;
+  }
+  const clean = normalizeDomainName(trimmed).replace(/^\.+/, '');
   if (clean.length === 0 || clean === '.') return false;
   return normalizedQname === clean || normalizedQname.endsWith(`.${clean}`);
 }

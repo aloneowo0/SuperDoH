@@ -1596,7 +1596,10 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
         ['t.co', '104.18.33.47'],
         ['www.pixiv.net', '104.18.33.47'],
         ['gemini.google.com', '47.102.115.14'],
-        ['www.google.com', '142.250.4.100'],
+        ['www.google.com', '47.102.115.14'],
+        ['google.com', '47.102.115.14'],
+        ['www.google.com.hk', '142.250.4.100'],
+        ['scholar.google.com', '142.250.4.100'],
       ]) {
         const res = await postDohWire(mf, dns.query(domain, 'A', { id: 0x4010 }), { cf: { country: 'CN' } });
         const parsed = dns.parse(new Uint8Array(await res.arrayBuffer()));
@@ -2251,10 +2254,12 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.4.100'], 300)));
         }
 
-        if (q.name === 'gemini.google.com' && q.rtype === dns.TYPES.AAAA) {
-          return dnsWireResponse(
-            makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4008:c13::8a'], 240)),
-          );
+        if (q.name === 'g.cn' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['203.208.40.66'], 300)));
+        }
+
+        if (q.name === 'go.dev' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['216.239.32.21'], 300)));
         }
 
         return new MfResponse(`unexpected ${host} ${q.name}:${q.rtype}`, { status: 500 });
@@ -2290,24 +2295,40 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       ]);
       assert.equal(ech.extractHttpsEch(igHttpsMsg).length, 1);
 
-      // Google: gemini literal (A replaced, AAAA NOT clobbered!) + www.google.com hostname A & AAAA cached 10m
-      const gemA = await postDohWire(mf, dns.query('gemini.google.com', 'A', { id: 0x5110 }), {
-        cf: { country: 'CN' },
-      });
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await gemA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['47.102.115.14'],
-      );
+      // Google Tier 1 (SNI-blocked & AI geo-locked -> 47.102.115.14, v4Only=true -> empty NOERROR on AAAA!)
+      for (const relayDomain of [
+        'gemini.google.com',
+        'www.google.com',
+        'google.com',
+        'google.com.hk',
+        'www.youtube.com',
+        'youtubei.googleapis.com',
+        'i.ytimg.com',
+        'yt3.ggpht.com',
+      ]) {
+        const relA = await postDohWire(mf, dns.query(relayDomain, 'A', { id: 0x5110 }), {
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await relA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+          ['47.102.115.14'],
+          `${relayDomain} A must resolve to jump-host 47.102.115.14`,
+        );
 
-      const gemAaaa = await postDohWire(mf, dns.query('gemini.google.com', 'AAAA', { id: 0x5115 }), {
-        cf: { country: 'CN' },
-      });
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await gemAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
-        ['2404:6800:4008:c13::8a'],
-      );
+        const relAaaa = await postDohWire(mf, dns.query(relayDomain, 'AAAA', { id: 0x5115 }), {
+          cf: { country: 'CN' },
+        });
+        const relAaaaMsg = dns.parse(new Uint8Array(await relAaaa.arrayBuffer()));
+        assert.equal(relAaaaMsg.rcode, 0);
+        assert.equal(
+          relAaaaMsg.answers.length,
+          0,
+          `${relayDomain} AAAA must return empty NOERROR (v4Only=true) to prevent Happy Eyeballs IPv6 RST`,
+        );
+      }
 
-      const googA1 = await postDohWire(mf, dns.query('www.google.com', 'A', { id: 0x5111 }), {
+      // Google Tier 2 (SNI-unblocked GFE -> google.spacetime.cc.cd dual-stack A + AAAA cached 10m)
+      const googA1 = await postDohWire(mf, dns.query('www.google.com.hk', 'A', { id: 0x5111 }), {
         headers: { 'CF-Connecting-IP': '203.0.114.88' },
         cf: { country: 'CN' },
       });
@@ -2317,17 +2338,28 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       );
       const googLookups1 = googleHostLookups;
 
-      const googA2 = await postDohWire(mf, dns.query('youtube.com', 'A', { id: 0x5112 }), {
-        headers: { 'CF-Connecting-IP': '203.0.114.88' },
-        cf: { country: 'CN' },
-      });
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await googA2.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['142.250.4.100'],
-      );
+      for (const directDomain of [
+        'scholar.google.com',
+        'www.gstatic.com',
+        'fonts.googleapis.com',
+        'youtube.googleapis.com',
+        'i9.ytimg.com',
+        's.ytimg.com',
+        'yt4.ggpht.com',
+      ]) {
+        const googA2 = await postDohWire(mf, dns.query(directDomain, 'A', { id: 0x5112 }), {
+          headers: { 'CF-Connecting-IP': '203.0.114.88' },
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await googA2.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+          ['142.250.4.100'],
+          `${directDomain} A must resolve via google.spacetime.cc.cd`,
+        );
+      }
       assert.equal(googleHostLookups, googLookups1, 'Google proxy hostname cache must reuse 10m entry');
 
-      const googAaaa = await postDohWire(mf, dns.query('www.google.com', 'AAAA', { id: 0x5113 }), {
+      const googAaaa = await postDohWire(mf, dns.query('www.google.com.hk', 'AAAA', { id: 0x5113 }), {
         headers: { 'CF-Connecting-IP': '203.0.114.88' },
         cf: { country: 'CN' },
       });
@@ -2342,6 +2374,22 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       const googHttpsMsg = dns.parse(new Uint8Array(await googHttps.arrayBuffer()));
       assert.equal(googHttpsMsg.rcode, 0);
       assert.equal(googHttpsMsg.answers.length, 0);
+
+      // Google Tier 3 (non-GFE & .cn domains pass through untouched to avoid TLS cert mismatch)
+      const gcnRes = await postDohWire(mf, dns.query('g.cn', 'A', { id: 0x5116 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await gcnRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['203.208.40.66'],
+      );
+      const goDevRes = await postDohWire(mf, dns.query('go.dev', 'A', { id: 0x5117 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await goDevRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['216.239.32.21'],
+      );
 
       // Non-A/AAAA/HTTPS qtypes (MX, TXT) pass through with original TTLs even for CN special domains
       const igMx = await postDohWire(mf, dns.query('instagram.com', 'MX', { id: 0x5120 }), {

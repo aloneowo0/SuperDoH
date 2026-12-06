@@ -290,9 +290,183 @@ ${blocks.join('\n\n')}
 }
 
 /**
+ * Empirically verified Google & YouTube domains whose TLS SNI is reset by GFW (`ECONNRESET`
+ * on both IPv4 & IPv6) or geo-restricted on CN client IPs — routed to the IPv4 relay (`v4Only: true`)
+ * so they neither fail Happy Eyeballs over IPv6 nor trigger GFW residual IP blackholing on GFE IPs.
+ * Prefix `=` denotes exact-only match (leaving subdomains to `GOOGLE_DIRECT_SUPPLEMENTS`).
+ */
+export const GOOGLE_RELAY_SUPPLEMENTS = Object.freeze([
+  // Exact-only apexes (bare apex SNI-blocked; subdomains like www.google.com.hk / scholar.google.com unblocked)
+  '=google.com',
+  '=google.com.hk',
+
+  // SNI-blocked Google Search, Account & Workspace entrypoints
+  'www.google.com',
+  'encrypted.google.com',
+  'suggestqueries.google.com',
+  'accounts.google.com',
+  'mail.google.com',
+  'gmail.com',
+  'drive.google.com',
+  'docs.google.com',
+  'sites.google.com',
+  'groups.google.com',
+  'plus.google.com',
+  'earth.google.com',
+  'play.google.com',
+  'scholar.l.google.com',
+  'pki-goog.l.google.com',
+  'ytimg.l.google.com',
+
+  // SNI-blocked foreign Search & Scholar ccTLDs
+  'google.co.jp',
+  'google.com.tw',
+  'google.com.sg',
+  'google.co.kr',
+  'google.co.uk',
+  'google.de',
+  'google.fr',
+  'google.ca',
+  'google.com.au',
+  'google.ru',
+  'google.co.in',
+  'google.com.br',
+  'google.com.my',
+  'google.com.ph',
+  'google.com.vn',
+  'google.co.th',
+  'google.co.id',
+  'scholar.google.com.tw',
+  'scholar.google.co.jp',
+
+  // SNI-blocked YouTube & Video streaming domains
+  'youtube.com',
+  'youtube.com.hk',
+  'youtube.com.tw',
+  'youtube-nocookie.com',
+  'youtubei.googleapis.com',
+  'i.ytimg.com',
+  'yt3.ggpht.com',
+  'googlevideo.com',
+
+  // SNI-blocked other Google platforms
+  'dns.google',
+  'webcache.googleusercontent.com',
+  'appspot.com',
+  'blogger.com',
+  'blogspot.com',
+  'blogspot.hk',
+  'blogspot.jp',
+  'blogspot.tw',
+  'tenor.com',
+  'waze.com',
+  'panoramio.com',
+
+  // Google AI / Gemini / AI Studio / NotebookLM CN geo-restricted domains
+  'gemini.google.com',
+  'gemini.google',
+  'bard.google.com',
+  'geminiweb-pa.clients6.google.com',
+  'geminiweb-pa.clients.google.com',
+  'aistudio.google.com',
+  'makersuite.google.com',
+  'alkalimakersuite-pa.clients6.google.com',
+  'alkalicore-pa.clients6.google.com',
+  'webchannel-alkalimakersuite-pa.clients6.google.com',
+  'appsgenaiserver-pa.clients6.google.com',
+  'appsgenaiserver-pa.clients.google.com',
+  'appsgenaiserver-pa.googleapis.com',
+  'generativelanguage.googleapis.com',
+  'geller-pa.googleapis.com',
+  'proactivebackend-pa.googleapis.com',
+  'robinfrontend-pa.googleapis.com',
+  'aisandbox-pa.googleapis.com',
+  'notebooklm.google.com',
+  'notebook.google.com',
+  'notebooklm.google',
+  'notebook.google',
+  'notebooklm-pa.googleapis.com',
+  'notebooklm.googleapis.com',
+  'labstailwind.pa.googleapis.com',
+  'jules.google.com',
+  'jules.google',
+  'labs.google.com',
+  'labs.google',
+  'flow.google.com',
+  'flow.google',
+  'opal.google.com',
+  'ai.google.dev',
+  'ai.studio',
+  'cloudaicompanion.googleapis.com',
+  'cloudcode-pa.googleapis.com',
+  'daily-cloudcode-pa.googleapis.com',
+  'aicode.googleapis.com',
+  'aida.googleapis.com',
+]);
+
+/**
+ * Empirically verified SNI-unblocked Google GFE domains (`v4Only: false`, preserving dual-stack `AAAA`).
+ * Strictly excludes non-GFE third-party CDN domains (`go.dev`, `flutter.dev`, `pub.dev`, `kaggle.com`,
+ * `firebaseapp.com`, `web.app`, `blog.google`, `edgedl.me.gvt1.com`) and `.cn` domains.
+ */
+export const GOOGLE_DIRECT_SUPPLEMENTS = Object.freeze([
+  // Core Google GFE zones (evaluated after GOOGLE_RELAY_DOMAINS)
+  'google.com',
+  'google.com.hk',
+  'gstatic.com',
+  'googleapis.com',
+  'googleusercontent.com',
+
+  // SNI-unblocked YouTube static shards, shortlinks & country portals
+  'ytimg.com',
+  'ggpht.com',
+  'youtu.be',
+  'yt.be',
+  'youtubekids.com',
+  'youtubegaming.com',
+  'youtubeeducation.com',
+  'withyoutube.com',
+  'youtube.co.jp',
+  'youtube.co.uk',
+  'youtube.ca',
+  'youtube.de',
+  'xn--ngstr-lra8j.com',
+
+  // SNI-unblocked Google GFE developer, cloud & infrastructure domains
+  'android.com',
+  'googlesource.com',
+  'chromium.org',
+  'chrome.com',
+  'golang.org',
+  'gcr.io',
+  'pkg.dev',
+  'tensorflow.org',
+  'bazel.build',
+  'run.app',
+  'g.co',
+  'goo.gl',
+  'g.dev',
+  'web.dev',
+  'domains.google',
+  'research.google',
+  'about.google',
+  'translate.goog',
+  'usercontent.goog',
+  'recaptcha.net',
+  'pki.goog',
+  'redirector.gvt1.com',
+  'gvt2.com',
+  'doubleclick.net',
+  'googletagmanager.com',
+  'google-analytics.com',
+  'googlesyndication.com',
+  'googleadservices.com',
+]);
+
+/**
  * Extract and merge Google / YouTube proxy rules from Cealing-Host JSON data.
  * @param {unknown} data
- * @returns {Array<{ domains: string[], ips: string[] }>}
+ * @returns {Array<{ domains: string[], ips: string[], v4Only: boolean }>}
  */
 export function extractCealingGoogleRules(data) {
   if (!Array.isArray(data)) return [];
@@ -330,8 +504,16 @@ export function extractCealingGoogleRules(data) {
     for (const d of domains) {
       const str = String(d);
       if (str.startsWith('^')) continue;
-      const clean = str.replace(/[#$]/g, '').replace(/\*/g, '').trim();
-      if (clean) matchPatterns.push(clean);
+      const clean = str
+        .replace(/[#$]/g, '')
+        .replace(/\*/g, '')
+        .replace(/^\.+/, '')
+        .trim()
+        .toLowerCase();
+      // Skip bare TLD tokens without a dot (e.g. `#*google*` -> `google`) that would break non-GFE `.google` certs.
+      if (clean && clean.includes('.')) {
+        matchPatterns.push(clean);
+      }
     }
     if (matchPatterns.length > 0) {
       entries.push({ ips: [ip], sni: sni || null, match: matchPatterns });
@@ -353,52 +535,75 @@ export function extractCealingGoogleRules(data) {
     }
   }
 
-  const youtubeSupplements = [
-    'googlevideo.com',
-    'yt3.ggpht.com',
-    'ytimg.com',
-    'gvt1.com',
-    'gvt2.com',
-    'gvt3.com',
-    'video.google.com',
-  ];
-  const googleSupplements = [
-    'doubleclick.net',
-    'googleadservices.com',
-    'googlesyndication.com',
-    'google.com.hk',
-    'google.cn',
-    'google.co.jp',
-    'googleusercontent.com',
-    'gmail.com',
-  ];
+  const relayEntry = merged.find((entry) => entry.sni !== 'g.cn');
+  if (relayEntry) {
+    relayEntry.match = relayEntry.match.concat(GOOGLE_RELAY_SUPPLEMENTS);
+  }
+
+  const relaySuffixExclude = new Set(
+    relayEntry
+      ? relayEntry.match.filter((d) => !d.startsWith('='))
+      : [],
+  );
+
   for (const entry of merged) {
     if (entry.sni === 'g.cn') {
-      entry.match = entry.match.concat(youtubeSupplements, googleSupplements);
+      const filtered = entry.match.filter((d) => !relaySuffixExclude.has(d));
+      entry.match = filtered.concat(
+        GOOGLE_DIRECT_SUPPLEMENTS.filter((d) => !relaySuffixExclude.has(d)),
+      );
       break;
     }
   }
 
-  return merged.map((entry) => ({
+  const rules = merged.map((entry) => ({
     domains: Array.from(new Set(entry.match)),
     ips: entry.ips,
+    v4Only: entry.sni !== 'g.cn',
   }));
+
+  // Relay (`v4Only: true`) rules MUST precede broader direct GFE (`v4Only: false`) suffix rules.
+  rules.sort((a, b) => Number(b.v4Only) - Number(a.v4Only));
+  return rules;
 }
 
 function formatTsString(str) {
   return `'${String(str).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 }
 
+function formatDomainArrayLines(domains, indent = '  ') {
+  const lines = [];
+  for (let i = 0; i < domains.length; i += 4) {
+    lines.push(`${indent}${domains.slice(i, i + 4).map(formatTsString).join(', ')},`);
+  }
+  return lines.join('\n');
+}
+
 /**
  * Generate `src/data/google-proxy.ts` source code from extracted Google proxy rules.
- * @param {readonly { domains: readonly string[], ips: readonly string[] }[]} rules
+ * @param {readonly { domains: readonly string[], ips: readonly string[], v4Only?: boolean | undefined }[]} rules
  * @returns {string}
  */
 export function generateGoogleProxyTs(rules) {
+  const relayDomains = [];
+  const seenRelay = new Set();
+  const directDomains = [];
+  const seenDirect = new Set();
   const uniqueDomains = [];
   const seenDomains = new Set();
+
   for (const rule of rules) {
+    const isRelay = rule.v4Only === true;
     for (const d of rule.domains) {
+      if (isRelay) {
+        if (!seenRelay.has(d)) {
+          seenRelay.add(d);
+          relayDomains.push(d);
+        }
+      } else if (!seenDirect.has(d)) {
+        seenDirect.add(d);
+        directDomains.push(d);
+      }
       if (!seenDomains.has(d)) {
         seenDomains.add(d);
         uniqueDomains.push(d);
@@ -409,15 +614,23 @@ export function generateGoogleProxyTs(rules) {
   const ruleBlocks = rules.map((rule) => {
     const domainsStr = rule.domains.map(formatTsString).join(', ');
     const ipsStr = rule.ips.map(formatTsString).join(', ');
-    return `  {\n    domains: [${domainsStr}],\n    ips: [${ipsStr}],\n  },`;
+    const v4OnlyField =
+      typeof rule.v4Only === 'boolean' ? `\n    v4Only: ${rule.v4Only},` : '';
+    return `  {\n    domains: [${domainsStr}],\n    ips: [${ipsStr}],${v4OnlyField}\n  },`;
   });
 
-  const matchDomainLines = [];
-  for (let i = 0; i < uniqueDomains.length; i += 4) {
-    matchDomainLines.push(
-      `  ${uniqueDomains.slice(i, i + 4).map(formatTsString).join(', ')},`,
-    );
-  }
+  const relayBlock =
+    relayDomains.length > 0
+      ? `[\n${formatDomainArrayLines(relayDomains)}\n]`
+      : '[]';
+  const directBlock =
+    directDomains.length > 0
+      ? `[\n${formatDomainArrayLines(directDomains)}\n]`
+      : '[]';
+  const matchBlock =
+    uniqueDomains.length > 0
+      ? `[\n${formatDomainArrayLines(uniqueDomains)}\n]`
+      : '[]';
 
   return `/**
  * Precompiled Cealing-Host Google & YouTube proxy routing rules.
@@ -426,13 +639,15 @@ export function generateGoogleProxyTs(rules) {
 
 import type { GoogleProxyRule } from '../types.js';
 
+export const GOOGLE_RELAY_DOMAINS: readonly string[] = ${relayBlock};
+
+export const GOOGLE_DIRECT_DOMAINS: readonly string[] = ${directBlock};
+
 export const GOOGLE_PROXY_RULES: readonly GoogleProxyRule[] = [
 ${ruleBlocks.join('\n')}
 ];
 
-export const GOOGLE_MATCH_DOMAINS: readonly string[] = [
-${matchDomainLines.join('\n')}
-];
+export const GOOGLE_MATCH_DOMAINS: readonly string[] = ${matchBlock};
 `;
 }
 
