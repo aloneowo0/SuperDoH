@@ -1,5 +1,4 @@
 import type { ExtractedIp, ParsedMessage } from '@superdoh/dns';
-import type { DohFormat } from '@superdoh/dns/doh';
 import type { ConnectFn } from '@superdoh/ech-probe';
 
 export type Ipv6Interval = readonly [bigint, bigint];
@@ -11,101 +10,67 @@ export interface CompiledCidrs {
   readonly v6: readonly Ipv6Interval[];
 }
 
-export interface UpstreamEndpoint {
+export interface UpstreamTarget {
   readonly name: string;
   readonly url: string;
-  readonly ecs: boolean;
-  /** True for domestic resolvers excluded when `foreignOnly: true` (default false). */
-  readonly domestic?: boolean | undefined;
 }
 
-export interface Env {
-  readonly ENTRANCE?: string | undefined;
-  /** Optional custom ConnectFn hook used in tests to mock TCP/TLS sockets for DNS over TCP/TLS. */
-  readonly __DNS_CONNECT__?: ConnectFn | undefined;
-  /** Optional custom ConnectFn hook used in tests to mock TCP sockets for TLS ECH probing. */
-  readonly __ECH_CONNECT__?: ConnectFn | undefined;
+export interface UpstreamsConfig {
+  readonly primary: UpstreamTarget;
+  readonly fallback: UpstreamTarget;
+  readonly primaryGraceMs: number;
+  readonly hardTimeoutMs: number;
 }
 
-export interface ProfileMatch {
-  /** Exact or subdomain suffix rules (case-insensitive, trailing dot ignored; leading '.' is suffix). */
-  readonly domains?: readonly string[] | undefined;
-  /** Precompiled CIDR intervals matched against Stage-1 IPs or HTTPS(65) hints. */
-  readonly cidrs?: CompiledCidrs | undefined;
+export type ServiceGroup = 'cf' | 'meta' | 'google' | 'cft' | 'vrc' | 'none';
+
+export interface SpecialDomainRule {
+  readonly domains: readonly string[];
+  readonly group: Exclude<ServiceGroup, 'none'>;
+  readonly v4Only: boolean;
 }
 
-export type StaticAddressMode = 'prepend' | 'merge-cidr' | 'replace';
-
-export interface StaticAddressRule {
+export interface GoogleProxyRule {
   readonly domains: readonly string[];
   readonly ips: readonly string[];
 }
 
-export type AddressPolicy =
-  | {
-      readonly kind: 'preferred';
-      readonly domain: string;
-      readonly ttl?: number | undefined;
-      readonly timeoutMs?: number | undefined;
-      readonly verifyCidrs?: CompiledCidrs | undefined;
-    }
-  | {
-      readonly kind: 'static';
-      readonly mode: StaticAddressMode;
-      readonly exactRules?: Readonly<Record<string, readonly string[]>> | undefined;
-      readonly rules: readonly StaticAddressRule[];
-      readonly allowedCidrs?: CompiledCidrs | undefined;
-      readonly maxIps?: number | undefined;
-      readonly ttl?: number | undefined;
-    };
-
-export interface EchProbeTarget {
-  readonly hostname: string;
-  readonly serverName: string;
-  readonly port?: number | undefined;
+export interface MetaEcsGroup {
+  readonly label: string;
+  readonly subnet: string;
 }
 
-export type EchPolicy =
-  | {
-      readonly kind: 'dns';
-      readonly domain: string;
-      readonly stripCname?: boolean | undefined;
-      readonly stripHints?: boolean | undefined;
-      readonly defaultAlpn?: readonly string[] | undefined;
-    }
-  | {
-      readonly kind: 'tls-probe';
-      readonly targets: readonly EchProbeTarget[];
-      readonly stripCname?: boolean | undefined;
-      readonly stripHints?: boolean | undefined;
-      readonly defaultAlpn?: readonly string[] | undefined;
-      readonly preferredPublicNames?: readonly string[] | undefined;
-    };
-
-export interface ServiceProfile {
-  readonly id: string;
-  readonly regions: readonly string[];
-  readonly match: ProfileMatch;
-  readonly blockIpv6?: boolean | undefined;
-  readonly address?: AddressPolicy | undefined;
-  readonly ech?: EchPolicy | undefined;
+export interface PreferredDomainsConfig {
+  readonly cf: string;
+  readonly cft: string;
+  readonly vrc: string;
+  readonly meta?: string | undefined;
 }
 
 export interface WorkerConfig {
-  readonly upstreams: readonly UpstreamEndpoint[];
+  readonly upstreams: UpstreamsConfig;
   readonly ecsPrefix4: number;
   readonly ecsPrefix6: number;
-  readonly ecsProtectMs: number;
-  readonly hardTimeoutMs: number;
   readonly preferredTimeoutMs: number;
+  readonly probeTimeoutMs: number;
+  readonly allowPlaintextFallback: boolean;
   readonly blockedCidrs: CompiledCidrs;
-  readonly profiles: readonly ServiceProfile[];
+  readonly specialDomains: readonly SpecialDomainRule[];
+  readonly metaEcsGroups: readonly MetaEcsGroup[];
+  readonly metaProbeIps?: readonly string[] | undefined;
+  readonly preferredDomains: PreferredDomainsConfig;
 }
 
-export interface ParsedClientDohRequest {
+export interface Env {
+  readonly ENTRANCE?: string | undefined;
+  readonly ASSETS?: Fetcher | undefined;
+  readonly __DNS_CONNECT__?: ConnectFn | undefined;
+  readonly __ECH_CONNECT__?: ConnectFn | undefined;
+}
+
+export interface ParsedBinaryDohRequest {
   readonly wire: Uint8Array;
   readonly query: ParsedMessage;
-  readonly format: DohFormat;
   readonly qname: string;
   readonly qtype: number;
   readonly qclass: number;
@@ -115,15 +80,26 @@ export interface ParsedClientDohRequest {
   readonly clientEcsOptOut: boolean;
   readonly isHead: boolean;
   readonly clientHadOpt: boolean;
+  readonly protocolErrorRcode: number | null;
 }
+
+export interface AddressSet {
+  readonly v4: readonly Uint8Array[];
+  readonly v6: readonly Uint8Array[];
+  readonly ttl: number;
+}
+
+export type PipelineStage = 'local' | 'passthrough' | 'special' | 'ech' | 'optimize' | 'error';
+export type UpstreamChoice = 'primary' | 'fallback' | 'none';
 
 export interface DnsFlowResult {
   readonly wire: Uint8Array;
-  readonly upstreamTime?: number | undefined;
   readonly rcode: number;
   readonly answerCount: number;
-  readonly ips?: readonly ExtractedIp[] | undefined;
   readonly syntheticTtl?: number | undefined;
+  readonly stage: PipelineStage;
+  readonly group: ServiceGroup | 'reserved';
+  readonly upstream: UpstreamChoice;
 }
 
 export type ResponseClassification = 'positive' | 'negative' | 'invalid';

@@ -1,3 +1,7 @@
+/**
+ * EDNS(0) / ECS query builders, upstream DNS response validation, and error/IP wire builders.
+ */
+
 import {
   encode,
   inspect,
@@ -12,6 +16,12 @@ import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './config.js';
 import type { CompiledCidrs, EvaluatedUpstreamResponse } from './types.js';
 
 const UDP_PAYLOAD_SIZE = 4096;
+
+function randomQueryId(): number {
+  const buf = new Uint16Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0]!;
+}
 
 function isFirstQuestionClassIn(wire: Uint8Array): boolean {
   let off = 12;
@@ -34,9 +44,10 @@ function isFirstQuestionClassIn(wire: Uint8Array): boolean {
 
 /**
  * Zero-JSON `wire -> wire` EDNS(0) + public-unicast ECS query preparation backed by Rust WASM.
+ * Preserves the client's original `DO` bit (`dnssecOk: false` computes `existing_opt_ttl | 0`),
+ * respects `/0` privacy opt-out, clamps/injects public ECS at `/24` & `/56`, and omits ECS for non-public IPs.
  */
 export function prepareQuery(
-  _clientQuery: ParsedMessage | null,
   clientWire: Uint8Array,
   clientIP: string | null | undefined,
   ecsPrefix4: number = ECS_PREFIX4,
@@ -48,11 +59,42 @@ export function prepareQuery(
       ipv4Prefix: ecsPrefix4,
       ipv6Prefix: ecsPrefix6,
       udpPayloadSize: UDP_PAYLOAD_SIZE,
-      dnssecOk: true,
+      dnssecOk: false,
     });
   } catch {
     return clientWire;
   }
+}
+
+/**
+ * Build a `DO=0` DNS query with an explicit EDNS Client Subnet option.
+ */
+export function buildExplicitEcsQuery(
+  qname: string,
+  rtype: number,
+  ecsIp: string,
+  prefixLen?: number,
+): Uint8Array {
+  const resolvedPrefix = prefixLen ?? (ecsIp.includes(':') ? ECS_PREFIX6 : ECS_PREFIX4);
+  return query(qname, rtype, {
+    id: randomQueryId(),
+    edns: { udpPayloadSize: UDP_PAYLOAD_SIZE, dnssecOk: false },
+    ecs: {
+      address: ecsIp,
+      sourcePrefix: resolvedPrefix,
+      scopePrefix: 0,
+    },
+  });
+}
+
+/**
+ * Build a `DO=0` DNS query with EDNS(0) (`udpPayloadSize: 4096`) and no ECS option.
+ */
+export function buildNoEcsQuery(qname: string, rtype: number): Uint8Array {
+  return query(qname, rtype, {
+    id: randomQueryId(),
+    edns: { udpPayloadSize: UDP_PAYLOAD_SIZE, dnssecOk: false },
+  });
 }
 
 export function evaluateUpstreamResponse(

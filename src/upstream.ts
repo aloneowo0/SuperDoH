@@ -1,42 +1,21 @@
 /**
- * Single unified dual-path upstream scheduler supporting DoH (`https://`),
- * DoT (`tls://` / `dot://`), and DNS-over-TCP (`tcp://`) with ECS protect window
- * and immediate losing-path cancellation.
+ * Primary/fallback upstream DNS scheduler supporting DoH (`https://`),
+ * DoT (`tls://` / `dot://`), and DNS-over-TCP (`tcp://`) with 10ms primary grace
+ * window, 0ms failover, and immediate losing-path cancellation.
  */
 
 import type { ExtractedIp } from '@superdoh/dns';
+import { DNS_MEDIA_TYPE, cancelDohBody, readDohResponse } from '@superdoh/dns/doh';
 import { createTcpFramer, frameTcpMessage } from '@superdoh/dns/tcp';
 import type { ConnectFn } from '@superdoh/ech-probe';
-import { BLOCKED_CIDRS, ECS_PROTECT_MS, HARD_TIMEOUT_MS } from './config.js';
-import { DNS_FETCH_HEADERS, cancelDnsResponseBody, readDnsResponseBody } from './doh.js';
+import { BLOCKED_CIDRS, UPSTREAMS } from './config.js';
 import { evaluateUpstreamResponse } from './edns.js';
-import type { CompiledCidrs, EvaluatedUpstreamResponse, UpstreamEndpoint } from './types.js';
-
-export interface DualPathOptions {
-  readonly timeoutMs?: number | undefined;
-  readonly ecsProtectMs?: number | undefined;
-  readonly blockedCidrs?: CompiledCidrs | undefined;
-  readonly foreignOnly?: boolean | undefined;
-  readonly connectFn?: ConnectFn | undefined;
-  /** Optional predicate to validate a positive response before accepting it as a winner. */
-  readonly accept?: ((evalRes: EvaluatedUpstreamResponse, wire: Uint8Array) => boolean) | undefined;
-}
-
-export type DualPathResult =
-  | {
-      readonly ok: true;
-      readonly wire: Uint8Array;
-      readonly time: number;
-      readonly classification: 'positive' | 'negative';
-      readonly rcode: number;
-      readonly answerCount: number;
-      readonly ips: readonly ExtractedIp[];
-    }
-  | {
-      readonly ok: false;
-      readonly time: number;
-      readonly filtered: boolean;
-    };
+import type {
+  CompiledCidrs,
+  EvaluatedUpstreamResponse,
+  UpstreamTarget,
+  UpstreamsConfig,
+} from './types.js';
 
 export type ParsedUpstreamTarget =
   | {
@@ -49,6 +28,40 @@ export type ParsedUpstreamTarget =
       readonly port: number;
       readonly secureTransport: 'on' | 'off';
     };
+
+export interface SingleUpstreamOptions {
+  readonly timeoutMs?: number | undefined;
+  readonly blockedCidrs?: CompiledCidrs | undefined;
+  readonly connectFn?: ConnectFn | undefined;
+  readonly accept?: ((evalRes: EvaluatedUpstreamResponse, wire: Uint8Array) => boolean) | undefined;
+}
+
+export interface PrimaryFallbackOptions extends SingleUpstreamOptions {
+  readonly primaryGraceMs?: number | undefined;
+}
+
+export type PrimaryFallbackResult =
+  | {
+      readonly ok: true;
+      readonly wire: Uint8Array;
+      readonly upstream: 'primary' | 'fallback';
+      readonly time: number;
+      readonly classification: 'positive' | 'negative';
+      readonly rcode: number;
+      readonly answerCount: number;
+      readonly ips: readonly ExtractedIp[];
+    }
+  | {
+      readonly ok: false;
+      readonly upstream: 'none';
+      readonly time: number;
+      readonly filtered: boolean;
+    };
+
+const DNS_FETCH_HEADERS: Readonly<Record<string, string>> = {
+  'Content-Type': DNS_MEDIA_TYPE,
+  Accept: DNS_MEDIA_TYPE,
+};
 
 let cachedCfConnect: ConnectFn | null = null;
 
@@ -126,11 +139,11 @@ async function queryDohEndpoint(
   });
 
   if (signal.aborted || res.status !== 200) {
-    cancelDnsResponseBody(res);
+    cancelDohBody(res);
     return null;
   }
 
-  return readDnsResponseBody(res);
+  return readDohResponse(res, { maxBytes: 65535, signal });
 }
 
 async function querySocketEndpoint(
@@ -283,87 +296,106 @@ async function querySocketEndpoint(
   }
 }
 
-/**
- * Select at most 2 upstream endpoints, preferring 1 ECS-capable + 1 non-ECS fallback
- * when mixed capabilities exist, or the first 2 endpoints when homogeneous.
- */
-export function selectDualUpstreams(
-  upstreams: readonly UpstreamEndpoint[],
-  foreignOnly: boolean = false,
-): readonly UpstreamEndpoint[] {
-  const pool = foreignOnly ? upstreams.filter((u) => !u.domestic) : upstreams;
-  if (pool.length <= 2) return pool;
+async function executeUpstreamLeg(
+  role: 'primary' | 'fallback',
+  endpoint: UpstreamTarget,
+  queryWire: Uint8Array,
+  signal: AbortSignal,
+  startedAt: number,
+  blockedCidrs: CompiledCidrs,
+  connectFn: ConnectFn | undefined,
+  accept: ((evalRes: EvaluatedUpstreamResponse, wire: Uint8Array) => boolean) | undefined,
+  onFiltered: () => void,
+): Promise<Extract<PrimaryFallbackResult, { ok: true }> | null> {
+  try {
+    const parsedTarget = parseUpstreamUrl(endpoint.url);
+    const respWire =
+      parsedTarget.kind === 'doh'
+        ? await queryDohEndpoint(parsedTarget.url, queryWire, signal)
+        : await querySocketEndpoint(parsedTarget, queryWire, signal, connectFn);
 
-  let ecsPick: UpstreamEndpoint | undefined;
-  let nonEcsPick: UpstreamEndpoint | undefined;
+    if (signal.aborted || respWire === null) return null;
 
-  for (let i = 0; i < pool.length; i++) {
-    const u = pool[i]!;
-    if (u.ecs && ecsPick === undefined) {
-      ecsPick = u;
-    } else if (!u.ecs && nonEcsPick === undefined) {
-      nonEcsPick = u;
+    const evalRes = evaluateUpstreamResponse(respWire, queryWire, blockedCidrs);
+    if (!evalRes.passed) {
+      if (evalRes.reason === 'blocked_ip') {
+        onFiltered();
+      }
+      return null;
     }
-    if (ecsPick !== undefined && nonEcsPick !== undefined) {
-      return [ecsPick, nonEcsPick];
+
+    if (evalRes.classification === 'positive' && accept && !accept(evalRes, respWire)) {
+      onFiltered();
+      return null;
     }
+
+    if (evalRes.classification === 'invalid') {
+      return null;
+    }
+
+    return {
+      ok: true,
+      wire: respWire,
+      upstream: role,
+      time: Date.now() - startedAt,
+      classification: evalRes.classification,
+      rcode: evalRes.rcode,
+      answerCount: evalRes.answerCount,
+      ips: evalRes.ips,
+    };
+  } catch {
+    return null;
   }
-
-  return pool.slice(0, 2);
 }
 
 /**
- * Query up to 2 upstream endpoints (DoH, DoT, or DNS-over-TCP) concurrently with ECS priority window and immediate abort.
+ * Query primary and fallback upstreams concurrently with a 10ms primary grace window
+ * and immediate losing-path cancellation.
  */
-export async function queryDualPath(
+export async function queryPrimaryFallback(
   queryWire: Uint8Array,
-  upstreams: readonly UpstreamEndpoint[],
-  options?: DualPathOptions,
-): Promise<DualPathResult> {
-  const foreignOnly = options?.foreignOnly ?? false;
-  const selected = selectDualUpstreams(upstreams, foreignOnly);
-  if (selected.length === 0) {
-    return { ok: false, time: 0, filtered: false };
-  }
-
-  const timeoutMs = options?.timeoutMs ?? HARD_TIMEOUT_MS;
-  const ecsProtectMs = options?.ecsProtectMs ?? ECS_PROTECT_MS;
+  upstreams: UpstreamsConfig,
+  options?: PrimaryFallbackOptions,
+): Promise<PrimaryFallbackResult> {
+  const timeoutMs = options?.timeoutMs ?? upstreams.hardTimeoutMs ?? UPSTREAMS.hardTimeoutMs;
+  const primaryGraceMs =
+    options?.primaryGraceMs ?? upstreams.primaryGraceMs ?? UPSTREAMS.primaryGraceMs;
   const blockedCidrs = options?.blockedCidrs ?? BLOCKED_CIDRS;
   const connectFn = options?.connectFn;
   const accept = options?.accept;
 
   const startedAt = Date.now();
-  const controllers = selected.map(() => new AbortController());
-  const pathDone = selected.map(() => false);
-  const hasEcs = selected.some((u) => u.ecs);
-  const hasNonEcs = selected.some((u) => !u.ecs);
+  const primaryCtrl = new AbortController();
+  const fallbackCtrl = new AbortController();
 
-  let protectActive = selected.length === 2 && hasEcs && hasNonEcs && ecsProtectMs > 0;
-  let ecsSettled = !hasEcs;
-  let pendingCount = selected.length;
-  let heldPositive: Extract<DualPathResult, { ok: true }> | null = null;
-  let heldNegative: Extract<DualPathResult, { ok: true }> | null = null;
-  let heldNegativeIsEcs = false;
+  let primaryDone = false;
+  let fallbackDone = false;
+  let bufferedFallback: Extract<PrimaryFallbackResult, { ok: true }> | null = null;
   let filtered = false;
   let settled = false;
 
-  return new Promise<DualPathResult>((resolve) => {
+  return new Promise<PrimaryFallbackResult>((resolve) => {
     let hardTimer: ReturnType<typeof setTimeout> | undefined;
-    let protectTimer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = (result: DualPathResult): void => {
+    const finish = (result: PrimaryFallbackResult): void => {
       if (settled) return;
       settled = true;
       if (hardTimer !== undefined) clearTimeout(hardTimer);
-      if (protectTimer !== undefined) clearTimeout(protectTimer);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
 
-      for (let i = 0; i < controllers.length; i++) {
-        if (!pathDone[i]) {
-          try {
-            controllers[i]!.abort();
-          } catch {
-            // Ignore abort errors on already-closed controllers.
-          }
+      if (!primaryDone) {
+        try {
+          primaryCtrl.abort();
+        } catch {
+          // Ignore abort errors on already-closed controllers.
+        }
+      }
+      if (!fallbackDone) {
+        try {
+          fallbackCtrl.abort();
+        } catch {
+          // Ignore abort errors on already-closed controllers.
         }
       }
       resolve(result);
@@ -371,118 +403,161 @@ export async function queryDualPath(
 
     hardTimer = setTimeout(() => {
       if (settled) return;
-      if (heldPositive !== null) {
-        finish(heldPositive);
+      if (bufferedFallback !== null) {
+        finish(bufferedFallback);
         return;
       }
-      if (heldNegative !== null) {
-        finish(heldNegative);
-        return;
-      }
-      const elapsed = Date.now() - startedAt;
-      console.warn(
-        `[upstream] query timed out after ${elapsed}ms across ${selected.length} path(s)${filtered ? ' (filtered)' : ''}`,
-      );
-      finish({ ok: false, time: elapsed, filtered });
+      finish({
+        ok: false,
+        upstream: 'none',
+        time: Date.now() - startedAt,
+        filtered,
+      });
     }, Math.max(0, timeoutMs));
 
-    if (protectActive) {
-      protectTimer = setTimeout(() => {
-        if (settled) return;
-        protectActive = false;
-        if (heldPositive !== null) {
-          finish(heldPositive);
+    void executeUpstreamLeg(
+      'primary',
+      upstreams.primary,
+      queryWire,
+      primaryCtrl.signal,
+      startedAt,
+      blockedCidrs,
+      connectFn,
+      accept,
+      () => {
+        filtered = true;
+      },
+    ).then((res) => {
+      primaryDone = true;
+      if (settled) return;
+
+      if (res !== null) {
+        finish(res);
+        return;
+      }
+
+      if (bufferedFallback !== null) {
+        finish(bufferedFallback);
+        return;
+      }
+
+      if (fallbackDone) {
+        finish({
+          ok: false,
+          upstream: 'none',
+          time: Date.now() - startedAt,
+          filtered,
+        });
+      }
+    });
+
+    void executeUpstreamLeg(
+      'fallback',
+      upstreams.fallback,
+      queryWire,
+      fallbackCtrl.signal,
+      startedAt,
+      blockedCidrs,
+      connectFn,
+      accept,
+      () => {
+        filtered = true;
+      },
+    ).then((res) => {
+      fallbackDone = true;
+      if (settled) return;
+
+      if (res !== null) {
+        if (primaryDone) {
+          finish(res);
+          return;
         }
-      }, Math.max(0, ecsProtectMs));
-    }
-
-    for (let idx = 0; idx < selected.length; idx++) {
-      const endpoint = selected[idx]!;
-      const ctrl = controllers[idx]!;
-
-      void (async () => {
-        try {
-          const parsedTarget = parseUpstreamUrl(endpoint.url);
-          const respWire =
-            parsedTarget.kind === 'doh'
-              ? await queryDohEndpoint(parsedTarget.url, queryWire, ctrl.signal)
-              : await querySocketEndpoint(parsedTarget, queryWire, ctrl.signal, connectFn);
-
-          if (settled || respWire === null) return;
-
-          const evalRes = evaluateUpstreamResponse(respWire, queryWire, blockedCidrs);
-          if (!evalRes.passed) {
-            if (evalRes.reason === 'blocked_ip') {
-              filtered = true;
-            }
-            return;
-          }
-
-          if (evalRes.classification === 'positive') {
-            if (accept && !accept(evalRes, respWire)) {
-              filtered = true;
-              return;
-            }
-
-            const posResult: Extract<DualPathResult, { ok: true }> = {
-              ok: true,
-              wire: respWire,
-              time: Date.now() - startedAt,
-              classification: 'positive',
-              rcode: evalRes.rcode,
-              answerCount: evalRes.answerCount,
-              ips: evalRes.ips,
-            };
-
-            if (endpoint.ecs || !protectActive || ecsSettled) {
-              pathDone[idx] = true;
-              if (endpoint.ecs) ecsSettled = true;
-              finish(posResult);
-              return;
-            }
-
-            heldPositive = posResult;
-          } else {
-            const negResult: Extract<DualPathResult, { ok: true }> = {
-              ok: true,
-              wire: respWire,
-              time: Date.now() - startedAt,
-              classification: 'negative',
-              rcode: evalRes.rcode,
-              answerCount: evalRes.answerCount,
-              ips: evalRes.ips,
-            };
-            if (heldNegative === null || (endpoint.ecs && !heldNegativeIsEcs)) {
-              heldNegative = negResult;
-              heldNegativeIsEcs = endpoint.ecs;
-            }
-          }
-        } catch {
-          // Network, socket, abort, or framing failure: let sibling/timeout handle it.
-        } finally {
-          pathDone[idx] = true;
-          if (endpoint.ecs) ecsSettled = true;
-          pendingCount--;
-
-          if (!settled) {
-            if (ecsSettled && heldPositive !== null) {
-              finish(heldPositive);
-            } else if (pendingCount === 0) {
-              if (heldPositive !== null) {
-                finish(heldPositive);
-              } else if (heldNegative !== null) {
-                finish(heldNegative);
-              } else {
-                const elapsed = Date.now() - startedAt;
-                console.warn(
-                  `[upstream] all ${selected.length} path(s) failed in ${elapsed}ms${filtered ? ' (filtered)' : ''}`,
-                );
-                finish({ ok: false, time: elapsed, filtered });
-              }
-            }
-          }
+        bufferedFallback = res;
+        if (primaryGraceMs <= 0) {
+          finish(bufferedFallback);
+          return;
         }
-      })();
-    }
+        graceTimer = setTimeout(() => {
+          if (!settled && bufferedFallback !== null) {
+            finish(bufferedFallback);
+          }
+        }, primaryGraceMs);
+        return;
+      }
+
+      if (primaryDone) {
+        finish({
+          ok: false,
+          upstream: 'none',
+          time: Date.now() - startedAt,
+          filtered,
+        });
+      }
+    });
+  });
+}
+
+/**
+ * Query a single upstream endpoint (DoH, DoT, or DNS-over-TCP) with timeout and validation.
+ */
+export async function querySingleUpstream(
+  queryWire: Uint8Array,
+  endpoint: UpstreamTarget,
+  options?: SingleUpstreamOptions,
+): Promise<PrimaryFallbackResult> {
+  const timeoutMs = options?.timeoutMs ?? UPSTREAMS.hardTimeoutMs;
+  const blockedCidrs = options?.blockedCidrs ?? BLOCKED_CIDRS;
+  const connectFn = options?.connectFn;
+  const accept = options?.accept;
+
+  const startedAt = Date.now();
+  const ctrl = new AbortController();
+  let filtered = false;
+  let done = false;
+
+  return new Promise<PrimaryFallbackResult>((resolve) => {
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+      resolve({
+        ok: false,
+        upstream: 'none',
+        time: Date.now() - startedAt,
+        filtered,
+      });
+    }, Math.max(0, timeoutMs));
+
+    void executeUpstreamLeg(
+      'primary',
+      endpoint,
+      queryWire,
+      ctrl.signal,
+      startedAt,
+      blockedCidrs,
+      connectFn,
+      accept,
+      () => {
+        filtered = true;
+      },
+    ).then((res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (res !== null) {
+        resolve(res);
+      } else {
+        resolve({
+          ok: false,
+          upstream: 'none',
+          time: Date.now() - startedAt,
+          filtered,
+        });
+      }
+    });
   });
 }

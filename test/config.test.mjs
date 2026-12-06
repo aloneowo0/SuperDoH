@@ -96,6 +96,19 @@ function bigIntToV6Bytes(bn) {
   return bytes;
 }
 
+function collectFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFiles(full));
+    } else {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
 describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
   it('compileCidrIntervals sorts, deduplicates, and merges overlapping/adjacent IPv4 & IPv6 CIDRs', () => {
     const compiled = compileCidrIntervals([
@@ -173,7 +186,6 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.match(ts, /0x1010100, 0x10101ff/);
     assert.match(ts, /0x26064700000000000000000000000000n/);
 
-    // Verify generated output compiles cleanly with esbuild without syntax/type errors
     const transformed = esbuild.transformSync(ts, { loader: 'ts', format: 'esm' });
     assert.match(transformed.code, /CF_CIDRS/);
   });
@@ -183,11 +195,11 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.deepEqual(extractCealingGoogleRules('not-an-array'), []);
 
     const rules = extractCealingGoogleRules([
-      [['*example.org'], 'ex.org', '192.0.2.1'], // non-Google ignored
-      [['*google.com'], 'g.cn', '[2001:db8::1]'], // bracketed IPv6 ignored
-      [['*google.com'], 'g.cn', ''], // empty IP ignored
+      [['*example.org'], 'ex.org', '192.0.2.1'],
+      [['*google.com'], 'g.cn', '[2001:db8::1]'],
+      [['*google.com'], 'g.cn', ''],
       [['*google.com#$', '^excluded.google.com', '*youtube.com'], 'g.cn', '142.250.4.100'],
-      [['*gstatic.com', '*youtube.com'], 'g.cn', '142.250.4.100'], // same ip+sni -> merged + deduped
+      [['*gstatic.com', '*youtube.com'], 'g.cn', '142.250.4.100'],
       [['*gemini.google.com'], '', '47.102.115.14'],
     ]);
 
@@ -210,14 +222,14 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     });
   });
 
-  it('generateGoogleProxyTs emits valid TypeScript with deduplicated GOOGLE_MATCH_DOMAINS', () => {
+  it('generateGoogleProxyTs emits valid TypeScript using GoogleProxyRule and deduplicated GOOGLE_MATCH_DOMAINS', () => {
     const ts = generateGoogleProxyTs([
       { domains: ['gemini.google.com', 'google.com'], ips: ['47.102.115.14'] },
-      { domains: ['google.com', 'youtube.com'], ips: ['142.250.4.100'] },
+      { domains: ['google.com', 'youtube.com'], ips: ['google.spacetime.cc.cd'] },
     ]);
 
-    assert.match(ts, /import type \{ StaticAddressRule \} from '\.\.\/types\.js';/);
-    assert.match(ts, /export const GOOGLE_PROXY_RULES: readonly StaticAddressRule\[\] =/);
+    assert.match(ts, /import type \{ GoogleProxyRule \} from '\.\.\/types\.js';/);
+    assert.match(ts, /export const GOOGLE_PROXY_RULES: readonly GoogleProxyRule\[\] =/);
     assert.match(ts, /export const GOOGLE_MATCH_DOMAINS: readonly string\[\] =/);
 
     const transformed = esbuild.transformSync(ts, { loader: 'ts', format: 'esm' });
@@ -225,7 +237,6 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.match(transformed.code, /GOOGLE_MATCH_DOMAINS/);
 
     const countGoogle = ts.match(/'google\.com'/g)?.length ?? 0;
-    // Appears twice in GOOGLE_PROXY_RULES + once in GOOGLE_MATCH_DOMAINS
     assert.equal(countGoogle, 3);
   });
 
@@ -406,7 +417,6 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.ok(cidrsMod.META_CIDRS.v6.length > 0, 'META_CIDRS.v6 must be non-empty');
     assert.ok(configMod.BLOCKED_CIDRS.v6.length > 0, 'BLOCKED_CIDRS.v6 must be non-empty');
 
-    // Verify boundary matching via matchCompiledBytes across every dataset
     for (const compiled of [
       cidrsMod.CF_CIDRS,
       cidrsMod.CFT_CIDRS,
@@ -428,7 +438,6 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       }
     }
 
-    // Known IPv4/IPv6 sample checks via matchCompiledIp
     assert.equal(cidrUtil.matchCompiledIp('1.1.1.1', cidrsMod.CF_CIDRS), true);
     assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.CF_CIDRS), false);
     assert.equal(cidrUtil.matchCompiledIp('57.144.44.1', cidrsMod.META_CIDRS), true);
@@ -446,66 +455,71 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.equal(cidrUtil.matchCompiledIp('not-an-ip', configMod.BLOCKED_CIDRS), false);
     assert.equal(cidrUtil.matchCompiledBytes([1, 2, 3], configMod.BLOCKED_CIDRS), false);
 
-    // Runtime compileCidrs matches expected behavior
     const custom = cidrUtil.compileCidrs(['203.0.113.0/24', '203.0.114.0/24', '2001:db8::/32']);
     assertCompiledCidrsInvariants('custom', custom);
-    assert.equal(custom.v4.length, 2); // adjacent /24s merged into one /23
+    assert.equal(custom.v4.length, 2);
     assert.equal(cidrUtil.matchCompiledIp('203.0.113.42', custom), true);
     assert.equal(cidrUtil.matchCompiledIp('203.0.114.99', custom), true);
     assert.equal(cidrUtil.matchCompiledIp('203.0.115.1', custom), false);
     assert.equal(cidrUtil.matchCompiledIp('2001:db8::1', custom), true);
   });
 
-  it('DEFAULT_CONFIG, SERVICE_PROFILES, and GOOGLE_PROXY_RULES are statically valid', async () => {
+  it('DEFAULT_CONFIG, specialDomains, metaEcsGroups, preferredDomains, and GOOGLE_PROXY_RULES are statically valid', async () => {
     const configMod = await bundleAndImportTs('src/config.ts');
     const googleMod = await bundleAndImportTs('src/data/google-proxy.ts');
 
     const cfg = configMod.DEFAULT_CONFIG;
-    assert.ok(Array.isArray(cfg.upstreams) && cfg.upstreams.length >= 2);
-    assert.ok(cfg.upstreams.some((u) => u.ecs === true), 'must have at least 1 ECS upstream');
-    assert.deepEqual(
-      cfg.upstreams.map((u) => ({ name: u.name, url: u.url, ecs: u.ecs })),
-      [
-        { name: 'google', url: 'https://dns.google/dns-query', ecs: true },
-        { name: 'opendns', url: 'https://dns.opendns.com/dns-query', ecs: false },
-      ],
-    );
-    for (const u of cfg.upstreams) {
-      assert.ok(u.name.length > 0);
-      assert.match(
-        u.url,
-        /^(?:https|tls|dot|tcp):\/\//,
-        `upstream ${u.name} must use https://, tls://, dot://, or tcp://`,
-      );
-    }
+    assert.deepEqual(cfg.upstreams.primary, {
+      name: 'google',
+      url: 'https://dns.google/dns-query',
+    });
+    assert.deepEqual(cfg.upstreams.fallback, {
+      name: 'quad9',
+      url: 'https://dns12.quad9.net/dns-query',
+    });
+    assert.equal(cfg.upstreams.primaryGraceMs, 10);
+    assert.ok(cfg.upstreams.hardTimeoutMs > 0);
+    assert.match(cfg.upstreams.primary.url, /^(?:https|tls|dot|tcp):\/\//);
+    assert.match(cfg.upstreams.fallback.url, /^(?:https|tls|dot|tcp):\/\//);
 
     assert.equal(cfg.ecsPrefix4, 24);
     assert.equal(cfg.ecsPrefix6, 56);
-    assert.ok(cfg.ecsProtectMs >= 0);
-    assert.ok(cfg.hardTimeoutMs > 0);
     assert.ok(cfg.preferredTimeoutMs > 0);
+    assert.ok(cfg.probeTimeoutMs > 0);
+    assert.equal(cfg.allowPlaintextFallback, false);
 
-    assert.ok(Array.isArray(cfg.profiles) && cfg.profiles.length >= 5);
-    const ids = cfg.profiles.map((p) => p.id);
-    assert.equal(new Set(ids).size, ids.length, 'profile IDs must be unique');
-    for (const profile of cfg.profiles) {
-      assert.ok(Array.isArray(profile.regions) && profile.regions.length > 0);
-      assert.ok(
-        (profile.match.domains?.length ?? 0) > 0 || profile.match.cidrs !== undefined,
-        `profile ${profile.id} must define domains or cidrs match`,
-      );
-      if (profile.address?.kind === 'preferred') {
-        assert.ok(profile.address.domain.length > 0);
-      } else if (profile.address?.kind === 'static') {
-        assert.ok(['prepend', 'merge-cidr', 'replace'].includes(profile.address.mode));
-        assert.ok(Array.isArray(profile.address.rules));
-      }
-      if (profile.ech?.kind === 'dns') {
-        assert.ok(profile.ech.domain.length > 0);
-      } else if (profile.ech?.kind === 'tls-probe') {
-        assert.ok(profile.ech.targets.length > 0);
-      }
+    assert.ok(Array.isArray(cfg.specialDomains) && cfg.specialDomains.length >= 4);
+    for (const rule of cfg.specialDomains) {
+      assert.ok(Array.isArray(rule.domains) && rule.domains.length > 0);
+      assert.ok(['cf', 'meta', 'google', 'cft', 'vrc'].includes(rule.group));
+      assert.equal(typeof rule.v4Only, 'boolean');
     }
+    const xRule = cfg.specialDomains.find((r) => r.domains.includes('x.com'));
+    assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true);
+    assert.ok(xRule.domains.includes('twitter.com'));
+    assert.ok(xRule.domains.includes('twimg.com'));
+    assert.ok(xRule.domains.includes('t.co'));
+
+    const pixivRule = cfg.specialDomains.find((r) => r.domains.includes('pixiv.net'));
+    assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true);
+
+    const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
+    assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === true);
+
+    const googleRule = cfg.specialDomains.find((r) => r.domains.includes('google.com'));
+    assert.ok(googleRule && googleRule.group === 'google' && googleRule.v4Only === true);
+
+    assert.ok(Array.isArray(cfg.metaEcsGroups) && cfg.metaEcsGroups.length >= 3);
+    for (const g of cfg.metaEcsGroups) {
+      assert.ok(typeof g.label === 'string' && g.label.length > 0);
+      assert.match(g.subnet, /^\d+\.\d+\.\d+\.\d+$/);
+    }
+
+    assert.deepEqual(cfg.preferredDomains, {
+      cf: 'cloudflare.182682.xyz',
+      cft: 'worker.cloudfront.182682.xyz',
+      vrc: 'worker.vercel.182682.xyz',
+    });
 
     assert.ok(Array.isArray(googleMod.GOOGLE_PROXY_RULES) && googleMod.GOOGLE_PROXY_RULES.length > 0);
     const allRuleDomains = new Set();
@@ -523,8 +537,8 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
   });
 });
 
-describe('repo cleanup, wrangler.jsonc & zero-codegen build verification', () => {
-  it('obsolete frontend, config codegen, logger, and legacy routing files are deleted', () => {
+describe('repo cleanup, wrangler.jsonc, public/ camouflage & zero test backdoors', () => {
+  it('legacy src/doh.ts, src/profile.ts, and obsolete files are deleted and zero __reset*ForTests backdoors exist in src/', () => {
     const deletedPaths = [
       'frontend',
       'superdoh.config.js',
@@ -536,6 +550,8 @@ describe('repo cleanup, wrangler.jsonc & zero-codegen build verification', () =>
       'src/auto.ts',
       'src/cdn.ts',
       'src/meta-route.ts',
+      'src/doh.ts',
+      'src/profile.ts',
     ];
     for (const rel of deletedPaths) {
       assert.equal(
@@ -544,9 +560,20 @@ describe('repo cleanup, wrangler.jsonc & zero-codegen build verification', () =>
         `Obsolete path must be deleted: ${rel}`,
       );
     }
+
+    const srcFiles = collectFiles(path.join(REPO_ROOT, 'src')).filter((f) => f.endsWith('.ts'));
+    assert.ok(srcFiles.length >= 8);
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      assert.doesNotMatch(
+        content,
+        /__reset\w*ForTests/,
+        `Production file ${path.relative(REPO_ROOT, file)} must not contain __reset*ForTests backdoors`,
+      );
+    }
   });
 
-  it('package.json and wrangler.jsonc contain zero config codegen and enforce no_nodejs_compat', () => {
+  it('package.json and wrangler.jsonc satisfy static-assets, no_nodejs_compat, ENTRANCE, and zero-storage/cron invariants', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.scripts.build, 'npm run build:packages');
     assert.equal(pkg.scripts['build:config'], undefined);
@@ -556,8 +583,59 @@ describe('repo cleanup, wrangler.jsonc & zero-codegen build verification', () =>
     const wranglerRaw = fs.readFileSync(path.join(REPO_ROOT, 'wrangler.jsonc'), 'utf8');
     const wrangler = JSON.parse(wranglerRaw);
     assert.equal(wrangler.main, 'src/index.ts');
+    assert.equal(wrangler.compatibility_date, '2026-10-19');
     assert.deepEqual(wrangler.compatibility_flags, ['no_nodejs_compat', 'no_nodejs_compat_v2']);
     assert.equal(wrangler.build?.command, 'npm run build:packages');
     assert.equal(wrangler.observability?.enabled, true);
+    assert.deepEqual(wrangler.assets, {
+      directory: './public',
+      binding: 'ASSETS',
+      html_handling: 'auto-trailing-slash',
+      not_found_handling: '404-page',
+    });
+    assert.equal(wrangler.vars?.ENTRANCE, '/aloneowo');
+    assert.equal(wrangler.kv_namespaces, undefined);
+    assert.equal(wrangler.d1_databases, undefined);
+    assert.equal(wrangler.r2_buckets, undefined);
+    assert.equal(wrangler.durable_objects, undefined);
+    assert.equal(wrangler.triggers, undefined);
+  });
+
+  it('public/ static camouflage files exist, are valid, and contain zero DoH/DNS/Proxy/Cloudflare/Workers/SuperDoH/ECH/ENTRANCE terms', () => {
+    const publicDir = path.join(REPO_ROOT, 'public');
+    const expectedFiles = [
+      'index.html',
+      '404.html',
+      'robots.txt',
+      'style.css',
+      'favicon.svg',
+      'favicon.ico',
+    ];
+    for (const file of expectedFiles) {
+      const fullPath = path.join(publicDir, file);
+      assert.ok(fs.existsSync(fullPath), `Missing public asset: ${file}`);
+      assert.ok(fs.statSync(fullPath).size > 0, `Empty public asset: ${file}`);
+    }
+
+    const indexHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+    const notFoundHtml = fs.readFileSync(path.join(publicDir, '404.html'), 'utf8');
+    assert.match(indexHtml, /^<!doctype html>/i);
+    assert.match(notFoundHtml, /^<!doctype html>/i);
+
+    const forbiddenPattern =
+      /\b(?:doh|dns|proxy|cloudflare|workers?|superdoh|ech|aloneowo)\b/i;
+    for (const textFile of ['index.html', '404.html', 'robots.txt', 'style.css', 'favicon.svg']) {
+      const content = fs.readFileSync(path.join(publicDir, textFile), 'utf8');
+      assert.doesNotMatch(
+        content,
+        forbiddenPattern,
+        `public/${textFile} must not contain DoH/DNS/Proxy/Cloudflare/Workers/SuperDoH/ECH/ENTRANCE terms`,
+      );
+      assert.equal(
+        content.toLowerCase().includes('aloneowo'),
+        false,
+        `public/${textFile} must not leak ENTRANCE`,
+      );
+    }
   });
 });

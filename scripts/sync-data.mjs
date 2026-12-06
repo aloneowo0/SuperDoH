@@ -424,9 +424,9 @@ export function generateGoogleProxyTs(rules) {
  * Generated on demand by scripts/sync-data.mjs — committed for zero-network builds.
  */
 
-import type { StaticAddressRule } from '../types.js';
+import type { GoogleProxyRule } from '../types.js';
 
-export const GOOGLE_PROXY_RULES: readonly StaticAddressRule[] = [
+export const GOOGLE_PROXY_RULES: readonly GoogleProxyRule[] = [
 ${ruleBlocks.join('\n')}
 ];
 

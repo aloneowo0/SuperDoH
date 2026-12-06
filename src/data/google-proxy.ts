@@ -3,9 +3,9 @@
  * Generated on demand by scripts/sync-data.mjs — committed for zero-network builds.
  */
 
-import type { StaticAddressRule } from '../types.js';
+import type { GoogleProxyRule } from '../types.js';
 
-export const GOOGLE_PROXY_RULES: readonly StaticAddressRule[] = [
+export const GOOGLE_PROXY_RULES: readonly GoogleProxyRule[] = [
   {
     domains: ['gemini.google.com', 'geminiweb-pa.clients6.google.com'],
     ips: ['47.102.115.14'],
