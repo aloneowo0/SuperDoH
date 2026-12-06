@@ -302,7 +302,8 @@ export const YOUTUBE_GGC_DOMAINS = Object.freeze([
 ]);
 
 /**
- * YouTube web, API, thumbnail, and avatar GFE domains supporting hybrid dual-stack routing:
+ * YouTube web, API, thumbnail, avatar, and IPv4-TLS-dropped Google/shortlink GFE domains
+ * supporting hybrid dual-stack routing:
  * `A` -> IPv4 relay (`47.102.115.14`), `AAAA` -> clean GFE IPv6 (`google.spacetime.cc.cd`),
  * and `HTTPS(65)` -> `1 . alpn="h3,h2" ipv6hint=<v6>` (no `ipv4hint`).
  */
@@ -315,6 +316,15 @@ export const YOUTUBE_HYBRID_DOMAINS = Object.freeze([
   'i.ytimg.com',
   'ytimg.l.google.com',
   'yt3.ggpht.com',
+  'youtu.be',
+  'yt.be',
+  'g.co',
+  'goo.gl',
+  'gcr.io',
+  'web.dev',
+  'translate.goog',
+  'usercontent.goog',
+  'pki.goog',
 ]);
 
 /**
@@ -434,11 +444,9 @@ export const GOOGLE_DIRECT_SUPPLEMENTS = Object.freeze([
   'googleapis.com',
   'googleusercontent.com',
 
-  // SNI-unblocked YouTube static shards, shortlinks & country portals
+  // SNI-unblocked YouTube static shards & country portals
   'ytimg.com',
   'ggpht.com',
-  'youtu.be',
-  'yt.be',
   'youtubekids.com',
   'youtubegaming.com',
   'youtubeeducation.com',
@@ -455,22 +463,15 @@ export const GOOGLE_DIRECT_SUPPLEMENTS = Object.freeze([
   'chromium.org',
   'chrome.com',
   'golang.org',
-  'gcr.io',
   'pkg.dev',
   'tensorflow.org',
   'bazel.build',
   'run.app',
-  'g.co',
-  'goo.gl',
   'g.dev',
-  'web.dev',
   'domains.google',
   'research.google',
   'about.google',
-  'translate.goog',
-  'usercontent.goog',
   'recaptcha.net',
-  'pki.goog',
   'redirector.gvt1.com',
   'gvt2.com',
   'doubleclick.net',

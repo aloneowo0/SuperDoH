@@ -2595,6 +2595,15 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
             'i.ytimg.com',
             'ytimg.l.google.com',
             'yt3.ggpht.com',
+            'youtu.be',
+            'yt.be',
+            'g.co',
+            'goo.gl',
+            'gcr.io',
+            'web.dev',
+            'translate.goog',
+            'usercontent.goog',
+            'pki.goog',
           ].includes(q.name)
         ) {
           if (q.rtype === dns.TYPES.A) {
@@ -2861,6 +2870,15 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         'i.ytimg.com',
         'ytimg.l.google.com',
         'yt3.ggpht.com',
+        'youtu.be',
+        'yt.be',
+        'g.co',
+        'goo.gl',
+        'gcr.io',
+        'web.dev',
+        'translate.goog',
+        'usercontent.goog',
+        'pki.goog',
       ]) {
         const hybA = await postDohWire(mf, dns.query(hybridDomain, 'A', { id: 0x5130 }), {
           cf: { country: 'CN' },

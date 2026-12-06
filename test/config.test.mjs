@@ -214,7 +214,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
       [['*google.com'], 'g.cn', '[2001:db8::1]'],
       [['*google.com'], 'g.cn', ''],
       [
-        ['#*google*', '*google.com#$', '^excluded.google.com', '*youtube.com', '*googlevideo.com', '*c.youtube.com', '*.ggpht.com'],
+        ['#*google*', '*google.com#$', '^excluded.google.com', '*youtube.com', '*youtu.be', '*googlevideo.com', '*c.youtube.com', '*.ggpht.com'],
         'g.cn',
         '142.250.4.100',
       ],
@@ -633,11 +633,25 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       'i.ytimg.com',
       'ytimg.l.google.com',
       'yt3.ggpht.com',
+      'youtu.be',
+      'yt.be',
+      'g.co',
+      'goo.gl',
+      'gcr.io',
+      'web.dev',
+      'translate.goog',
+      'usercontent.goog',
+      'pki.goog',
     ]);
     for (const ggcDomain of googleMod.YOUTUBE_GGC_DOMAINS) {
       assert.ok(!googleMod.GOOGLE_RELAY_DOMAINS.includes(ggcDomain));
       assert.ok(!googleMod.GOOGLE_DIRECT_DOMAINS.includes(ggcDomain));
       assert.ok(!googleMod.GOOGLE_MATCH_DOMAINS.includes(ggcDomain));
+    }
+    for (const hybridDomain of googleMod.YOUTUBE_HYBRID_DOMAINS) {
+      assert.ok(!googleMod.GOOGLE_RELAY_DOMAINS.includes(hybridDomain));
+      assert.ok(!googleMod.GOOGLE_DIRECT_DOMAINS.includes(hybridDomain));
+      assert.ok(googleMod.GOOGLE_MATCH_DOMAINS.includes(hybridDomain));
     }
     assert.deepEqual(googleMod.GOOGLE_PROXY_RULES[0], {
       domains: [...googleMod.YOUTUBE_HYBRID_DOMAINS],
