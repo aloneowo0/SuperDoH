@@ -144,10 +144,10 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
 ];
 
 export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [
+  { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },
+  { label: 'tw-fet', subnet: '110.24.0.0', v4: true, v6: true },
   { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
   { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: true },
-  { label: 'us-lax', subnet: '64.71.128.0', v4: true, v6: true },
-  { label: 'us-sjc', subnet: '208.67.222.0', v4: true, v6: true },
 ];
 
 export const PREFERRED_DOMAINS: PreferredDomainsConfig = {

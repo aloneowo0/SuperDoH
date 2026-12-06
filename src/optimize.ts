@@ -425,6 +425,27 @@ function canonicalizeMetaLookupDomain(normalizedQname: string): string {
   return normalizedQname;
 }
 
+function isPreferredMetaV4(ip: Uint8Array): boolean {
+  return ip.length === 4 && ip[0] === 57 && (ip[1]! & 0xfc) === 144;
+}
+
+/**
+ * Stable-partition Meta IPv4s so preferred `57.144.0.0/14` (`57.144.*`–`57.147.*`) addresses
+ * precede legacy Meta ranges (`157.240.*`, `31.13.*`, `163.70.*`, etc.) while preserving region order.
+ */
+function partitionPreferredMetaV4(ips: readonly Uint8Array[]): Uint8Array[] {
+  const preferred: Uint8Array[] = [];
+  const legacy: Uint8Array[] = [];
+  for (const ip of ips) {
+    if (isPreferredMetaV4(ip)) {
+      preferred.push(ip);
+    } else {
+      legacy.push(ip);
+    }
+  }
+  return legacy.length === 0 ? preferred : [...preferred, ...legacy];
+}
+
 async function resolveMetaMultiRegion(
   qname: string,
   v4Only: boolean,
@@ -438,7 +459,7 @@ async function resolveMetaMultiRegion(
   const ecsSig = config.metaEcsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
-  const cacheKey = `meta:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
+  const cacheKey = `meta2:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -493,7 +514,11 @@ async function resolveMetaMultiRegion(
         }
       }
 
-      const value: AddressSet = { v4, v6: v4Only ? [] : v6, ttl: 1200 };
+      const value: AddressSet = {
+        v4: partitionPreferredMetaV4(v4),
+        v6: v4Only ? [] : v6,
+        ttl: 1200,
+      };
       if (!isValidAddressSet(value, v4Only)) {
         return null;
       }

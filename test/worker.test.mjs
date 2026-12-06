@@ -2345,7 +2345,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
     });
   });
 
-  it('optimizes Meta via KR-KT + JP-IIJ + US-LAX + US-SJC dual-stack ECS 6+2 batching (plus >6 custom batching & optional preferredDomains.meta), Google proxy rules, and passthrough for non-A/AAAA/HTTPS qtypes', async () => {
+  it('optimizes Meta via HK-HKT + TW-FET + KR-KT + JP-IIJ dual-stack ECS 6+2 batching (plus 57.144.0.0/14 front-sorting, >6 custom batching & optional preferredDomains.meta), Google proxy rules, and passthrough for non-A/AAAA/HTTPS qtypes', async () => {
     // 1. Default Meta multi-region ECS + Google proxy rules + TXT/MX passthrough
     await withSpyMiniflare({}, async (mf, ctrl) => {
       const metaEcsCalls = [];
@@ -2370,29 +2370,29 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
             const ecs = dns.edns.ecs.get(qMsg);
             metaEcsCalls.push(`${ecs?.address}:${q.rtype}`);
             if (q.rtype === dns.TYPES.A) {
-              if (ecs?.address === '168.126.63.0') {
+              if (ecs?.address === '218.102.0.0') {
                 await sleep(8);
                 return dnsWireResponse(
                   makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.188.34', '198.51.100.250'], 60)),
                 );
               }
-              if (ecs?.address === '210.130.1.0') {
+              if (ecs?.address === '110.24.0.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.96.34', '198.51.100.250'], 60)),
                 );
               }
-              if (ecs?.address === '64.71.128.0') {
+              if (ecs?.address === '168.126.63.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.145.20.34'], 60)),
                 );
               }
-              if (ecs?.address === '208.67.222.0') {
+              if (ecs?.address === '210.130.1.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.248.34'], 60)),
                 );
               }
             } else {
-              if (ecs?.address === '168.126.63.0') {
+              if (ecs?.address === '218.102.0.0') {
                 await sleep(8);
                 return dnsWireResponse(
                   makeDnsAnswerWire(
@@ -2405,7 +2405,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
                   ),
                 );
               }
-              if (ecs?.address === '210.130.1.0') {
+              if (ecs?.address === '110.24.0.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(
                     qMsg,
@@ -2417,7 +2417,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
                   ),
                 );
               }
-              if (ecs?.address === '64.71.128.0') {
+              if (ecs?.address === '168.126.63.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(
                     qMsg,
@@ -2429,7 +2429,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
                   ),
                 );
               }
-              if (ecs?.address === '208.67.222.0') {
+              if (ecs?.address === '210.130.1.0') {
                 return dnsWireResponse(
                   makeDnsAnswerWire(
                     qMsg,
@@ -2444,6 +2444,37 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
             }
           } finally {
             metaInFlight--;
+          }
+        }
+
+        if (q.name === 'www.facebook.com' && (q.rtype === dns.TYPES.A || q.rtype === dns.TYPES.AAAA)) {
+          const ecs = dns.edns.ecs.get(qMsg)?.address;
+          if (q.rtype === dns.TYPES.A) {
+            if (ecs === '218.102.0.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.0.35', '57.144.64.1'], 60)));
+            }
+            if (ecs === '110.24.0.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['31.13.87.36'], 60)));
+            }
+            if (ecs === '168.126.63.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.145.12.1', '163.70.128.35'], 60)));
+            }
+            if (ecs === '210.130.1.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.244.1'], 60)));
+            }
+          } else {
+            if (ecs === '218.102.0.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f35e:1:face:b00c:0:25de'], 60)));
+            }
+            if (ecs === '110.24.0.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f217:1:face:b00c:0:25de'], 60)));
+            }
+            if (ecs === '168.126.63.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f37c:1:face:b00c:0:25de'], 60)));
+            }
+            if (ecs === '210.130.1.0') {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:1:face:b00c:0:25de'], 60)));
+            }
           }
         }
 
@@ -2655,7 +2686,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         return new MfResponse(`unexpected ${host} ${q.name}:${q.rtype}`, { status: 500 });
       });
 
-      // Meta A & AAAA: KR-KT -> JP-IIJ -> US-LAX -> US-SJC dual-stack proximity order (6+2 batching), filtered to META_CIDRS, deduplicated, TTL 1200 (20m)
+      // Meta A & AAAA: HK-HKT -> TW-FET -> KR-KT -> JP-IIJ dual-stack proximity order (6+2 batching), filtered to META_CIDRS, deduplicated, TTL 1200 (20m)
       const igA = await postDohWire(mf, dns.query('instagram.com', 'A', { id: 0x5101 }), {
         cf: { country: 'CN' },
       });
@@ -2672,14 +2703,14 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.deepEqual(
         new Set(metaEcsCalls),
         new Set([
+          `218.102.0.0:${dns.TYPES.A}`,
+          `218.102.0.0:${dns.TYPES.AAAA}`,
+          `110.24.0.0:${dns.TYPES.A}`,
+          `110.24.0.0:${dns.TYPES.AAAA}`,
           `168.126.63.0:${dns.TYPES.A}`,
           `168.126.63.0:${dns.TYPES.AAAA}`,
           `210.130.1.0:${dns.TYPES.A}`,
           `210.130.1.0:${dns.TYPES.AAAA}`,
-          `64.71.128.0:${dns.TYPES.A}`,
-          `64.71.128.0:${dns.TYPES.AAAA}`,
-          `208.67.222.0:${dns.TYPES.A}`,
-          `208.67.222.0:${dns.TYPES.AAAA}`,
         ]),
       );
 
@@ -2713,6 +2744,51 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         '2a03:2880:f38c:22:face:b00c:0:4420',
       ]);
       assert.equal(ech.extractHttpsEch(igHttpsMsg).length, 1);
+
+      // Meta 57.144.0.0/14 front-sorting: earlier legacy IPs (157.240.*, 31.13.*, 163.70.*) stay at the tail
+      // in relative region order while 57.144.* / 57.145.* sort to the front; v6 remains in HK->TW->KR->JP order
+      const fbA = await postDohWire(mf, dns.query('www.facebook.com', 'A', { id: 0x5110 }), {
+        cf: { country: 'CN' },
+      });
+      const fbAMsg = dns.parse(new Uint8Array(await fbA.arrayBuffer()));
+      assert.deepEqual(fbAMsg.answers.map((a) => a.rdata.A.addr), [
+        '57.144.64.1',
+        '57.145.12.1',
+        '57.144.244.1',
+        '157.240.0.35',
+        '31.13.87.36',
+        '163.70.128.35',
+      ]);
+
+      const fbAaaa = await postDohWire(mf, dns.query('www.facebook.com', 'AAAA', { id: 0x5111 }), {
+        cf: { country: 'CN' },
+      });
+      const fbAaaaMsg = dns.parse(new Uint8Array(await fbAaaa.arrayBuffer()));
+      assert.deepEqual(fbAaaaMsg.answers.map((a) => a.rdata.Aaaa.addr), [
+        '2a03:2880:f35e:1:face:b00c:0:25de',
+        '2a03:2880:f217:1:face:b00c:0:25de',
+        '2a03:2880:f37c:1:face:b00c:0:25de',
+        '2a03:2880:f38a:1:face:b00c:0:25de',
+      ]);
+
+      const fbHttps = await postDohWire(mf, dns.query('www.facebook.com', 'HTTPS', { id: 0x5112 }), {
+        cf: { country: 'CN' },
+      });
+      const fbHttpsMsg = dns.parse(new Uint8Array(await fbHttps.arrayBuffer()));
+      assert.deepEqual(dns.svcb.getParam(fbHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), [
+        '57.144.64.1',
+        '57.145.12.1',
+        '57.144.244.1',
+        '157.240.0.35',
+        '31.13.87.36',
+        '163.70.128.35',
+      ]);
+      assert.deepEqual(dns.svcb.getParam(fbHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT), [
+        '2a03:2880:f35e:1:face:b00c:0:25de',
+        '2a03:2880:f217:1:face:b00c:0:25de',
+        '2a03:2880:f37c:1:face:b00c:0:25de',
+        '2a03:2880:f38a:1:face:b00c:0:25de',
+      ]);
 
       // Meta CIDR-classified domain whose upstream HTTPS had alpn=['h3', 'h2'] still forces alpn=['h2']
       const metaH3Https = await postDohWire(mf, dns.query('meta-h3.example', 'HTTPS', { id: 0x5105 }), {
@@ -3186,36 +3262,36 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? null;
           igEcsQueries.push(`${ecsAddr}:${q.rtype}`);
           if (q.rtype === dns.TYPES.A) {
-            if (ecsAddr === '168.126.63.0') {
+            if (ecsAddr === '218.102.0.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.188.34'], 300)));
             }
-            if (ecsAddr === '210.130.1.0') {
+            if (ecsAddr === '110.24.0.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.96.34'], 300)));
             }
-            if (ecsAddr === '64.71.128.0') {
+            if (ecsAddr === '168.126.63.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.145.20.34'], 300)));
             }
-            if (ecsAddr === '208.67.222.0') {
+            if (ecsAddr === '210.130.1.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.248.34'], 300)));
             }
           }
           if (q.rtype === dns.TYPES.AAAA) {
-            if (ecsAddr === '168.126.63.0') {
+            if (ecsAddr === '218.102.0.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f35e:22:face:b00c:0:4420'], 300)),
               );
             }
-            if (ecsAddr === '210.130.1.0') {
+            if (ecsAddr === '110.24.0.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:22:face:b00c:0:4420'], 300)),
               );
             }
-            if (ecsAddr === '64.71.128.0') {
+            if (ecsAddr === '168.126.63.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f37c:22:face:b00c:0:4420'], 300)),
               );
             }
-            if (ecsAddr === '208.67.222.0') {
+            if (ecsAddr === '210.130.1.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38c:22:face:b00c:0:4420'], 300)),
               );
@@ -3356,7 +3432,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         [Array.from(dns.ip.parseBytes('2404:6800:4004:29::9'))],
       );
 
-      // 6. www.instagram.com: multi-region A + AAAA (kr-kt + jp-iij + us-lax + us-sjc dual-stack) + HTTPS alpn=['h2']
+      // 6. www.instagram.com: multi-region A + AAAA (hk-hkt + tw-fet + kr-kt + jp-iij dual-stack) + HTTPS alpn=['h2']
       const igA = await postDohWire(mf, dns.query('www.instagram.com', 'A', { id: 0x600d }), {
         headers: cnIpv4Headers,
         cf: { country: 'CN' },
@@ -3382,14 +3458,14 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.deepEqual(
         new Set(igEcsQueries),
         new Set([
+          `218.102.0.0:${dns.TYPES.A}`,
+          `218.102.0.0:${dns.TYPES.AAAA}`,
+          `110.24.0.0:${dns.TYPES.A}`,
+          `110.24.0.0:${dns.TYPES.AAAA}`,
           `168.126.63.0:${dns.TYPES.A}`,
           `168.126.63.0:${dns.TYPES.AAAA}`,
           `210.130.1.0:${dns.TYPES.A}`,
           `210.130.1.0:${dns.TYPES.AAAA}`,
-          `64.71.128.0:${dns.TYPES.A}`,
-          `64.71.128.0:${dns.TYPES.AAAA}`,
-          `208.67.222.0:${dns.TYPES.A}`,
-          `208.67.222.0:${dns.TYPES.AAAA}`,
         ]),
       );
 
@@ -3432,36 +3508,36 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
 
         if (q.name === 'www.instagram.com') {
           if (q.rtype === dns.TYPES.A) {
-            if (ecsAddr === '168.126.63.0') {
+            if (ecsAddr === '218.102.0.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.188.34'], 300)));
             }
-            if (ecsAddr === '210.130.1.0') {
+            if (ecsAddr === '110.24.0.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.96.34'], 300)));
             }
-            if (ecsAddr === '64.71.128.0') {
+            if (ecsAddr === '168.126.63.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.145.20.34'], 300)));
             }
-            if (ecsAddr === '208.67.222.0') {
+            if (ecsAddr === '210.130.1.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.248.34'], 300)));
             }
           }
           if (q.rtype === dns.TYPES.AAAA) {
-            if (ecsAddr === '168.126.63.0') {
+            if (ecsAddr === '218.102.0.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f35e:22:face:b00c:0:4420'], 300)),
               );
             }
-            if (ecsAddr === '210.130.1.0') {
+            if (ecsAddr === '110.24.0.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:22:face:b00c:0:4420'], 300)),
               );
             }
-            if (ecsAddr === '64.71.128.0') {
+            if (ecsAddr === '168.126.63.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f37c:22:face:b00c:0:4420'], 300)),
               );
             }
-            if (ecsAddr === '208.67.222.0') {
+            if (ecsAddr === '210.130.1.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38c:22:face:b00c:0:4420'], 300)),
               );
@@ -3471,36 +3547,36 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
 
         if (q.name === 'www.facebook.com') {
           if (q.rtype === dns.TYPES.A) {
-            if (ecsAddr === '168.126.63.0') {
+            if (ecsAddr === '218.102.0.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.244.1'], 300)));
             }
-            if (ecsAddr === '210.130.1.0') {
+            if (ecsAddr === '110.24.0.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.96.1'], 300)));
             }
-            if (ecsAddr === '64.71.128.0') {
+            if (ecsAddr === '168.126.63.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.248.1'], 300)));
             }
-            if (ecsAddr === '208.67.222.0') {
+            if (ecsAddr === '210.130.1.0') {
               return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.248.1'], 300)));
             }
           }
           if (q.rtype === dns.TYPES.AAAA) {
-            if (ecsAddr === '168.126.63.0') {
+            if (ecsAddr === '218.102.0.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f35e:1:face:b00c:0:25de'], 300)),
               );
             }
+            if (ecsAddr === '110.24.0.0') {
+              return dnsWireResponse(
+                makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:1:face:b00c:0:25de'], 300)),
+              );
+            }
+            if (ecsAddr === '168.126.63.0') {
+              return dnsWireResponse(
+                makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:1:face:b00c:0:25de'], 300)),
+              );
+            }
             if (ecsAddr === '210.130.1.0') {
-              return dnsWireResponse(
-                makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:1:face:b00c:0:25de'], 300)),
-              );
-            }
-            if (ecsAddr === '64.71.128.0') {
-              return dnsWireResponse(
-                makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:1:face:b00c:0:25de'], 300)),
-              );
-            }
-            if (ecsAddr === '208.67.222.0') {
               return dnsWireResponse(
                 makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2a03:2880:f38a:1:face:b00c:0:25de'], 300)),
               );
