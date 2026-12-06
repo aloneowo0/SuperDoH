@@ -81,10 +81,17 @@ export const META_DOMAINS: readonly string[] = [
 
 export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
   {
-    domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
+    domains: ['x.com'],
     group: 'cf',
     v4Only: true,
     preferredDomain: 'icook.tw',
+  },
+  {
+    domains: ['twimg.com', 't.co', 'twitter.com'],
+    group: 'cf',
+    v4Only: true,
+    preferredDomain: 'time.is',
+    alpn: ['h2'],
   },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
   { domains: META_DOMAINS, group: 'meta', v4Only: false },

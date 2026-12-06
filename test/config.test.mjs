@@ -555,9 +555,19 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     }
     const xRule = cfg.specialDomains.find((r) => r.domains.includes('x.com'));
     assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true && xRule.preferredDomain === 'icook.tw');
-    assert.ok(xRule.domains.includes('twitter.com'));
-    assert.ok(xRule.domains.includes('twimg.com'));
-    assert.ok(xRule.domains.includes('t.co'));
+    assert.deepEqual(xRule.domains, ['x.com']);
+    assert.equal(xRule.alpn, undefined);
+
+    const twitterMediaRule = cfg.specialDomains.find((r) => r.domains.includes('twimg.com'));
+    assert.ok(
+      twitterMediaRule &&
+        twitterMediaRule.group === 'cf' &&
+        twitterMediaRule.v4Only === true &&
+        twitterMediaRule.preferredDomain === 'time.is',
+    );
+    assert.deepEqual(twitterMediaRule.alpn, ['h2']);
+    assert.ok(twitterMediaRule.domains.includes('t.co'));
+    assert.ok(twitterMediaRule.domains.includes('twitter.com'));
 
     const pixivRule = cfg.specialDomains.find((r) => r.domains.includes('pixiv.net'));
     assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true && pixivRule.preferredDomain === 'icook.tw');

@@ -29,6 +29,7 @@ export interface SpecialDomainRule {
   readonly group: Exclude<ServiceGroup, 'none'>;
   readonly v4Only: boolean;
   readonly preferredDomain?: string | undefined;
+  readonly alpn?: readonly string[] | undefined;
 }
 
 export interface GoogleProxyRule {

@@ -1504,6 +1504,12 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
           }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:10::ac42:9e73'], 300)));
         }
+        if (q.name === 'time.is') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.26.13.54'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:20::681a:d36'], 300)));
+        }
         if (q.name === 'cloudflare.182682.xyz') {
           if (q.rtype === dns.TYPES.A) {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
@@ -1606,15 +1612,30 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
       stage1Seen.length = 0;
       for (const [domain, expectedIp] of [
         ['x.com', '104.20.28.74'],
-        ['sub.twitter.com', '104.20.28.74'],
-        ['pbs.twimg.com', '104.20.28.74'],
-        ['t.co', '104.20.28.74'],
+        ['sub.twitter.com', '104.26.13.54'],
+        ['pbs.twimg.com', '104.26.13.54'],
+        ['t.co', '104.26.13.54'],
         ['www.pixiv.net', '104.20.28.74'],
       ]) {
         const res = await postDohWire(mf, dns.query(domain, 'A', { id: 0x4010 }), { cf: { country: 'CN' } });
         const parsed = dns.parse(new Uint8Array(await res.arrayBuffer()));
         assert.deepEqual(parsed.answers.map((a) => a.rdata.A.addr), [expectedIp]);
       }
+      const cnXHttps = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0x4016 }), {
+        cf: { country: 'CN' },
+      });
+      const cnXHttpsWire = new Uint8Array(await cnXHttps.arrayBuffer());
+      const cnXHttpsSummary = ech.inspectHttps(cnXHttpsWire);
+      assert.deepEqual(cnXHttpsSummary.alpn, ['h3', 'h2']);
+      assert.deepEqual(cnXHttpsSummary.ipv4Hints.map((b) => Array.from(b).join('.')), ['104.20.28.74']);
+
+      const cnTwimgHttps = await postDohWire(mf, dns.query('pbs.twimg.com', 'HTTPS', { id: 0x4017 }), {
+        cf: { country: 'CN' },
+      });
+      const cnTwimgHttpsWire = new Uint8Array(await cnTwimgHttps.arrayBuffer());
+      const cnTwimgHttpsSummary = ech.inspectHttps(cnTwimgHttpsWire);
+      assert.deepEqual(cnTwimgHttpsSummary.alpn, ['h2']);
+      assert.deepEqual(cnTwimgHttpsSummary.ipv4Hints.map((b) => Array.from(b).join('.')), ['104.26.13.54']);
       const cnIgA = await postDohWire(mf, dns.query('instagram.com', 'A', { id: 0x4011 }), { cf: { country: 'CN' } });
       assert.deepEqual(
         dns.parse(new Uint8Array(await cnIgA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
@@ -1782,6 +1803,12 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
           }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:10::ac42:9e73'], 300)));
+        }
+        if (q.name === 'time.is') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.26.13.54'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:20::681a:d36'], 300)));
         }
         if (q.name === 'cloudflare.182682.xyz') {
           if (q.rtype === dns.TYPES.A) {

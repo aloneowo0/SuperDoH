@@ -126,12 +126,22 @@ function matchesDomainPattern(normalizedQname: string, rawPattern: string): bool
 function matchSpecialDomain(
   normalizedQname: string,
   rules: readonly SpecialDomainRule[],
-): { group: Exclude<ServiceGroup, 'none'>; v4Only: boolean; preferredDomain?: string | undefined } | null {
+): {
+  group: Exclude<ServiceGroup, 'none'>;
+  v4Only: boolean;
+  preferredDomain?: string | undefined;
+  alpn?: readonly string[] | undefined;
+} | null {
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i]!;
     for (let j = 0; j < rule.domains.length; j++) {
       if (matchesDomainPattern(normalizedQname, rule.domains[j]!)) {
-        return { group: rule.group, v4Only: rule.v4Only, preferredDomain: rule.preferredDomain };
+        return {
+          group: rule.group,
+          v4Only: rule.v4Only,
+          preferredDomain: rule.preferredDomain,
+          alpn: rule.alpn,
+        };
       }
     }
   }
@@ -425,6 +435,7 @@ export async function resolveDohFlow(
   let group: ServiceGroup = 'none';
   let v4Only = false;
   let preferredDomainOverride: string | undefined;
+  let alpnOverride: readonly string[] | undefined;
   let isSpecial = false;
   let workingWire: Uint8Array | null = null;
   let stage1Ips: readonly ExtractedIp[] | undefined;
@@ -441,6 +452,7 @@ export async function resolveDohFlow(
     group = specialHit.group;
     v4Only = specialHit.v4Only;
     preferredDomainOverride = specialHit.preferredDomain;
+    alpnOverride = specialHit.alpn;
     isSpecial = true;
   } else if (qtype === TYPES.A) {
     let resolveInFlight!: (resolved: ClassifiedKind) => void;
@@ -684,7 +696,11 @@ export async function resolveDohFlow(
           };
         }
       } else {
-        workingWire = applyEchToHttpsResponse(workingWire, clientReq.wire, echConfig).wire;
+        const effectiveEchConfig =
+          alpnOverride && alpnOverride.length > 0
+            ? { ...echConfig, alpn: alpnOverride }
+            : echConfig;
+        workingWire = applyEchToHttpsResponse(workingWire, clientReq.wire, effectiveEchConfig).wire;
       }
     }
   }
