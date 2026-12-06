@@ -147,15 +147,15 @@ sequenceDiagram
   participant Upstream as 主备上游 (Google / Quad9)
   participant Probe as Meta TLS 1.3 探测器
 
-  Client->>Worker: POST / GET <ENTRANCE> (application/dns-message)
+  Client->>Worker: POST / GET {ENTRANCE} (application/dns-message)
   Worker->>Worker: normalizeEntrance + parseBinaryDohRequest + 本地保留域检查
 
   alt 命中非 Google 特殊域名 (X / Pixiv / Meta) 或 YOUTUBE_GGC_DOMAINS
-    Worker->>Worker: 直接确定路由策略 (X/Pixiv/Meta 0 Stage-1; GGC 走无 ECS 纯 IPv6 + h3,h2)
+    Worker->>Worker: 直接确定路由策略 (X/Pixiv/Meta 0 Stage-1；GGC 走无 ECS 纯 IPv6 + h3,h2)
   else 其他 Google/YouTube 规则或普通域名
     Worker->>Upstream: prepareQuery (保留 DO) → queryPrimaryFallback (10ms 宽限竞速)
     Upstream-->>Worker: 主力或备用合法非 bogon 应答胜出并立即 abort 败者 (命中 CN_CIDRS 即透传)
-    Note over Worker: 仅 A 记录注册 classificationInFlight 与写入 'none'; HTTPS 无 hints 时查缓存或轻量 A 探测; 非 Google 仅 ipv4hint 自动 v4Only
+    Note over Worker: 仅 A 记录注册 classificationInFlight 与写入 'none'；HTTPS 无 hints 时查缓存或轻量 A 探测；非 Google 仅 ipv4hint 自动 v4Only
   end
 
   opt group 为 cf 或 meta
@@ -163,13 +163,15 @@ sequenceDiagram
     alt 缓存未命中
       alt group === 'cf'
         Worker->>Upstream: 无 ECS DO=0 查询 cloudflare-ech.com HTTPS(65)
+        Upstream-->>Worker: 返回 cloudflare-ech.com ECHConfigList
       else group === 'meta'
         Worker->>Upstream: 无 ECS DO=0 解析 www.meta.com A
         Worker->>Probe: TLS 1.3 握手并严格过滤 publicName === 'ech-public.atmeta.com'
+        Probe-->>Worker: 返回 ech-public.atmeta.com ECHConfigList
       end
-      Probe-->>Worker: 写入 L1 + L2 (CF 5m–2h / Meta 1h, 12h 陈旧)
+      Worker->>Cache: 写入 L1 + L2 (CF 5m–2h / Meta 1h, 12h 陈旧)
     end
-    Note over Worker: 冷启动 A 与非 v4Only AAAA 均经 syncColdEch 共享同一单飞 Promise; HTTPS(65) 缺 ECH 默认 SERVFAIL(2)
+    Note over Worker: 冷启动 A 与非 v4Only AAAA 均经 syncColdEch 共享同一单飞 Promise；HTTPS(65) 缺 ECH 默认 SERVFAIL(2)
   end
 
   opt group !== 'none'
