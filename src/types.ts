@@ -22,6 +22,8 @@ export interface UpstreamsConfig {
   readonly hardTimeoutMs: number;
 }
 
+export type EndpointProfile = 'main' | 'ytb';
+
 export type ServiceGroup = 'cf' | 'meta' | 'google' | 'cft' | 'vrc' | 'none';
 
 export interface SpecialDomainRule {

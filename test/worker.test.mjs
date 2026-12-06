@@ -844,14 +844,18 @@ describe('Slice 1: Static Camouflage & Secret Binary RFC 8484 Entrance (workerd 
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['93.184.216.34'])));
         },
         async (mf) => {
-          const okRes = await postDohWire(mf, qWire, { entrance: '/s3cr3t' });
-          assert.equal(okRes.status, 200);
-          const ans = dns.parse(new Uint8Array(await okRes.arrayBuffer()));
-          assert.equal(ans.answers[0].rdata.A.addr, '93.184.216.34');
+          for (const validPath of ['/s3cr3t', '/s3cr3t/main', '/s3cr3t/ytb']) {
+            const okRes = await postDohWire(mf, qWire, { entrance: validPath });
+            assert.equal(okRes.status, 200);
+            const ans = dns.parse(new Uint8Array(await okRes.arrayBuffer()));
+            assert.equal(ans.answers[0].rdata.A.addr, '93.184.216.34');
+          }
 
-          const trailingRes = await postDohWire(mf, qWire, { entrance: '/s3cr3t/' });
-          assert.equal(trailingRes.status, 404);
-          assert.deepEqual(new Uint8Array(await trailingRes.arrayBuffer()), expected404);
+          for (const badSubPath of ['/s3cr3t/', '/s3cr3t/other', '/s3cr3t/ytb/extra']) {
+            const badRes = await postDohWire(mf, qWire, { entrance: badSubPath });
+            assert.equal(badRes.status, 404);
+            assert.deepEqual(new Uint8Array(await badRes.arrayBuffer()), expected404);
+          }
         },
       );
     }
@@ -4066,5 +4070,357 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         false,
       );
     });
+  });
+
+  it('supports dual endpoints (/aloneowo & /aloneowo/main vs /aloneowo/ytb) in the same isolate with zero cache collision and 404 on unknown subpaths', async () => {
+    const expected404 = new Uint8Array(fs.readFileSync(path.join(PUBLIC_DIR, '404.html')));
+    const cnHeaders = { 'CF-Connecting-IP': '114.114.114.114' };
+    const spacetimeV4 = '142.250.4.100';
+    const spacetimeV6 = '2a00:1450:4010:c0a::b5';
+    const ggcV4 = '172.217.160.10';
+    const ggcV6 = '2404:6800:4004:29::9';
+
+    await withProdMiniflare(
+      { ENTRANCE: '/aloneowo' },
+      async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'google.spacetime.cc.cd') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, [spacetimeV4], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, [spacetimeV6], 300)));
+          }
+        }
+
+        if (q.name === 'cn-edge.youtube.com') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['180.163.151.161'], 222)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+
+        if (
+          [
+            'www.youtube.com',
+            'youtubei.googleapis.com',
+            'i.ytimg.com',
+            'yt3.ggpht.com',
+            'youtu.be',
+          ].includes(q.name)
+        ) {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['142.250.80.14'], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2404:6800:4008:c13::8a'], 300)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, [
+                makeServiceHttpsRecord(q.name, { alpn: ['h3', 'h2'], ipv4hint: ['142.250.80.14'] }),
+              ]),
+            );
+          }
+        }
+
+        if (q.name === 'rr1---sn-oguelnze.googlevideo.com') {
+          assert.equal(dns.edns.ecs.get(qMsg), null, `${q.name} must query upstream WITHOUT ECS`);
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, [
+                {
+                  name: q.name,
+                  rtype: dns.TYPES.CNAME,
+                  class: 1,
+                  ttl: 180,
+                  rdata: { Cname: { cname: 'rr1.sn-oguelnze.googlevideo.com' } },
+                },
+                ...makeARecords('rr1.sn-oguelnze.googlevideo.com', [ggcV4, ggcV4], 180),
+              ]),
+            );
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, [
+                {
+                  name: q.name,
+                  rtype: dns.TYPES.CNAME,
+                  class: 1,
+                  ttl: 180,
+                  rdata: { Cname: { cname: 'rr1.sn-oguelnze.googlevideo.com' } },
+                },
+                ...makeAaaaRecords('rr1.sn-oguelnze.googlevideo.com', [ggcV6], 180),
+              ]),
+            );
+          }
+        }
+
+        if (q.name === 'v4only-ggc.googlevideo.com') {
+          assert.equal(dns.edns.ecs.get(qMsg), null);
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, [ggcV4], 150)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+        }
+
+        if (q.name === 'v6only-ggc.googlevideo.com') {
+          assert.equal(dns.edns.ecs.get(qMsg), null);
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, [ggcV6], 160)));
+          }
+        }
+
+        if (q.name === 'empty-ggc.googlevideo.com') {
+          assert.equal(dns.edns.ecs.get(qMsg), null);
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      },
+      async (mf) => {
+        const assertMainProfile = async (entrancePath) => {
+          const ytA = await postDohWire(mf, dns.query('www.youtube.com', 'A', { id: 0x8001 }), {
+            entrance: entrancePath,
+            headers: cnHeaders,
+            cf: { country: 'CN' },
+          });
+          assert.equal(ytA.status, 200);
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await ytA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+            ['47.102.115.14'],
+            `${entrancePath}: www.youtube.com A must route to 47.102.115.14`,
+          );
+
+          const ytAaaa = await postDohWire(mf, dns.query('www.youtube.com', 'AAAA', { id: 0x8002 }), {
+            entrance: entrancePath,
+            headers: cnHeaders,
+            cf: { country: 'CN' },
+          });
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await ytAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+            [spacetimeV6],
+          );
+
+          const ytHttps = await postDohWire(mf, dns.query('www.youtube.com', 'HTTPS', { id: 0x8003 }), {
+            entrance: entrancePath,
+            headers: cnHeaders,
+            cf: { country: 'CN' },
+          });
+          const ytSummary = ech.inspectHttps(new Uint8Array(await ytHttps.arrayBuffer()));
+          assert.equal(ytSummary.serviceModeCount, 1);
+          assert.deepEqual(ytSummary.alpn, ['h3', 'h2']);
+          assert.deepEqual(ytSummary.ipv4Hints, []);
+          assert.deepEqual(
+            ytSummary.ipv6Hints.map((b) => Array.from(b)),
+            [Array.from(dns.ip.parseBytes(spacetimeV6))],
+          );
+
+          const ggcA = await postDohWire(
+            mf,
+            dns.query('rr1---sn-oguelnze.googlevideo.com', 'A', { id: 0x8004 }),
+            { entrance: entrancePath, headers: cnHeaders, cf: { country: 'CN' } },
+          );
+          const ggcAMsg = dns.parse(new Uint8Array(await ggcA.arrayBuffer()));
+          assert.equal(ggcAMsg.rcode, 0);
+          assert.equal(ggcAMsg.answers.length, 0, `${entrancePath}: GGC A must be empty NOERROR`);
+
+          const ggcAaaa = await postDohWire(
+            mf,
+            dns.query('rr1---sn-oguelnze.googlevideo.com', 'AAAA', { id: 0x8005 }),
+            { entrance: entrancePath, headers: cnHeaders, cf: { country: 'CN' } },
+          );
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await ggcAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+            [ggcV6],
+          );
+
+          const ggcHttps = await postDohWire(
+            mf,
+            dns.query('rr1---sn-oguelnze.googlevideo.com', 'HTTPS', { id: 0x8006 }),
+            { entrance: entrancePath, headers: cnHeaders, cf: { country: 'CN' } },
+          );
+          const ggcSummary = ech.inspectHttps(new Uint8Array(await ggcHttps.arrayBuffer()));
+          assert.equal(ggcSummary.serviceModeCount, 1);
+          assert.deepEqual(ggcSummary.alpn, ['h3', 'h2']);
+          assert.deepEqual(ggcSummary.ipv4Hints, []);
+          assert.deepEqual(
+            ggcSummary.ipv6Hints.map((b) => Array.from(b)),
+            [Array.from(dns.ip.parseBytes(ggcV6))],
+          );
+        };
+
+        // 1. /aloneowo and /aloneowo/main must match existing main profile
+        await assertMainProfile('/aloneowo');
+        await assertMainProfile('/aloneowo/main');
+
+        // 2. /aloneowo/ytb enables direct IPv4 + IPv6 QUIC h3 on YOUTUBE_HYBRID_DOMAINS & YOUTUBE_GGC_DOMAINS
+        for (const hybridDomain of [
+          'www.youtube.com',
+          'youtubei.googleapis.com',
+          'i.ytimg.com',
+          'yt3.ggpht.com',
+          'youtu.be',
+        ]) {
+          const ytbA = await postDohWire(mf, dns.query(hybridDomain, 'A', { id: 0x8101 }), {
+            entrance: '/aloneowo/ytb',
+            headers: cnHeaders,
+            cf: { country: 'CN' },
+          });
+          assert.equal(ytbA.status, 200);
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await ytbA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+            [spacetimeV4],
+            `/aloneowo/ytb: ${hybridDomain} A must resolve to google.spacetime.cc.cd IPv4 (NOT 47.102.115.14)`,
+          );
+
+          const ytbAaaa = await postDohWire(mf, dns.query(hybridDomain, 'AAAA', { id: 0x8102 }), {
+            entrance: '/aloneowo/ytb',
+            headers: cnHeaders,
+            cf: { country: 'CN' },
+          });
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await ytbAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+            [spacetimeV6],
+          );
+
+          const ytbHttps = await postDohWire(mf, dns.query(hybridDomain, 'HTTPS', { id: 0x8103 }), {
+            entrance: '/aloneowo/ytb',
+            headers: cnHeaders,
+            cf: { country: 'CN' },
+          });
+          const ytbHttpsWire = new Uint8Array(await ytbHttps.arrayBuffer());
+          const ytbSummary = ech.inspectHttps(ytbHttpsWire);
+          assert.equal(ytbSummary.serviceModeCount, 1);
+          assert.deepEqual(ytbSummary.alpn, ['h3', 'h2']);
+          assert.deepEqual(
+            ytbSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+            [spacetimeV4],
+          );
+          assert.deepEqual(
+            ytbSummary.ipv6Hints.map((b) => Array.from(b)),
+            [Array.from(dns.ip.parseBytes(spacetimeV6))],
+          );
+        }
+
+        // GGC dual-stack flattened A + AAAA + HTTPS on /aloneowo/ytb
+        const ytbGgcA = await postDohWire(
+          mf,
+          dns.query('rr1---sn-oguelnze.googlevideo.com', 'A', { id: 0x8104 }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        const ytbGgcAMsg = dns.parse(new Uint8Array(await ytbGgcA.arrayBuffer()));
+        assert.deepEqual(
+          ytbGgcAMsg.answers.map((a) => ({ name: a.name, rtype: a.rtype, addr: a.rdata.A.addr })),
+          [{ name: 'rr1---sn-oguelnze.googlevideo.com', rtype: dns.TYPES.A, addr: ggcV4 }],
+        );
+
+        const ytbGgcAaaa = await postDohWire(
+          mf,
+          dns.query('rr1---sn-oguelnze.googlevideo.com', 'AAAA', { id: 0x8105 }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        const ytbGgcAaaaMsg = dns.parse(new Uint8Array(await ytbGgcAaaa.arrayBuffer()));
+        assert.deepEqual(
+          ytbGgcAaaaMsg.answers.map((a) => ({ name: a.name, rtype: a.rtype, addr: a.rdata.Aaaa.addr })),
+          [{ name: 'rr1---sn-oguelnze.googlevideo.com', rtype: dns.TYPES.AAAA, addr: ggcV6 }],
+        );
+
+        const ytbGgcHttps = await postDohWire(
+          mf,
+          dns.query('rr1---sn-oguelnze.googlevideo.com', 'HTTPS', { id: 0x8106 }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        const ytbGgcHttpsWire = new Uint8Array(await ytbGgcHttps.arrayBuffer());
+        assert.equal(dns.parse(ytbGgcHttpsWire).answers[0].name, 'rr1---sn-oguelnze.googlevideo.com');
+        const ytbGgcSummary = ech.inspectHttps(ytbGgcHttpsWire);
+        assert.equal(ytbGgcSummary.serviceModeCount, 1);
+        assert.deepEqual(ytbGgcSummary.alpn, ['h3', 'h2']);
+        assert.deepEqual(
+          ytbGgcSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+          [ggcV4],
+        );
+        assert.deepEqual(
+          ytbGgcSummary.ipv6Hints.map((b) => Array.from(b)),
+          [Array.from(dns.ip.parseBytes(ggcV6))],
+        );
+
+        // GGC single-stack & empty HTTPS fallback behavior on /aloneowo/ytb
+        const v4OnlyHttps = await postDohWire(
+          mf,
+          dns.query('v4only-ggc.googlevideo.com', 'HTTPS', { id: 0x8107 }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        const v4OnlySummary = ech.inspectHttps(new Uint8Array(await v4OnlyHttps.arrayBuffer()));
+        assert.equal(v4OnlySummary.serviceModeCount, 1);
+        assert.deepEqual(v4OnlySummary.alpn, ['h3', 'h2']);
+        assert.deepEqual(
+          v4OnlySummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+          [ggcV4],
+        );
+        assert.deepEqual(v4OnlySummary.ipv6Hints, []);
+
+        const v6OnlyHttps = await postDohWire(
+          mf,
+          dns.query('v6only-ggc.googlevideo.com', 'HTTPS', { id: 0x8108 }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        const v6OnlySummary = ech.inspectHttps(new Uint8Array(await v6OnlyHttps.arrayBuffer()));
+        assert.equal(v6OnlySummary.serviceModeCount, 1);
+        assert.deepEqual(v6OnlySummary.alpn, ['h3', 'h2']);
+        assert.deepEqual(v6OnlySummary.ipv4Hints, []);
+        assert.deepEqual(
+          v6OnlySummary.ipv6Hints.map((b) => Array.from(b)),
+          [Array.from(dns.ip.parseBytes(ggcV6))],
+        );
+
+        const emptyHttps = await postDohWire(
+          mf,
+          dns.query('empty-ggc.googlevideo.com', 'HTTPS', { id: 0x8109 }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        const emptyHttpsMsg = dns.parse(new Uint8Array(await emptyHttps.arrayBuffer()));
+        assert.equal(emptyHttpsMsg.rcode, 0);
+        assert.equal(emptyHttpsMsg.answers.length, 0);
+
+        // Domestic CN_CIDRS YouTube edge still passes through on /aloneowo/ytb
+        const cnEdgeYtb = await postDohWire(
+          mf,
+          dns.query('cn-edge.youtube.com', 'A', { id: 0x810a }),
+          { entrance: '/aloneowo/ytb', headers: cnHeaders, cf: { country: 'CN' } },
+        );
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await cnEdgeYtb.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+          ['180.163.151.161'],
+        );
+
+        // 3. Re-check /aloneowo & /aloneowo/main AFTER /aloneowo/ytb on the SAME isolate -> zero cache collision!
+        await assertMainProfile('/aloneowo');
+        await assertMainProfile('/aloneowo/main');
+
+        // 4. Unknown subpaths return stealth 404.html
+        const qProbe = dns.query('www.youtube.com', 'A', { id: 0x810b });
+        for (const badPath of [
+          '/aloneowo/',
+          '/aloneowo/foo',
+          '/aloneowo/ytb/extra',
+          '/aloneowo/main/extra',
+          '/aloneowo/main/',
+          '/aloneowo/ytb/',
+          '/dns-query',
+        ]) {
+          const badRes = await postDohWire(mf, qProbe, { entrance: badPath });
+          assert.equal(badRes.status, 404, `Expected 404 for ${badPath}`);
+          assert.deepEqual(new Uint8Array(await badRes.arrayBuffer()), expected404);
+        }
+      },
+    );
   });
 });
