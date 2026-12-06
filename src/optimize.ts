@@ -406,6 +406,25 @@ async function resolvePreferredDomain(
   return fallbackFromStage1(group, effectiveV4Only, stage1Ips, config);
 }
 
+const SINGLE_LABEL_CDNINSTAGRAM_RE = /^[^.]+\.cdninstagram\.com$/;
+const SINGLE_LABEL_FBCDN_RE = /^[^.]+\.fbcdn\.net$/;
+const SINGLE_LABEL_REGION_FBCDN_RE = /^[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
+
+/**
+ * Converge `cdninstagram.com` and wildcard-compatible `fbcdn.net` hostnames onto Meta's
+ * clean, shared-certificate web VIPs (`www.instagram.com` / `www.facebook.com`) for
+ * multi-region ECS lookups and caching while keeping DNS answer owner names untouched.
+ */
+function canonicalizeMetaLookupDomain(normalizedQname: string): string {
+  if (normalizedQname === 'cdninstagram.com' || SINGLE_LABEL_CDNINSTAGRAM_RE.test(normalizedQname)) {
+    return 'www.instagram.com';
+  }
+  if (SINGLE_LABEL_FBCDN_RE.test(normalizedQname) || SINGLE_LABEL_REGION_FBCDN_RE.test(normalizedQname)) {
+    return 'www.facebook.com';
+  }
+  return normalizedQname;
+}
+
 async function resolveMetaMultiRegion(
   qname: string,
   v4Only: boolean,
@@ -415,10 +434,11 @@ async function resolveMetaMultiRegion(
   execCtx?: ExecutionContext,
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
+  const lookupDomain = canonicalizeMetaLookupDomain(normalizedQname);
   const ecsSig = config.metaEcsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
-  const cacheKey = `meta:${normalizedQname}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
+  const cacheKey = `meta:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -448,7 +468,7 @@ async function resolveMetaMultiRegion(
         const batch = tasks.slice(start, start + META_MAX_CONCURRENT);
         const results = await Promise.all(
           batch.map((task) => {
-            const queryWire = buildExplicitEcsQuery(normalizedQname, task.rtype, task.subnet, 24);
+            const queryWire = buildExplicitEcsQuery(lookupDomain, task.rtype, task.subnet, 24);
             return querySingleUpstream(queryWire, config.upstreams.primary, {
               timeoutMs: config.preferredTimeoutMs,
               blockedCidrs: config.blockedCidrs,
