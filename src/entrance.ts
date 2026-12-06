@@ -19,12 +19,7 @@ import {
   readDohResponse,
   sanitizeDohResponseWire,
 } from '@superdoh/dns/doh';
-import type {
-  DnsFlowResult,
-  EndpointProfile,
-  Env,
-  ParsedBinaryDohRequest,
-} from './types.js';
+import type { DnsFlowResult, Env, ParsedBinaryDohRequest } from './types.js';
 
 const MIN_DNS_WIRE_BYTES = 12;
 const MAX_DNS_WIRE_BYTES = 65535;
@@ -144,28 +139,6 @@ export function normalizeEntrance(raw?: string): string | null {
   }
 
   return normalized;
-}
-
-/**
- * Match an incoming request `pathname` against `ENTRANCE` and resolve its endpoint profile:
- * - `<base>` or `<base>/main` -> `'main'`
- * - `<base>/ytb` -> `'ytb'`
- * Returns `null` when `ENTRANCE` is missing/invalid or `pathname` does not match exactly.
- */
-export function matchEntranceProfile(
-  pathname: string,
-  entrance?: string,
-): EndpointProfile | null {
-  const base = normalizeEntrance(entrance);
-  if (base === null) return null;
-  const prefix = base === '/' ? '' : base;
-  if (pathname === base || pathname === `${prefix}/main`) {
-    return 'main';
-  }
-  if (pathname === `${prefix}/ytb`) {
-    return 'ytb';
-  }
-  return null;
 }
 
 /**

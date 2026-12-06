@@ -29,7 +29,6 @@ import {
 import type {
   AddressSet,
   CompiledCidrs,
-  EndpointProfile,
   Env,
   ParsedBinaryDohRequest,
   ServiceGroup,
@@ -703,7 +702,6 @@ async function resolveGoogleProxy(
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
-  profile: EndpointProfile = 'main',
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
   const rule = GOOGLE_PROXY_RULES.find((entry) =>
@@ -718,10 +716,23 @@ async function resolveGoogleProxy(
   const seen6 = new Set<string>();
 
   if (rule.v6Ips && rule.v6Ips.length > 0) {
-    if (profile === 'ytb') {
+    await collectGoogleTargets(
+      rule.ips,
+      'v4',
+      clientIP,
+      clientEcsOptOut,
+      config,
+      seen4,
+      v4,
+      seen6,
+      v6,
+      env,
+      execCtx,
+    );
+    if (!effectiveV4Only) {
       await collectGoogleTargets(
         rule.v6Ips,
-        effectiveV4Only ? 'v4' : 'both',
+        'v6',
         clientIP,
         clientEcsOptOut,
         config,
@@ -732,35 +743,6 @@ async function resolveGoogleProxy(
         env,
         execCtx,
       );
-    } else {
-      await collectGoogleTargets(
-        rule.ips,
-        'v4',
-        clientIP,
-        clientEcsOptOut,
-        config,
-        seen4,
-        v4,
-        seen6,
-        v6,
-        env,
-        execCtx,
-      );
-      if (!effectiveV4Only) {
-        await collectGoogleTargets(
-          rule.v6Ips,
-          'v6',
-          clientIP,
-          clientEcsOptOut,
-          config,
-          seen4,
-          v4,
-          seen6,
-          v6,
-          env,
-          execCtx,
-        );
-      }
     }
   } else {
     await collectGoogleTargets(
@@ -800,10 +782,9 @@ export async function resolveAddressSet(
   env?: Env,
   execCtx?: ExecutionContext,
   preferredDomainOverride?: string | undefined,
-  profile: EndpointProfile = 'main',
 ): Promise<AddressSet | null> {
   if (group === 'google') {
-    return resolveGoogleProxy(qname, v4Only, clientIP, clientEcsOptOut, config, env, execCtx, profile);
+    return resolveGoogleProxy(qname, v4Only, clientIP, clientEcsOptOut, config, env, execCtx);
   }
 
   if (group === 'meta') {
@@ -869,40 +850,6 @@ function pruneMandatoryHints(record: DnsRecord, keepV4Hint: boolean, keepV6Hint:
 }
 
 /**
- * Synthesize a clean flattened ServiceMode `HTTPS(65)` record (`1 . alpn="h3,h2"`)
- * with optional `ipv4hint` and/or `ipv6hint` (omitting empty hint lists) and without ECH.
- * Returns a clean empty `NOERROR` `HTTPS` wire when both `v4Bytes` and `v6Bytes` are empty.
- */
-export function buildH3DualStackHttpsWire(
-  clientWire: Uint8Array,
-  qname: string,
-  v4Bytes: readonly Uint8Array[],
-  v6Bytes: readonly Uint8Array[],
-  ttl: number = 300,
-): Uint8Array {
-  const emptyWire = buildIpResponseWire(clientWire, TYPES.HTTPS, [], ttl, 0);
-  if (v4Bytes.length === 0 && v6Bytes.length === 0) {
-    return emptyWire;
-  }
-  const v4Strings = v4Bytes.map(formatIpv4);
-  const v6Strings = v6Bytes.map(formatIpv6);
-  try {
-    const editor = edit(emptyWire);
-    editor.https(qname, {
-      priority: 1,
-      target: '.',
-      ttl,
-      alpn: ['h3', 'h2'],
-      ...(v4Strings.length > 0 ? { ipv4Hint: v4Strings } : {}),
-      ...(v6Strings.length > 0 ? { ipv6Hint: v6Strings } : {}),
-    });
-    return editor.toResponseWire(clientWire) ?? emptyWire;
-  } catch {
-    return emptyWire;
-  }
-}
-
-/**
  * Synthesize a clean flattened ServiceMode `HTTPS(65)` record (`1 . alpn="h3,h2" ipv6hint=...`)
  * without ECH or `ipv4hint`. Returns a clean empty `NOERROR` `HTTPS` wire when `v6Bytes` is empty.
  */
@@ -912,7 +859,24 @@ export function buildH3Ipv6HttpsWire(
   v6Bytes: readonly Uint8Array[],
   ttl: number = 300,
 ): Uint8Array {
-  return buildH3DualStackHttpsWire(clientWire, qname, [], v6Bytes, ttl);
+  const emptyWire = buildIpResponseWire(clientWire, TYPES.HTTPS, [], ttl, 0);
+  if (v6Bytes.length === 0) {
+    return emptyWire;
+  }
+  const v6Strings = v6Bytes.map(formatIpv6);
+  try {
+    const editor = edit(emptyWire);
+    editor.https(qname, {
+      priority: 1,
+      target: '.',
+      ttl,
+      alpn: ['h3', 'h2'],
+      ipv6Hint: v6Strings,
+    });
+    return editor.toResponseWire(clientWire) ?? emptyWire;
+  } catch {
+    return emptyWire;
+  }
 }
 
 /**
@@ -921,15 +885,14 @@ export function buildH3Ipv6HttpsWire(
  * - `AAAA`: flat `AAAA` response with `addressSet.v6` (empty `NOERROR` when `v6` is empty).
  * - `HTTPS(65)`: updates `ipv4hint`/`ipv6hint` on ServiceMode records, flattens CNAMEs to `qname`,
  *   prunes `mandatory` keys 4/6 when absent, or strips CNAME/AliasMode to clean empty `NOERROR`.
- *   When `h3HintMode` is `'ipv6'`, synthesizes `1 . alpn="h3,h2" ipv6hint=<v6>`.
- *   When `h3HintMode` is `'dual'`, synthesizes `1 . alpn="h3,h2" ipv4hint=<v4> ipv6hint=<v6>`.
+ *   When `h3Ipv6OnlyHint` is true, synthesizes `1 . alpn="h3,h2" ipv6hint=<v6>` (or empty `NOERROR` if `v6` is empty).
  */
 export function applyAddressSetToResponse(
   responseWire: Uint8Array | null,
   clientReq: ParsedBinaryDohRequest,
   addressSet: AddressSet,
   preserveEmptyV6 = false,
-  h3HintMode: 'none' | 'ipv6' | 'dual' = 'none',
+  h3Ipv6OnlyHint = false,
 ): Uint8Array {
   if (clientReq.qtype === TYPES.A) {
     return buildIpResponseWire(clientReq.query, TYPES.A, addressSet.v4, addressSet.ttl, 0);
@@ -943,17 +906,7 @@ export function applyAddressSetToResponse(
     return responseWire ?? buildIpResponseWire(clientReq.wire, clientReq.qtype, [], addressSet.ttl, 0);
   }
 
-  if (h3HintMode === 'dual') {
-    return buildH3DualStackHttpsWire(
-      clientReq.wire,
-      clientReq.qname,
-      addressSet.v4,
-      addressSet.v6,
-      addressSet.ttl,
-    );
-  }
-
-  if (h3HintMode === 'ipv6') {
+  if (h3Ipv6OnlyHint) {
     return buildH3Ipv6HttpsWire(clientReq.wire, clientReq.qname, addressSet.v6, addressSet.ttl);
   }
 

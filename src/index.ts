@@ -7,7 +7,7 @@ import { DEFAULT_CONFIG } from './config.js';
 import { buildServfailWire } from './edns.js';
 import {
   createFinalDohResponse,
-  matchEntranceProfile,
+  normalizeEntrance,
   parseBinaryDohRequest,
   serveStatic404,
 } from './entrance.js';
@@ -55,8 +55,8 @@ export function createWorkerHandler(
         return serveStatic404(request, env);
       }
 
-      const profile = matchEntranceProfile(pathname, env?.ENTRANCE);
-      if (profile === null) {
+      const entrance = normalizeEntrance(env?.ENTRANCE);
+      if (entrance === null || pathname !== entrance) {
         return serveStatic404(request, env);
       }
 
@@ -77,7 +77,6 @@ export function createWorkerHandler(
           config,
           env,
           execCtx,
-          profile,
         );
         const response = createFinalDohResponse(flow, clientReq);
         emitStructuredLog(clientCountry, flow, startedAt);
