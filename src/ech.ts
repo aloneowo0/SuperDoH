@@ -338,7 +338,8 @@ function pruneMandatoryKey(record: DnsRecord, keyToRemove: number): void {
 }
 
 /**
- * Inject ECH config, lock `echConfig.alpn` (`['h3', 'h2']` for CF, `['h2']` for Meta), and flatten CNAMEs to `qname` on an `HTTPS(65)` response.
+ * Inject ECH config, optionally force `echConfig.alpn` (`forceAlpn = true`, or when upstream/synthetic
+ * record lacks a non-empty `ALPN`), and flatten CNAMEs to `qname` on an `HTTPS(65)` response.
  * When `responseWire === null` (e.g. special domains skipping Stage-1), synthesizes from an empty `NOERROR` wire.
  */
 export function applyEchToHttpsResponse(
@@ -346,6 +347,7 @@ export function applyEchToHttpsResponse(
   clientWire: Uint8Array,
   echConfig: CachedEchConfig,
   ttl?: number,
+  forceAlpn = false,
 ): { wire: Uint8Array; changed: boolean } {
   const resolvedTtl = ttl ?? 300;
   const alpn = echConfig.alpn.length > 0 ? echConfig.alpn : META_ALPN;
@@ -399,7 +401,10 @@ export function applyEchToHttpsResponse(
         if (rr.rdata.Https.target !== '.') {
           rr.rdata.Https.target = '.';
         }
-        svcb.setParam(rr, SVC_PARAMS.ALPN, alpn);
+        const existingAlpn = svcb.getParam(rr, SVC_PARAMS.ALPN);
+        if (forceAlpn || !Array.isArray(existingAlpn) || existingAlpn.length === 0) {
+          svcb.setParam(rr, SVC_PARAMS.ALPN, alpn);
+        }
         svcb.removeParam(rr, SVC_PARAMS.NO_DEFAULT_ALPN);
         pruneMandatoryKey(rr, SVC_PARAMS.NO_DEFAULT_ALPN);
         setHttpsEch(rr, echConfig.base64);
@@ -419,7 +424,7 @@ export function applyEchToHttpsResponse(
   const fallback = rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
     alpn,
     stripCname: true,
-    overrideAlpn: true,
+    overrideAlpn: forceAlpn,
     ttl: resolvedTtl,
   });
   return { wire: fallback.wire, changed: fallback.changed };

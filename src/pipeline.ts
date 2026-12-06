@@ -629,6 +629,9 @@ export async function resolveDohFlow(
       if (detectedKind !== 'none') {
         await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
         ({ group, v4Only } = decodeClassifiedKind(detectedKind));
+        if (googleMode === null && ipv4Hints.length > 0 && ipv6Hints.length === 0) {
+          v4Only = true;
+        }
         stage1Ips = hintsToExtractedIps(qname, ipv4Hints, ipv6Hints);
       }
     } else {
@@ -700,7 +703,14 @@ export async function resolveDohFlow(
           alpnOverride && alpnOverride.length > 0
             ? { ...echConfig, alpn: alpnOverride }
             : echConfig;
-        workingWire = applyEchToHttpsResponse(workingWire, clientReq.wire, effectiveEchConfig).wire;
+        const forceAlpn = group === 'meta' || Boolean(alpnOverride && alpnOverride.length > 0);
+        workingWire = applyEchToHttpsResponse(
+          workingWire,
+          clientReq.wire,
+          effectiveEchConfig,
+          undefined,
+          forceAlpn,
+        ).wire;
       }
     }
   }

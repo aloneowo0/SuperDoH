@@ -111,7 +111,7 @@ export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [
 ];
 
 export const PREFERRED_DOMAINS: PreferredDomainsConfig = {
-  cf: 'cloudflare.182682.xyz',
+  cf: 'www.canva.com',
   cft: 'worker.cloudfront.182682.xyz',
   vrc: 'worker.vercel.182682.xyz',
 };

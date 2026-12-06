@@ -591,7 +591,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     ]);
 
     assert.deepEqual(cfg.preferredDomains, {
-      cf: 'cloudflare.182682.xyz',
+      cf: 'www.canva.com',
       cft: 'worker.cloudfront.182682.xyz',
       vrc: 'worker.vercel.182682.xyz',
     });

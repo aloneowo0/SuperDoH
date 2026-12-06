@@ -1510,7 +1510,7 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
           }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:20::681a:d36'], 300)));
         }
-        if (q.name === 'cloudflare.182682.xyz') {
+        if (q.name === 'www.canva.com') {
           if (q.rtype === dns.TYPES.A) {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
           }
@@ -1707,7 +1707,13 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
         dns.parse(new Uint8Array(await shA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
         ['104.18.33.47'],
       );
-      assert.deepEqual(ech.extractHttpsEch(new Uint8Array(await shHttps.arrayBuffer())), [CF_ECH_BASE64]);
+      const shHttpsWire = new Uint8Array(await shHttps.arrayBuffer());
+      assert.deepEqual(ech.extractHttpsEch(shHttpsWire), [CF_ECH_BASE64]);
+      assert.deepEqual(
+        ech.inspectHttps(shHttpsWire).alpn,
+        ['h2'],
+        'Authoritative CF ServiceMode ALPN (h2) must be preserved when non-empty',
+      );
       assert.equal(
         stage1Seen.filter((s) => s === 'shared-cf.example:1').length <= 2,
         true,
@@ -1763,7 +1769,7 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
         if (q.name === 'icook.tw' && q.rtype === dns.TYPES.A) {
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
         }
-        if (q.name === 'cloudflare.182682.xyz') {
+        if (q.name === 'www.canva.com') {
           if (q.rtype === dns.TYPES.A) {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
           }
@@ -1810,7 +1816,7 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
           }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:20::681a:d36'], 300)));
         }
-        if (q.name === 'cloudflare.182682.xyz') {
+        if (q.name === 'www.canva.com') {
           if (q.rtype === dns.TYPES.A) {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
           }
@@ -2024,7 +2030,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           }
         }
 
-        if (q.name === 'cloudflare.182682.xyz') {
+        if (q.name === 'www.canva.com') {
           seenPreferredQueries.push({ name: q.name, rtype: q.rtype, ecs: dns.edns.ecs.get(qMsg) });
           if (q.rtype === dns.TYPES.A) {
             return dnsWireResponse(
@@ -2148,6 +2154,15 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         }
         if (q.name === 'cft-alias-only.example' && q.rtype === dns.TYPES.A) {
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['13.32.1.2'], 300)));
+        }
+
+        if (q.name === 'nodeseek-v4.example' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = makeServiceHttpsRecord(q.name, {
+            ttl: 300,
+            alpn: ['h2'],
+            ipv4hint: ['104.26.10.72'],
+          });
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
 
         if (q.name === 'vrc-site.example') {
@@ -2303,6 +2318,19 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         dns.parse(new Uint8Array(await cftFallbackRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
         ['13.32.1.1'],
       );
+
+      // 7. IPv4-only CF domain with H3 disabled (authoritative HTTPS has alpn=['h2'], ipv4hint only, no ipv6hint):
+      //    preserves alpn=['h2'], optimizes ipv4hint via www.canva.com, injects CF ECH, and does NOT inject ipv6hint
+      const nsHttps = await postDohWire(mf, dns.query('nodeseek-v4.example', 'HTTPS', { id: 0x5041 }), {
+        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        cf: { country: 'CN' },
+      });
+      const nsHttpsWire = new Uint8Array(await nsHttps.arrayBuffer());
+      const nsHttpsMsg = dns.parse(nsHttpsWire);
+      assert.deepEqual(ech.inspectHttps(nsHttpsWire).alpn, ['h2']);
+      assert.deepEqual(dns.svcb.getParam(nsHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), ['104.18.33.47']);
+      assert.equal(dns.svcb.getParam(nsHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT), undefined);
+      assert.deepEqual(ech.extractHttpsEch(nsHttpsMsg), [CF_ECH_BASE64]);
     });
   });
 
@@ -2367,6 +2395,16 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           } finally {
             metaInFlight--;
           }
+        }
+
+        if (q.name === 'meta-h3.example' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = makeServiceHttpsRecord(q.name, {
+            ttl: 300,
+            alpn: ['h3', 'h2'],
+            ipv4hint: ['57.144.44.1'],
+            ipv6hint: ['2a03:2880:f38c:22:face:b00c:0:4420'],
+          });
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
         }
 
         if (q.name === 'instagram.com' && q.rtype === dns.TYPES.MX) {
@@ -2554,6 +2592,14 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         '2a03:2880:f38a:22:face:b00c:0:4420',
       ]);
       assert.equal(ech.extractHttpsEch(igHttpsMsg).length, 1);
+
+      // Meta CIDR-classified domain whose upstream HTTPS had alpn=['h3', 'h2'] still forces alpn=['h2']
+      const metaH3Https = await postDohWire(mf, dns.query('meta-h3.example', 'HTTPS', { id: 0x5105 }), {
+        cf: { country: 'CN' },
+      });
+      const metaH3Wire = new Uint8Array(await metaH3Https.arrayBuffer());
+      assert.deepEqual(ech.inspectHttps(metaH3Wire).alpn, ['h2']);
+      assert.equal(ech.extractHttpsEch(metaH3Wire).length, 1);
 
       // Google domestic CN_CIDRS passthrough (query www.gstatic.com AAAA FIRST on cold cache before A!)
       const gstaticAaaa = await postDohWire(mf, dns.query('www.gstatic.com', 'AAAA', { id: 0x5103 }), {
