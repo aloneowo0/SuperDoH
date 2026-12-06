@@ -410,22 +410,28 @@ async function resolvePreferredDomain(
   return fallbackFromStage1(group, effectiveV4Only, stage1Ips, config);
 }
 
-const SCONTENT_CDNINSTAGRAM_RE = /^scontent-[^.]+\.cdninstagram\.com$/;
-const SCONTENT_REGION_FBCDN_RE = /^scontent-[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
+const META_SHARD_CDNINSTAGRAM_RE = /^(scontent|video|external|z-p4-scontent)-[^.]+\.cdninstagram\.com$/;
+const META_SHARD_REGION_FBCDN_RE =
+  /^(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
+const META_SHARD_WHATSAPP_RE = /^media-[^.]+\.cdn\.whatsapp\.net$/;
 
 /**
- * Canonicalize same-suffix `scontent-*` shard hostnames onto their shared CDN VIP
- * (`scontent.cdninstagram.com` / `scontent.(xx|xy|xz).fbcdn.net`) for multi-region ECS
- * lookups and caching while keeping DNS answer owner names untouched and avoiding
- * cross-root-domain or web-vs-CDN VIP mixing.
+ * Canonicalize empirically verified same-suffix, same-VIP Meta CDN shard hostnames
+ * (`cdninstagram.com`, `(xx|xy|xz).fbcdn.net`, `media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net`)
+ * for multi-region ECS lookups and caching while keeping DNS answer owner names untouched and
+ * avoiding unsupported prefixes or cross-root-domain VIP mixing.
  */
 function canonicalizeMetaLookupDomain(normalizedQname: string): string {
-  if (SCONTENT_CDNINSTAGRAM_RE.test(normalizedQname)) {
-    return 'scontent.cdninstagram.com';
+  const igMatch = META_SHARD_CDNINSTAGRAM_RE.exec(normalizedQname);
+  if (igMatch) {
+    return `${igMatch[1]}.cdninstagram.com`;
   }
-  const fbcdnMatch = SCONTENT_REGION_FBCDN_RE.exec(normalizedQname);
+  const fbcdnMatch = META_SHARD_REGION_FBCDN_RE.exec(normalizedQname);
   if (fbcdnMatch) {
-    return `scontent.${fbcdnMatch[1]}.fbcdn.net`;
+    return `${fbcdnMatch[1]}.${fbcdnMatch[2]}.fbcdn.net`;
+  }
+  if (META_SHARD_WHATSAPP_RE.test(normalizedQname)) {
+    return 'mmx-ds.cdn.whatsapp.net';
   }
   return normalizedQname;
 }
@@ -452,7 +458,7 @@ async function resolveMetaMultiRegion(
   const ecsSig = config.metaEcsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
-  const cacheKey = `meta3:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
+  const cacheKey = `meta4:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,

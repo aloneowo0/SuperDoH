@@ -3491,9 +3491,19 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
     });
   });
 
-  it('canonicalizes same-suffix scontent shards without cross-root borrowing and allows ISP-hosted *.fna.fbcdn.net while still blocking bogons', async () => {
+  it('canonicalizes same-suffix Meta CDN shards without cross-root borrowing and allows ISP-hosted *.fna.fbcdn.net while still blocking bogons', async () => {
     await withSpyMiniflare({}, async (mf, ctrl) => {
       const upstreamQueries = [];
+      const extraCanonicalIps = new Map([
+        ['video.cdninstagram.com', { v4: '57.144.44.11', v6: '2a03:2880:f327:11:face:b00c:0:1' }],
+        ['external.cdninstagram.com', { v4: '57.144.44.12', v6: '2a03:2880:f327:12:face:b00c:0:1' }],
+        ['z-p4-scontent.cdninstagram.com', { v4: '57.144.44.13', v6: '2a03:2880:f327:13:face:b00c:0:1' }],
+        ['video.xx.fbcdn.net', { v4: '57.144.44.21', v6: '2a03:2880:f327:21:face:b00c:0:1' }],
+        ['external.xx.fbcdn.net', { v4: '57.144.44.22', v6: '2a03:2880:f327:22:face:b00c:0:1' }],
+        ['z-m-scontent.xx.fbcdn.net', { v4: '57.144.44.23', v6: '2a03:2880:f327:23:face:b00c:0:1' }],
+        ['mmx-ds.cdn.whatsapp.net', { v4: '57.144.44.31', v6: '2a03:2880:f327:31:face:b00c:0:1' }],
+        ['z-p3-scontent-nrt1-1.cdninstagram.com', { v4: '57.144.44.41', v6: '2a03:2880:f327:41:face:b00c:0:1' }],
+      ]);
 
       ctrl.setOutbound(async (req) => {
         const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
@@ -3627,6 +3637,16 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           }
           if (q.rtype === dns.TYPES.AAAA) {
             return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+        }
+
+        const extraEntry = extraCanonicalIps.get(q.name);
+        if (extraEntry) {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, [extraEntry.v4], 300)));
+          }
+          if (q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, [extraEntry.v6], 300)));
           }
         }
 
@@ -3887,6 +3907,146 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       const bogonFnaAMsg = dns.parse(new Uint8Array(await bogonFnaA.arrayBuffer()));
       assert.equal(bogonFnaAMsg.rcode, 2, 'bogon IPs on *.fna.fbcdn.net must still be rejected by blockedCidrs');
       assert.equal(bogonFnaAMsg.answers.length, 0);
+
+      // 5. Additional empirically verified same-suffix shard patterns canonicalize to their shared VIP
+      //    while preserving the queried shard hostname as answer owner across A, AAAA, and HTTPS.
+      const expandedShardCases = [
+        {
+          shard: 'video-nrt1-1.cdninstagram.com',
+          canonical: 'video.cdninstagram.com',
+          v4: '57.144.44.11',
+          v6: '2a03:2880:f327:11:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'external-nrt1-1.cdninstagram.com',
+          canonical: 'external.cdninstagram.com',
+          v4: '57.144.44.12',
+          v6: '2a03:2880:f327:12:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'z-p4-scontent-nrt1-1.cdninstagram.com',
+          canonical: 'z-p4-scontent.cdninstagram.com',
+          v4: '57.144.44.13',
+          v6: '2a03:2880:f327:13:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'video-lax3-1.xx.fbcdn.net',
+          canonical: 'video.xx.fbcdn.net',
+          v4: '57.144.44.21',
+          v6: '2a03:2880:f327:21:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'external-lax3-1.xx.fbcdn.net',
+          canonical: 'external.xx.fbcdn.net',
+          v4: '57.144.44.22',
+          v6: '2a03:2880:f327:22:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'static-lax3-1.xx.fbcdn.net',
+          canonical: 'static.xx.fbcdn.net',
+          v4: '57.144.44.88',
+          v6: '2a03:2880:f327:88:face:b00c:0:1',
+          expectUpstreamQueries: 8, // cached by step 3 static.xx.fbcdn.net lookup
+        },
+        {
+          shard: 'z-m-scontent-lax3-1.xx.fbcdn.net',
+          canonical: 'z-m-scontent.xx.fbcdn.net',
+          v4: '57.144.44.23',
+          v6: '2a03:2880:f327:23:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'media-hkg4-1.cdn.whatsapp.net',
+          canonical: 'mmx-ds.cdn.whatsapp.net',
+          v4: '57.144.44.31',
+          v6: '2a03:2880:f327:31:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+      ];
+
+      let nextQueryId = 0x7010;
+      for (const tc of expandedShardCases) {
+        const aRes = await postDohWire(mf, dns.query(tc.shard, 'A', { id: nextQueryId++ }), {
+          headers: cnHeaders,
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await aRes.arrayBuffer())).answers.map((a) => ({
+            name: a.name,
+            addr: a.rdata.A.addr,
+          })),
+          [{ name: tc.shard, addr: tc.v4 }],
+        );
+
+        const aaaaRes = await postDohWire(mf, dns.query(tc.shard, 'AAAA', { id: nextQueryId++ }), {
+          headers: cnHeaders,
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await aaaaRes.arrayBuffer())).answers.map((a) => ({
+            name: a.name,
+            addr: a.rdata.Aaaa.addr,
+          })),
+          [{ name: tc.shard, addr: tc.v6 }],
+        );
+
+        const httpsRes = await postDohWire(mf, dns.query(tc.shard, 'HTTPS', { id: nextQueryId++ }), {
+          headers: cnHeaders,
+          cf: { country: 'CN' },
+        });
+        const httpsWire = new Uint8Array(await httpsRes.arrayBuffer());
+        assert.equal(dns.parse(httpsWire).answers[0].name, tc.shard);
+        const httpsSummary = ech.inspectHttps(httpsWire);
+        assert.deepEqual(httpsSummary.alpn, ['h2']);
+        assert.equal(httpsSummary.echConfigs.length, 1);
+        assert.deepEqual(
+          httpsSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+          [tc.v4],
+        );
+        assert.deepEqual(
+          httpsSummary.ipv6Hints.map((b) => Array.from(b)),
+          [Array.from(dns.ip.parseBytes(tc.v6))],
+        );
+
+        assert.equal(
+          upstreamQueries.some((q) => q.startsWith(`${tc.shard}:`)),
+          false,
+          `${tc.shard} must not be queried directly upstream`,
+        );
+        assert.equal(
+          upstreamQueries.filter((q) => q.startsWith(`${tc.canonical}:`)).length,
+          tc.expectUpstreamQueries,
+          `${tc.shard} must canonicalize to ${tc.canonical}`,
+        );
+      }
+
+      // 6. Unsupported shard prefix (z-p3-scontent-nrt1-1.cdninstagram.com) must NOT be rewritten
+      const unsupportedIgA = await postDohWire(
+        mf,
+        dns.query('z-p3-scontent-nrt1-1.cdninstagram.com', 'A', { id: nextQueryId++ }),
+        { headers: cnHeaders, cf: { country: 'CN' } },
+      );
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await unsupportedIgA.arrayBuffer())).answers.map((a) => ({
+          name: a.name,
+          addr: a.rdata.A.addr,
+        })),
+        [{ name: 'z-p3-scontent-nrt1-1.cdninstagram.com', addr: '57.144.44.41' }],
+      );
+      assert.equal(
+        upstreamQueries.some((q) => q.startsWith('z-p3-scontent-nrt1-1.cdninstagram.com:')),
+        true,
+        'unsupported z-p3-scontent-nrt1-1.cdninstagram.com must be queried verbatim upstream',
+      );
+      assert.equal(
+        upstreamQueries.some((q) => q.startsWith('z-p3-scontent.cdninstagram.com:')),
+        false,
+      );
     });
   });
 });

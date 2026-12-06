@@ -72,8 +72,6 @@ export const META_DOMAINS: readonly string[] = [
   'thefacebook.com',
   'connect.facebook.net',
   'fb.com',
-  'atmeta.com',
-  'facebook.net',
   'fb.me',
   'm.me',
   'wa.me',
@@ -81,7 +79,6 @@ export const META_DOMAINS: readonly string[] = [
   'fb.watch',
   'meta.ai',
   'oculuscdn.com',
-  'metaquest.com',
 ];
 
 export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
