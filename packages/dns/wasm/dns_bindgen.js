@@ -1749,18 +1749,18 @@ export function parseMessageJson(packet, include_display) {
  * @param {number} v4_prefix
  * @param {number} v6_prefix
  * @param {number} udp_payload_size
- * @param {boolean} dnssec_ok
+ * @param {number} do_mode
  * @param {boolean} tcp_framed
  * @returns {Uint8Array}
  */
-export function prepareQueryWire(query_wire, client_ip, v4_prefix, v6_prefix, udp_payload_size, dnssec_ok, tcp_framed) {
+export function prepareQueryWire(query_wire, client_ip, v4_prefix, v6_prefix, udp_payload_size, do_mode, tcp_framed) {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
         const ptr0 = passArray8ToWasm0(query_wire, wasm.__wbindgen_export2);
         const len0 = WASM_VECTOR_LEN;
         var ptr1 = isLikeNone(client_ip) ? 0 : passStringToWasm0(client_ip, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
         var len1 = WASM_VECTOR_LEN;
-        wasm.prepareQueryWire(retptr, ptr0, len0, ptr1, len1, v4_prefix, v6_prefix, udp_payload_size, dnssec_ok, tcp_framed);
+        wasm.prepareQueryWire(retptr, ptr0, len0, ptr1, len1, v4_prefix, v6_prefix, udp_payload_size, do_mode, tcp_framed);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);

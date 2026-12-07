@@ -177,7 +177,7 @@ console.log(pkt.id, pkt.questionCount);
 - **`edns`（EDNS0 与扩展选项）**：
   - `edns.get`、`edns.set`、`edns.remove`、`edns.getOption`、`edns.setOption`、`edns.removeOption`、`edns.getRcode`、`edns.setRcode`。
   - 子命名空间：`edns.{ecs, ede, cookie, keepalive, padding}.{encode, decode, get, set}`。
-- **`svcb`（RFC 9460 服务绑定参数）**：`svcb.{encodeParam, decodeParam, getParam, setParam, removeParam}`。
+- **`svcb`（RFC 9460 服务绑定参数）**：`svcb.{encodeParam, decodeParam, getParam, setParam, removeParam}`（其中 `ALPN` 解码统一返回 `string[]`，编码同时兼容 `string` 与 `ByteData`）。
 - **`ip`（原生地址解析与扫描）**：`ip.parseBytes(addr)`、`ip.isPublic(addr)`、`ip.extract(wire, rtype?)`。
 - **`doh`（`@superdoh/dns/doh`）**：`serveDoh`（`doh.serve`）、`sanitizeDohResponseWire`（`doh.sanitizeResponse`）、`createDohRequest`（支持 `POST` / `GET` / `HEAD`）、`parseDohRequest`（支持 `GET` / `HEAD` 及全参数 `dns-json`：`name` / `type` 含 `TYPE<N>` / `cd` / `do` / `edns_client_subnet` / `ct` / `random_padding`）、`readDohResponse`、`cancelDohBody`、`createDohResponse`（支持 `isHead`）、`finalizeResponse`、`encodeDnsBase64Url`、`decodeDnsBase64Url`、`DohHttpError`。
 - **`ech`（`@superdoh/dns/ech`）**：`parseEchConfigList`、`filterEchConfigList`（`ech.filterConfigList`）、`inspectHttps`（`ech.inspect`）、`rewriteHttpsEch`（`ech.rewrite`）、`getHttpsEch`、`setHttpsEch`、`extractHttpsEch`、`applyHttpsEch`、`EchConfigError`。

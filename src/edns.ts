@@ -23,7 +23,7 @@ function randomQueryId(): number {
 
 /**
  * Zero-JSON `wire -> wire` EDNS(0) + public-unicast ECS query preparation backed by Rust WASM.
- * Preserves the client's original `DO` bit (`dnssecOk: false` computes `existing_opt_ttl | 0`),
+ * Preserves the client's original `DO` bit (`dnssecOk: 'preserve'`),
  * respects `/0` privacy opt-out, clamps/injects public ECS at `/24` & `/56`, and omits ECS for non-public IPs.
  */
 export function prepareQuery(
@@ -38,7 +38,7 @@ export function prepareQuery(
       ipv4Prefix: ecsPrefix4,
       ipv6Prefix: ecsPrefix6,
       udpPayloadSize: UDP_PAYLOAD_SIZE,
-      dnssecOk: false,
+      dnssecOk: 'preserve',
     });
   } catch {
     return clientWire;

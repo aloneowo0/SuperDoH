@@ -549,11 +549,17 @@ export class DnsEditor {
     const port = options.port !== undefined ? u16(options.port, 'port') : undefined;
     const alpn = options.alpn !== undefined ? packAlpnWire(options.alpn) : EMPTY_BYTES;
     const hasAlpn = options.alpn !== undefined && options.alpn.length > 0;
+    if (options.ipv4Hint !== undefined && options.ipv4Hint.length === 0) {
+      throw new Error('invalid ipv4hint');
+    }
+    const v4 = packIpHints(options.ipv4Hint, 4);
     const echBytes = options.ech !== undefined ? decodeEchInputBytes(options.ech) : EMPTY_BYTES;
     if (options.ech !== undefined && echBytes.byteLength === 0) {
       parseEchConfigList(echBytes);
     }
-    const v4 = packIpHints(options.ipv4Hint, 4);
+    if (options.ipv6Hint !== undefined && options.ipv6Hint.length === 0) {
+      throw new Error('invalid ipv6hint');
+    }
     const v6 = packIpHints(options.ipv6Hint, 16);
     try {
       this._wasm!.addServiceRecord(
@@ -1014,7 +1020,10 @@ export class DnsEditor {
   ech(echConfig: string | Bytes, options?: ApplyHttpsEchOptions): this {
     this._assertActive();
     if (this._wasm !== undefined && options?.predicate === undefined) {
-      const echBytes = decodeEchInputBytes(echConfig);
+      const echBytes =
+        options?.alpn !== undefined || options?.synthesizeTtl !== undefined
+          ? parseEchConfigList(echConfig).bytes
+          : decodeEchInputBytes(echConfig);
       const alpnPacked = options?.alpn ? packAlpnWire(options.alpn) : EMPTY_BYTES;
       const hasAlpn = options?.alpn !== undefined && options.alpn.length > 0;
       const synthTtl =

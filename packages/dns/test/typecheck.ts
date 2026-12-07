@@ -86,9 +86,12 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
   });
   const preparedWire: Uint8Array = query.prepare(queryWire, {
     clientIp: '203.0.113.9',
+    dnssecOk: 'preserve',
     tcp: true,
   });
+  const preparedNoDo: Uint8Array = query.prepare(queryWire, { dnssecOk: false });
   void preparedWire;
+  void preparedNoDo;
 
   const upstreamReq: Request = createDohRequest('https://cloudflare-dns.com/dns-query', queryWire, {
     method: 'POST',
@@ -129,9 +132,13 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
   svcb.setParam(httpsRec, SVC_PARAMS.DOHPATH, '/dns-query{?dns}');
   svcb.setParam(httpsRec, SVC_PARAMS.OHTTP, null);
   svcb.setParam(httpsRec, SVC_PARAMS.TLS_SUPPORTED_GROUPS, [29, 23]);
+  const alpn: string[] | undefined = svcb.getParam(httpsRec, SVC_PARAMS.ALPN);
+  const decodedAlpn: string[] = svcb.decodeParam(SVC_PARAMS.ALPN, [2, 104, 50]);
   const dohpath: string | undefined = svcb.getParam(httpsRec, SVC_PARAMS.DOHPATH);
   const ohttp: null | undefined = svcb.getParam(httpsRec, SVC_PARAMS.OHTTP);
   const groups: number[] | undefined = svcb.getParam(httpsRec, SVC_PARAMS.TLS_SUPPORTED_GROUPS);
+  void alpn;
+  void decodedAlpn;
   void dohpath;
   void ohttp;
   void groups;

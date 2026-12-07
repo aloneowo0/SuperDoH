@@ -1161,7 +1161,7 @@ impl WasmPacket {
         if let Some(port) = port_opt {
             svcb::set_param(&mut params, 3, port.to_be_bytes().to_vec());
         }
-        if has_v4 && !ipv4_packed.is_empty() {
+        if has_v4 {
             svcb::validate_param_wire(4, ipv4_packed).map_err(js_err)?;
             svcb::set_param(&mut params, 4, ipv4_packed.to_vec());
         }
@@ -1169,7 +1169,7 @@ impl WasmPacket {
             ech::parse_ech_config_list_bytes(ech_bytes).map_err(js_err)?;
             svcb::set_param(&mut params, 5, ech_bytes.to_vec());
         }
-        if has_v6 && !ipv6_packed.is_empty() {
+        if has_v6 {
             svcb::validate_param_wire(6, ipv6_packed).map_err(js_err)?;
             svcb::set_param(&mut params, 6, ipv6_packed.to_vec());
         }

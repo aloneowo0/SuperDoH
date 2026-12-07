@@ -93,6 +93,7 @@ describe('Cloudflare workerd verification (no_nodejs_compat, no_nodejs_compat_v2
 
       const httpsRec = parsedResp.answers.find((r) => r.rtype === dns.TYPES.HTTPS);
       assert.equal(ech.getHttpsEch(httpsRec), cfEch);
+      assert.deepEqual(dns.svcb.getParam(httpsRec, dns.SVC_PARAMS.ALPN), ['h2', 'h3']);
       assert.equal(dns.svcb.getParam(httpsRec, dns.SVC_PARAMS.DOHPATH), '/dns-query{?dns}');
       assert.equal(dns.svcb.getParam(httpsRec, dns.SVC_PARAMS.OHTTP), null);
       assert.deepEqual(dns.svcb.getParam(httpsRec, dns.SVC_PARAMS.TLS_SUPPORTED_GROUPS), [29, 23]);

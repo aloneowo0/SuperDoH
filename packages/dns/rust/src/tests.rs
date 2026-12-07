@@ -270,9 +270,10 @@ fn service_params_support_dohpath_ohttp_tls_groups_and_sort() {
     assert!(decode_param(9, &[]).is_err());
     assert!(decode_param(9, &[0x00, 0x1d, 0x00]).is_err());
 
-    // ALPN accepts both strings and opaque byte arrays.
+    // ALPN accepts both strings and opaque byte arrays, and decodes to string[].
     let alpn = encode_param(1, json!(["h2", [0x68, 0x33]])).unwrap();
-    assert_eq!(decode_param(1, &alpn).unwrap(), json!([[104, 50], [104, 51]]));
+    assert_eq!(decode_param(1, &alpn).unwrap(), json!(["h2", "h3"]));
+    assert_eq!(decode_param(1, &[1, 0xff]).unwrap(), json!(["\u{00ff}"]));
 
     // Mandatory sorts keys and rejects reserved key 65535.
     let mand = encode_param(0, json!([7, 1])).unwrap();
@@ -1138,7 +1139,7 @@ fn wire_ops_public_ip_base64url_and_prepare_query_stream_target() {
 
     // prepare_query_wire injects OPT(4096, DO=1) + masked ECS, and supports native StreamTarget TCP framing
     let prepared =
-        wire_ops::prepare_query_wire(&q, Some("203.0.114.77"), 24, 56, 4096, true, false).unwrap();
+        wire_ops::prepare_query_wire(&q, Some("203.0.114.77"), 24, 56, 4096, 1, false).unwrap();
     let parsed = message::parse(&prepared, false).unwrap();
     assert_eq!(parsed.additional.len(), 1);
     assert_eq!(parsed.additional[0].class, 4096);
@@ -1152,12 +1153,23 @@ fn wire_ops_public_ip_base64url_and_prepare_query_stream_target() {
 
     // Second call with already-prepared wire hits fast zero-rebuild passthrough
     let passthrough =
-        wire_ops::prepare_query_wire(&prepared, Some("1.1.1.1"), 24, 56, 4096, true, false).unwrap();
+        wire_ops::prepare_query_wire(&prepared, Some("1.1.1.1"), 24, 56, 4096, 1, false).unwrap();
     assert_eq!(passthrough, prepared);
+
+    // do_mode = 0 clears existing DO=1 -> DO=0; do_mode = 2 preserves existing DO bit
+    let cleared_do = wire_ops::prepare_query_wire(&prepared, None, 24, 56, 4096, 0, false).unwrap();
+    let parsed_cleared = message::parse(&cleared_do, false).unwrap();
+    assert_eq!(parsed_cleared.additional[0].ttl & 0x8000, 0);
+    let preserved_do1 = wire_ops::prepare_query_wire(&prepared, None, 24, 56, 4096, 2, false).unwrap();
+    assert_eq!(preserved_do1, prepared);
+    let preserved_do0 = wire_ops::prepare_query_wire(&cleared_do, None, 24, 56, 4096, 2, false).unwrap();
+    assert_eq!(preserved_do0, cleared_do);
+    let preserved_no_opt = wire_ops::prepare_query_wire(&q, None, 24, 56, 4096, 2, false).unwrap();
+    assert_eq!(message::parse(&preserved_no_opt, false).unwrap().additional[0].ttl & 0x8000, 0);
 
     // Native StreamTarget 2-byte big-endian TCP framing
     let tcp_framed =
-        wire_ops::prepare_query_wire(&q, Some("203.0.114.77"), 24, 56, 4096, true, true).unwrap();
+        wire_ops::prepare_query_wire(&q, Some("203.0.114.77"), 24, 56, 4096, 1, true).unwrap();
     assert_eq!(tcp_framed.len(), prepared.len() + 2);
     assert_eq!(
         usize::from(u16::from_be_bytes([tcp_framed[0], tcp_framed[1]])),
@@ -1183,7 +1195,7 @@ fn wire_ops_compressed_ip_and_error_responses() {
     assert_eq!(extracted[2].address, "9.9.9.9");
 
     // Error response with client OPT attaches EDE; truncated 3-byte wire falls back to 12-byte header
-    let q_with_opt = wire_ops::prepare_query_wire(&q, None, 24, 56, 4096, true, false).unwrap();
+    let q_with_opt = wire_ops::prepare_query_wire(&q, None, 24, 56, 4096, 1, false).unwrap();
     let sf = wire_ops::build_error_response_wire(
         &q_with_opt,
         2,
@@ -1292,7 +1304,7 @@ fn prepare_query_wire_strips_hop_by_hop_clamps_ecs_and_rejects_bad_scope() {
     });
     let q_bad_scope = message::encode(p_bad_scope, Default::default()).unwrap();
     let scope_err =
-        wire_ops::prepare_query_wire(&q_bad_scope, Some("8.8.8.8"), 24, 56, 4096, true, false)
+        wire_ops::prepare_query_wire(&q_bad_scope, Some("8.8.8.8"), 24, 56, 4096, 1, false)
             .unwrap_err();
     assert!(scope_err.contains("scope prefix-length must be 0"), "{scope_err}");
 
@@ -1314,7 +1326,7 @@ fn prepare_query_wire_strips_hop_by_hop_clamps_ecs_and_rejects_bad_scope() {
     });
     let q_hop = message::encode(p_hop, Default::default()).unwrap();
     let prep_hop =
-        wire_ops::prepare_query_wire(&q_hop, None, 24, 56, 4096, true, false).unwrap();
+        wire_ops::prepare_query_wire(&q_hop, None, 24, 56, 4096, 1, false).unwrap();
     let parsed_hop = message::parse(&prep_hop, false).unwrap();
     let hop_opts = rdata_to_json(&parsed_hop.additional[0].rdata)["Opt"]["options"]
         .as_array()
@@ -1347,7 +1359,7 @@ fn prepare_query_wire_strips_hop_by_hop_clamps_ecs_and_rejects_bad_scope() {
             24,
             56,
             4096,
-            true,
+            1,
             false,
         )
         .unwrap();
@@ -1388,7 +1400,7 @@ fn prepare_query_wire_strips_hop_by_hop_clamps_ecs_and_rejects_bad_scope() {
         });
         let q_wire = message::encode(p, Default::default()).unwrap();
         let prep =
-            wire_ops::prepare_query_wire(&q_wire, Some("8.8.8.8"), 24, 56, 4096, true, false)
+            wire_ops::prepare_query_wire(&q_wire, Some("8.8.8.8"), 24, 56, 4096, 1, false)
                 .unwrap();
         let parsed = message::parse(&prep, false).unwrap();
         let opts = rdata_to_json(&parsed.additional[0].rdata)["Opt"]["options"]

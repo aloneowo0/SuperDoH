@@ -1328,8 +1328,8 @@ export const svcb = Object.freeze({
 
 /**
  * Zero-JSON `wire -> wire` upstream query preparation:
- * Ensures EDNS(0) (`udpPayloadSize` default `4096`, `DO` bit default `true`), injects masked
- * public ECS when `clientIp` is globally routable, and optionally prefixes the 2-byte TCP length header.
+ * Ensures EDNS(0) (`udpPayloadSize` default `4096`, `DO` bit default `true`, or `false` to clear, or `'preserve'`),
+ * injects masked public ECS when `clientIp` is globally routable, and optionally prefixes the 2-byte TCP length header.
  */
 export function prepareQuery(
   queryWire: Bytes | DnsPacketView | DnsEditor,
@@ -1339,7 +1339,12 @@ export function prepareQuery(
   const ipv4Prefix = integer(options.ipv4Prefix ?? 24, 32, 'ipv4Prefix');
   const ipv6Prefix = integer(options.ipv6Prefix ?? 56, 128, 'ipv6Prefix');
   const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
-  const dnssecOk = options.dnssecOk ?? true;
+  const rawDnssecOk = options.dnssecOk ?? true;
+  let doMode: number;
+  if (rawDnssecOk === true) doMode = 1;
+  else if (rawDnssecOk === false) doMode = 0;
+  else if (rawDnssecOk === 'preserve') doMode = 2;
+  else throw new RangeError("dnssecOk must be a boolean or 'preserve'");
   const tcp = options.tcp === true;
   const clientIp = typeof options.clientIp === 'string' ? options.clientIp : undefined;
   try {
@@ -1349,7 +1354,7 @@ export function prepareQuery(
       ipv4Prefix,
       ipv6Prefix,
       udpPayloadSize,
-      dnssecOk,
+      doMode,
       tcp,
     );
   } catch (error) {

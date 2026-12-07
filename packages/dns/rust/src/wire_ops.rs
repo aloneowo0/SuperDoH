@@ -225,7 +225,7 @@ pub fn prepare_query_wire(
     v4_prefix: u8,
     v6_prefix: u8,
     udp_payload_size: u16,
-    dnssec_ok: bool,
+    do_mode: u8,
     tcp_framed: bool,
 ) -> Result<Vec<u8>, String> {
     if query_wire.len() < 12 || query_wire.len() > 65535 {
@@ -329,8 +329,12 @@ pub fn prepare_query_wire(
     }
 
     let need_ecs = public_ip.is_some() && !has_existing_ecs;
-    let do_mask: u32 = if dnssec_ok { 0x0000_8000 } else { 0 };
-    let target_opt_ttl = existing_opt_ttl | do_mask;
+    let target_opt_ttl = match do_mode {
+        0 => existing_opt_ttl & !0x0000_8000,
+        1 => existing_opt_ttl | 0x0000_8000,
+        2 => existing_opt_ttl,
+        _ => return Err("do_mode must be 0 (clear), 1 (set), or 2 (preserve)".into()),
+    };
 
     // Zero-allocation passthrough when wire already satisfies EDNS + ECS requirements.
     if !tcp_framed

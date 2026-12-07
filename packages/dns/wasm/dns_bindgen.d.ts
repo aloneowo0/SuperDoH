@@ -116,7 +116,7 @@ export function parseIpBytes(ip: string): Uint8Array | undefined;
 
 export function parseMessageJson(packet: Uint8Array, include_display: boolean): string;
 
-export function prepareQueryWire(query_wire: Uint8Array, client_ip: string | null | undefined, v4_prefix: number, v6_prefix: number, udp_payload_size: number, dnssec_ok: boolean, tcp_framed: boolean): Uint8Array;
+export function prepareQueryWire(query_wire: Uint8Array, client_ip: string | null | undefined, v4_prefix: number, v6_prefix: number, udp_payload_size: number, do_mode: number, tcp_framed: boolean): Uint8Array;
 
 export function rewriteHttpsEchWireBin(response_wire: Uint8Array, query_wire: Uint8Array, ech_bytes: Uint8Array, alpn_packed: Uint8Array, strip_cname: boolean, strip_hints: boolean, override_alpn: boolean, ttl: number): Uint8Array;
 

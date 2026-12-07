@@ -436,10 +436,17 @@ function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
   }
 }
 
+function abortErrorForSignal(signal: AbortSignal): unknown {
+  return signal.reason !== undefined
+    ? signal.reason
+    : new DOMException('The operation was aborted.', 'AbortError');
+}
+
 async function readBoundedBody(
   body: ReadableStream<Uint8Array> | null,
   maximum: number,
   signal: AbortSignal | undefined,
+  mode: 'request' | 'response' = 'request',
 ): Promise<Uint8Array> {
   if (body === null) return new Uint8Array(0);
   const reader = body.getReader();
@@ -457,11 +464,24 @@ async function readBoundedBody(
       // Cancellation may still be settling.
     }
   };
+  const makeAbortError = (s?: AbortSignal | undefined, cause?: unknown): unknown => {
+    if (mode === 'response') {
+      return s !== undefined
+        ? abortErrorForSignal(s)
+        : new DOMException('The operation was aborted.', 'AbortError');
+    }
+    return new DohHttpError(
+      408,
+      'REQUEST_TIMEOUT',
+      'DoH request body read was cancelled.',
+      cause !== undefined ? { cause } : undefined,
+    );
+  };
 
   try {
     while (true) {
       if (signal?.aborted) {
-        throw new DohHttpError(408, 'REQUEST_TIMEOUT', 'DoH request body read was cancelled.');
+        throw makeAbortError(signal);
       }
 
       const read = reader.read();
@@ -476,10 +496,7 @@ async function readBoundedBody(
       if (signal !== undefined) {
         let onAbort: (() => void) | undefined;
         const cancelled = new Promise<never>((_resolve, reject) => {
-          onAbort = () =>
-            reject(
-              new DohHttpError(408, 'REQUEST_TIMEOUT', 'DoH request body read was cancelled.'),
-            );
+          onAbort = () => reject(makeAbortError(signal));
           signal.addEventListener('abort', onAbort, { once: true });
           if (signal.aborted) onAbort();
         });
@@ -496,7 +513,7 @@ async function readBoundedBody(
 
       pendingRead = undefined;
       if (signal?.aborted) {
-        throw new DohHttpError(408, 'REQUEST_TIMEOUT', 'DoH request body read was cancelled.');
+        throw makeAbortError(signal);
       }
       if (result.done) break;
 
@@ -504,6 +521,9 @@ async function readBoundedBody(
       total += chunk.byteLength;
       if (total > maximum) {
         cancelReader(reader);
+        if (mode === 'response') {
+          throw new RangeError(`DNS response exceeds ${maximum} bytes.`);
+        }
         throw new DohHttpError(
           413,
           'PAYLOAD_TOO_LARGE',
@@ -524,11 +544,13 @@ async function readBoundedBody(
     if (signal?.aborted) {
       cancelReader(reader);
     }
-    if (error instanceof DohHttpError) throw error;
+    if (mode === 'request' && error instanceof DohHttpError) throw error;
+    if (mode === 'response' && error instanceof RangeError && total > maximum) throw error;
     if (signal?.aborted) {
-      throw new DohHttpError(408, 'REQUEST_TIMEOUT', 'DoH request body read was cancelled.', {
-        cause: error,
-      });
+      throw makeAbortError(signal, error);
+    }
+    if (mode === 'response') {
+      throw new Error('Failed to read DoH response body.', { cause: error });
     }
     throw new DohHttpError(400, 'INVALID_HTTP', 'Failed to read DoH request body.', {
       cause: error,
@@ -1006,22 +1028,30 @@ export async function readDohResponse(
   if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_DNS_WIRE_BYTES) {
     throw new RangeError('maxBytes must be an integer in 1..65535.');
   }
+  if (options.signal?.aborted) {
+    cancelDohBody(response);
+    throw abortErrorForSignal(options.signal);
+  }
   const cl = response.headers.get('Content-Length');
   if (cl !== null) {
     const trimmed = cl.trim();
-    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
-      cancelDohBody(response);
-      throw new RangeError(`DNS response exceeds ${maxBytes} bytes.`);
+    if (/^\d+$/.test(trimmed)) {
+      const declared = Number(trimmed);
+      if (declared > maxBytes) {
+        cancelDohBody(response);
+        throw new RangeError(`DNS response exceeds ${maxBytes} bytes.`);
+      }
+      if (declared < MIN_DNS_WIRE_BYTES) {
+        cancelDohBody(response);
+        throw new RangeError(`DNS response must be at least ${MIN_DNS_WIRE_BYTES} bytes.`);
+      }
     }
   }
-  try {
-    return await readBoundedBody(response.body, maxBytes, options.signal);
-  } catch (error) {
-    if (error instanceof DohHttpError && error.code === 'PAYLOAD_TOO_LARGE') {
-      throw new RangeError(`DNS response exceeds ${maxBytes} bytes.`);
-    }
-    throw error;
+  const bytes = await readBoundedBody(response.body, maxBytes, options.signal, 'response');
+  if (bytes.byteLength < MIN_DNS_WIRE_BYTES) {
+    throw new RangeError(`DNS response must be at least ${MIN_DNS_WIRE_BYTES} bytes.`);
   }
+  return bytes;
 }
 
 /**
@@ -1187,25 +1217,47 @@ function applyCorsHeader(headers: Headers, cors: boolean): Headers {
   return headers;
 }
 
+function defaultPlainErrorResponse(
+  status: number,
+  message: string,
+  baseHeaders?: HeadersInit | undefined,
+  cors: boolean = false,
+  isHead: boolean = false,
+  extraAllow?: string | undefined,
+): Response {
+  const headers = applyCorsHeader(new Headers(baseHeaders), cors);
+  headers.set('Cache-Control', 'no-store');
+  headers.set('Content-Type', 'text/plain; charset=utf-8');
+  if (extraAllow !== undefined && !headers.has('Allow')) {
+    headers.set('Allow', extraAllow);
+  }
+  if (isHead) {
+    const byteLength = new TextEncoder().encode(message).byteLength;
+    headers.set('Content-Length', String(byteLength));
+    return new Response(null, { status, headers });
+  }
+  return new Response(message, { status, headers });
+}
+
 function defaultDohHttpErrorResponse(
   error: DohHttpError,
   baseHeaders?: HeadersInit | undefined,
   cors: boolean = false,
   isHead: boolean = false,
 ): Response {
-  const headers = applyCorsHeader(new Headers(baseHeaders), cors);
-  headers.set('Cache-Control', 'no-store');
-  headers.set('Content-Type', 'text/plain; charset=utf-8');
-  if (error.status === 405 && !headers.has('Allow')) {
+  let allowHeader: string | undefined;
+  if (error.status === 405) {
     const allow = error.format === 'json' ? 'GET, HEAD' : 'GET, HEAD, POST';
-    headers.set('Allow', cors ? `${allow}, OPTIONS` : allow);
+    allowHeader = cors ? `${allow}, OPTIONS` : allow;
   }
-  if (isHead) {
-    const byteLength = new TextEncoder().encode(error.message).byteLength;
-    headers.set('Content-Length', String(byteLength));
-    return new Response(null, { status: error.status, headers });
-  }
-  return new Response(error.message, { status: error.status, headers });
+  return defaultPlainErrorResponse(
+    error.status,
+    error.message,
+    baseHeaders,
+    cors,
+    isHead,
+    allowHeader,
+  );
 }
 
 function mergeHeaders(
@@ -1302,9 +1354,82 @@ export async function serveDoh(
     },
   };
 
-  let result: DohHandlerResult;
   try {
-    result = await handler(ctx);
+    const result = await handler(ctx);
+
+    if (result instanceof Response) {
+      if (!cors && !effectiveIsHead) {
+        return result;
+      }
+      const h = applyCorsHeader(new Headers(result.headers), cors);
+      if (effectiveIsHead && result.body !== null) {
+        cancelDohBody(result);
+        return new Response(null, {
+          status: result.status,
+          statusText: result.statusText,
+          headers: h,
+        });
+      }
+      return cors !== result.headers.has('Access-Control-Allow-Origin')
+        ? new Response(result.body, {
+            status: result.status,
+            statusText: result.statusText,
+            headers: h,
+          })
+        : result;
+    }
+
+    const finalizeMessages = options.finalizeMessages ?? true;
+
+    if (result instanceof Uint8Array) {
+      return createDohResponse(result, {
+        format: parsed.format,
+        cacheControl: options.cacheControl,
+        headers: mergeHeaders(options.headers, undefined, cors),
+        isHead: effectiveIsHead,
+      });
+    }
+
+    if (isDnsMessage(result)) {
+      const wire = finalizeMessages
+        ? finalizeResponse(result, parsed.query, parsed.wire, {
+            maxResponseBytes: options.maxResponseBytes,
+          })
+        : encode(result);
+      return createDohResponse(wire, {
+        format: parsed.format,
+        cacheControl: options.cacheControl,
+        headers: mergeHeaders(options.headers, undefined, cors),
+        isHead: effectiveIsHead,
+      });
+    }
+
+    let wire: Uint8Array;
+    if (isDnsMessage(result.wire)) {
+      wire = finalizeMessages
+        ? finalizeResponse(result.wire, parsed.query, parsed.wire, {
+            maxResponseBytes: options.maxResponseBytes,
+            stripAuth: result.stripAuth,
+            invalidateRrsets: result.invalidateRrsets,
+            padBlockSize: result.padBlockSize,
+          })
+        : encode(result.wire, {
+            stripAuth: result.stripAuth,
+            invalidateRrsets: result.invalidateRrsets,
+            padBlockSize: result.padBlockSize,
+          });
+    } else {
+      wire =
+        result.padBlockSize !== undefined ? pad(result.wire, result.padBlockSize) : result.wire;
+    }
+
+    return createDohResponse(wire, {
+      format: parsed.format,
+      status: result.status,
+      cacheControl: result.cacheControl ?? options.cacheControl,
+      headers: mergeHeaders(options.headers, result.headers, cors),
+      isHead: effectiveIsHead,
+    });
   } catch (error) {
     if (options.onError !== undefined) {
       const custom = await options.onError(error, request);
@@ -1321,82 +1446,14 @@ export async function serveDoh(
     if (error instanceof DohHttpError) {
       return defaultDohHttpErrorResponse(error, options.headers, cors, effectiveIsHead);
     }
-    throw error;
+    return defaultPlainErrorResponse(
+      500,
+      'Internal Server Error',
+      options.headers,
+      cors,
+      effectiveIsHead,
+    );
   }
-
-  if (result instanceof Response) {
-    if (!cors && !effectiveIsHead) {
-      return result;
-    }
-    const h = applyCorsHeader(new Headers(result.headers), cors);
-    if (effectiveIsHead && result.body !== null) {
-      cancelDohBody(result);
-      return new Response(null, {
-        status: result.status,
-        statusText: result.statusText,
-        headers: h,
-      });
-    }
-    return cors !== result.headers.has('Access-Control-Allow-Origin')
-      ? new Response(result.body, {
-          status: result.status,
-          statusText: result.statusText,
-          headers: h,
-        })
-      : result;
-  }
-
-  const finalizeMessages = options.finalizeMessages ?? true;
-
-  if (result instanceof Uint8Array) {
-    return createDohResponse(result, {
-      format: parsed.format,
-      cacheControl: options.cacheControl,
-      headers: mergeHeaders(options.headers, undefined, cors),
-      isHead: effectiveIsHead,
-    });
-  }
-
-  if (isDnsMessage(result)) {
-    const wire = finalizeMessages
-      ? finalizeResponse(result, parsed.query, parsed.wire, {
-          maxResponseBytes: options.maxResponseBytes,
-        })
-      : encode(result);
-    return createDohResponse(wire, {
-      format: parsed.format,
-      cacheControl: options.cacheControl,
-      headers: mergeHeaders(options.headers, undefined, cors),
-      isHead: effectiveIsHead,
-    });
-  }
-
-  let wire: Uint8Array;
-  if (isDnsMessage(result.wire)) {
-    wire = finalizeMessages
-      ? finalizeResponse(result.wire, parsed.query, parsed.wire, {
-          maxResponseBytes: options.maxResponseBytes,
-          stripAuth: result.stripAuth,
-          invalidateRrsets: result.invalidateRrsets,
-          padBlockSize: result.padBlockSize,
-        })
-      : encode(result.wire, {
-          stripAuth: result.stripAuth,
-          invalidateRrsets: result.invalidateRrsets,
-          padBlockSize: result.padBlockSize,
-        });
-  } else {
-    wire =
-      result.padBlockSize !== undefined ? pad(result.wire, result.padBlockSize) : result.wire;
-  }
-
-  return createDohResponse(wire, {
-    format: parsed.format,
-    status: result.status,
-    cacheControl: result.cacheControl ?? options.cacheControl,
-    headers: mergeHeaders(options.headers, result.headers, cors),
-    isHead: effectiveIsHead,
-  });
 }
 
 /** Cohesive RFC 8484 DoH + DNS-JSON toolkit (`doh.*`). */

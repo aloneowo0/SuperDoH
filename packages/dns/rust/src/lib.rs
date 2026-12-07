@@ -221,7 +221,7 @@ pub fn prepare_query_wire(
     v4_prefix: u8,
     v6_prefix: u8,
     udp_payload_size: u16,
-    dnssec_ok: bool,
+    do_mode: u8,
     tcp_framed: bool,
 ) -> Result<Vec<u8>, JsValue> {
     binary(wire_ops::prepare_query_wire(
@@ -230,7 +230,7 @@ pub fn prepare_query_wire(
         v4_prefix,
         v6_prefix,
         udp_payload_size,
-        dnssec_ok,
+        do_mode,
         tcp_framed,
     ))
 }

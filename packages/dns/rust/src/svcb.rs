@@ -22,7 +22,6 @@ pub enum DecodedParam {
     Keys(Vec<u16>),
     Strings(Vec<String>),
     String(String),
-    Alpn(Vec<Vec<u8>>),
     Bytes(Vec<u8>),
 }
 
@@ -349,14 +348,15 @@ pub fn decode_param(key: u16, bytes: &[u8]) -> Result<DecodedParam, String> {
                 if n == 0 || p + n > bytes.len() {
                     return Err("invalid ALPN parameter".into());
                 }
-                // ALPN IDs are opaque bytes. Return byte strings, never lossy UTF-8.
-                values.push(bytes[p..p + n].to_vec());
+                // ALPN IDs are opaque octets; map each byte 1:1 (Latin-1) so ASCII IDs
+                // like "h2"/"h3" decode cleanly while arbitrary non-UTF-8 bytes never fail.
+                values.push(bytes[p..p + n].iter().map(|&b| char::from(b)).collect());
                 p += n;
             }
             if values.is_empty() {
                 return Err("empty ALPN parameter".into());
             }
-            Ok(DecodedParam::Alpn(values))
+            Ok(DecodedParam::Strings(values))
         }
         2 => {
             validate_param_wire(2, bytes)?;

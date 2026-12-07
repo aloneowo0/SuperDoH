@@ -674,10 +674,15 @@ describe('SVCB/HTTPS params (svcb.*) and EDNS options (edns.*) + RFC 8467 paddin
       [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 65001],
     );
     assert.deepEqual(dns.svcb.getParam(reparsed, dns.SVC_PARAMS.MANDATORY), [1, 7, 8]);
+    assert.deepEqual(dns.svcb.getParam(reparsed, dns.SVC_PARAMS.ALPN), ['h2', 'h3']);
     assert.deepEqual(
-      dns.svcb.getParam(reparsed, dns.SVC_PARAMS.ALPN).map((b) => Buffer.from(b).toString('utf8')),
+      dns.svcb.decodeParam(
+        dns.SVC_PARAMS.ALPN,
+        dns.svcb.encodeParam(dns.SVC_PARAMS.ALPN, ['h2', [0x68, 0x33]]),
+      ),
       ['h2', 'h3'],
     );
+    assert.deepEqual(dns.svcb.decodeParam(dns.SVC_PARAMS.ALPN, [1, 0xff]), ['\u00ff']);
     assert.equal(dns.svcb.getParam(reparsed, dns.SVC_PARAMS.NO_DEFAULT_ALPN), null);
     assert.equal(dns.svcb.getParam(reparsed, dns.SVC_PARAMS.PORT), 8443);
     assert.deepEqual(dns.svcb.getParam(reparsed, dns.SVC_PARAMS.IPV4HINT), ['192.0.2.1', '192.0.2.2']);
@@ -1325,6 +1330,57 @@ describe('@superdoh/dns/doh (RFC 8484 + DNS-JSON + serveDoh)', () => {
     );
     assert.equal(badPut.status, 405);
     assert.equal(badPut.headers.get('Allow'), 'GET, HEAD, POST');
+
+    // serveDoh catches post-handler encoding/finalization errors via onError or default 500
+    const qServeErr = dns.query('serve-err.example', 'A', { id: 0x1313 });
+    const hugeAnswers = Array.from({ length: 10 }, (_, idx) =>
+      dns.rr.txt('serve-err.example', `payload-${idx}-${'x'.repeat(200)}`),
+    );
+    let capturedEncodeErr;
+    const customEncodeErrRes = await dns.serveDoh(
+      doh.createDohRequest('https://doh.example/dns-query', qServeErr),
+      () =>
+        dns.rr.createMessage({
+          id: 0x1313,
+          flags: dns.FLAGS.QR | dns.FLAGS.RD | dns.FLAGS.RA,
+          questions: [{ name: 'serve-err.example', rtype: dns.TYPES.A, class: 1 }],
+          answers: hugeAnswers,
+        }),
+      {
+        maxResponseBytes: 128,
+        cors: true,
+        onError(err) {
+          capturedEncodeErr = err;
+          return new Response('custom encode fail', { status: 502 });
+        },
+      },
+    );
+    assert.ok(capturedEncodeErr instanceof RangeError);
+    assert.equal(customEncodeErrRes.status, 502);
+    assert.equal(customEncodeErrRes.headers.get('Access-Control-Allow-Origin'), '*');
+
+    const defaultEncodeErrRes = await dns.serveDoh(
+      doh.createDohRequest('https://doh.example/dns-query', qServeErr),
+      () =>
+        dns.rr.createMessage({
+          id: 0x1313,
+          flags: dns.FLAGS.QR | dns.FLAGS.RD | dns.FLAGS.RA,
+          questions: [{ name: 'serve-err.example', rtype: dns.TYPES.A, class: 1 }],
+          answers: hugeAnswers,
+        }),
+      { maxResponseBytes: 128, cors: true },
+    );
+    assert.equal(defaultEncodeErrRes.status, 500);
+    assert.equal(defaultEncodeErrRes.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.equal(await defaultEncodeErrRes.text(), 'Internal Server Error');
+
+    const jsonEncodeErrRes = await dns.serveDoh(
+      new Request('https://doh.example/resolve?name=serve-err.example&type=A', {
+        headers: { Accept: doh.DNS_JSON_MEDIA_TYPE },
+      }),
+      () => new Uint8Array(5),
+    );
+    assert.equal(jsonEncodeErrRes.status, 500);
   });
 
   it('supports HEAD, CORS, full dns-json query params (do, cd=1/0, edns_client_subnet, TYPE<N>, ct, random_padding), allowBadEdnsVersion, and sanitizeDohResponseWire', async () => {
@@ -1527,6 +1583,26 @@ describe('@superdoh/dns/doh (RFC 8484 + DNS-JSON + serveDoh)', () => {
       sourcePrefix: 0,
       scopePrefix: 0,
     });
+
+    // 4b. query.prepare dnssecOk modes: true (set DO=1), false (clear DO=0), 'preserve' (keep input DO)
+    const qRawNoOpt = dns.query('do-mode.example', 'A', { id: 0x4747 });
+    const qOptDo0 = dns.query('do-mode.example', 'A', {
+      id: 0x4748,
+      edns: { udpPayloadSize: 4096, dnssecOk: false },
+    });
+    const qOptDo1 = dns.query('do-mode.example', 'A', {
+      id: 0x4749,
+      edns: { udpPayloadSize: 4096, dnssecOk: true },
+    });
+    assert.equal(dns.inspect(dns.query.prepare(qRawNoOpt)).ednsDnssecOk, true);
+    assert.equal(dns.inspect(dns.query.prepare(qRawNoOpt, { dnssecOk: false })).ednsDnssecOk, false);
+    assert.equal(dns.inspect(dns.query.prepare(qRawNoOpt, { dnssecOk: 'preserve' })).ednsDnssecOk, false);
+    assert.equal(dns.inspect(dns.query.prepare(qOptDo0, { dnssecOk: true })).ednsDnssecOk, true);
+    assert.equal(dns.inspect(dns.query.prepare(qOptDo0, { dnssecOk: false })).ednsDnssecOk, false);
+    assert.equal(dns.inspect(dns.query.prepare(qOptDo0, { dnssecOk: 'preserve' })).ednsDnssecOk, false);
+    assert.equal(dns.inspect(dns.query.prepare(qOptDo1, { dnssecOk: true })).ednsDnssecOk, true);
+    assert.equal(dns.inspect(dns.query.prepare(qOptDo1, { dnssecOk: false })).ednsDnssecOk, false);
+    assert.equal(dns.inspect(dns.query.prepare(qOptDo1, { dnssecOk: 'preserve' })).ednsDnssecOk, true);
 
     // 5. sanitizeDohResponseWire across clientHadOpt=true/false, DO=0/1, ECS leak prevention, padding clamp, TSIG, and cacheTtl
     const qClientOptNoEcs = dns.query('example.com', 'A', {
@@ -1870,6 +1946,67 @@ describe('@superdoh/dns/ech (zero-network ECH config & HTTPS helpers)', () => {
 
     const bodyRead = await doh.readDohResponse(new Response(ipResp));
     assert.deepEqual(bodyRead, ipResp);
+
+    // readDohResponse throws client-appropriate errors (never server DohHttpError)
+    const acPre = new AbortController();
+    const customAbortErr = new DOMException('The operation timed out.', 'TimeoutError');
+    acPre.abort(customAbortErr);
+    await assert.rejects(
+      () => doh.readDohResponse(new Response(ipResp), { signal: acPre.signal }),
+      (err) => err === customAbortErr && !(err instanceof doh.DohHttpError),
+    );
+
+    const acMid = new AbortController();
+    const hangingStream = new ReadableStream({
+      pull() {
+        return new Promise(() => {});
+      },
+    });
+    const midPromise = doh.readDohResponse(new Response(hangingStream), { signal: acMid.signal });
+    acMid.abort();
+    await assert.rejects(
+      () => midPromise,
+      (err) => err instanceof DOMException && err.name === 'AbortError' && !(err instanceof doh.DohHttpError),
+    );
+
+    await assert.rejects(
+      () => doh.readDohResponse(new Response(ipResp), { maxBytes: ipResp.byteLength - 1 }),
+      (err) => err instanceof RangeError && !(err instanceof doh.DohHttpError),
+    );
+    await assert.rejects(
+      () =>
+        doh.readDohResponse(
+          new Response(new Uint8Array(64), { headers: { 'Content-Length': '64' } }),
+          { maxBytes: 32 },
+        ),
+      (err) => err instanceof RangeError && !(err instanceof doh.DohHttpError),
+    );
+    for (const shortRes of [
+      new Response(null),
+      new Response(new Uint8Array(0)),
+      new Response(new Uint8Array(11)),
+      new Response(new Uint8Array(5), { headers: { 'Content-Length': '5' } }),
+    ]) {
+      await assert.rejects(
+        () => doh.readDohResponse(shortRes),
+        (err) => err instanceof RangeError && !(err instanceof doh.DohHttpError),
+      );
+    }
+
+    const causeErr = new TypeError('socket reset');
+    const brokenStream = new ReadableStream({
+      pull(controller) {
+        controller.error(causeErr);
+      },
+    });
+    await assert.rejects(
+      () => doh.readDohResponse(new Response(brokenStream)),
+      (err) =>
+        err instanceof Error &&
+        !(err instanceof doh.DohHttpError) &&
+        err.cause === causeErr,
+    );
+    assert.equal(brokenStream.locked, false);
 
     const cfEch = extractRealCloudflareEchBase64();
     const hQuery = dns.query('https.example.com', 'HTTPS', { id: 0x6565 });
@@ -2269,6 +2406,45 @@ describe('WasmPacket zero-JSON fast paths, DnsEditor extensions, inspect/ip meta
         (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
         `slow path https() must throw EchConfigError(${expectedCode})`,
       );
+      slowEd.dispose();
+
+      // When both echConfig and alpn are invalid, EchConfigError takes precedence on both paths
+      const fastBothEd = dns.edit(hWire);
+      assert.throws(
+        () => fastBothEd.ech(badInput, { alpn: [''] }),
+        (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
+        `fast path ech() with invalid alpn must prioritize EchConfigError(${expectedCode})`,
+      );
+      fastBothEd.dispose();
+
+      const slowBothEd = dns.edit(hWire);
+      void slowBothEd.message;
+      assert.throws(
+        () => slowBothEd.ech(badInput, { alpn: [''] }),
+        (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
+        `slow path ech() with invalid alpn must prioritize EchConfigError(${expectedCode})`,
+      );
+      slowBothEd.dispose();
+    }
+
+    // Empty ipv4Hint/ipv6Hint arrays on DnsEditor.https()/svcb() match rr.https()/svcb() rejection
+    for (const method of ['https', 'svcb']) {
+      for (const hintOpts of [{ ipv4Hint: [] }, { ipv6Hint: [] }]) {
+        assert.throws(() => dns.rr[method]('hint-err.example', hintOpts), /invalid ipv[46]hint/);
+        const fastHintEd = dns.edit(hWire);
+        assert.throws(
+          () => fastHintEd[method]('hint-err.example', hintOpts),
+          /invalid ipv[46]hint/,
+        );
+        fastHintEd.dispose();
+        const slowHintEd = dns.edit(hWire);
+        void slowHintEd.message;
+        assert.throws(
+          () => slowHintEd[method]('hint-err.example', hintOpts),
+          /invalid ipv[46]hint/,
+        );
+        slowHintEd.dispose();
+      }
     }
 
     // DnsEditor reuse (in-place by default) and independent clone ({ clone: true }) on WASM path

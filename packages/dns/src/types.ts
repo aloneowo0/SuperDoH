@@ -168,8 +168,13 @@ export interface PrepareQueryOptions {
   ipv6Prefix?: number | undefined;
   /** EDNS(0) UDP payload size. Default `4096`. */
   udpPayloadSize?: number | undefined;
-  /** Set the EDNS(0) `DO` (DNSSEC OK) bit. Default `true`. */
-  dnssecOk?: boolean | undefined;
+  /**
+   * Control the EDNS(0) `DO` (DNSSEC OK) bit:
+   * - `true` (default): set `DO=1`
+   * - `false`: explicitly clear `DO=0`
+   * - `'preserve'`: preserve the incoming query's `DO` bit (`0` if absent)
+   */
+  dnssecOk?: boolean | 'preserve' | undefined;
   /** Prepend RFC 1035 2-byte big-endian TCP length header via `domain::base::StreamTarget`. Default `false`. */
   tcp?: boolean | undefined;
 }
@@ -307,7 +312,7 @@ export type RewriteQueryInput =
 
 export interface SvcParamDecodedMap {
   0: number[];
-  1: number[][];
+  1: string[];
   2: null;
   3: number;
   4: string[];
