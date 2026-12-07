@@ -30,6 +30,7 @@ import type {
   CachedEchConfig,
   CompiledCidrs,
   Env,
+  MetaEcsGroup,
   ParsedBinaryDohRequest,
   ServiceGroup,
   WorkerConfig,
@@ -404,31 +405,22 @@ async function resolvePreferredDomain(
   return fallbackFromStage1(group, effectiveV4Only, stage1Ips, config);
 }
 
-const META_SHARD_CDNINSTAGRAM_RE =
-  /^(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-[^.]+\.cdninstagram\.com$/;
-const META_SHARD_REGION_FBCDN_RE =
-  /^(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
 const META_SHARD_WHATSAPP_RE = /^media-[^.]+\.cdn\.whatsapp\.net$/;
+const META_FBCDN_USER_MEDIA_LABEL_RE =
+  /^(?:scontent|video|external|z-m-scontent|z-p\d+-scontent)(?:-|$)/;
+const META_ROLE1_IG_WEB_HOSTS = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
+const META_ROLE3_EXCLUDED_LABELS = new Set(['hk-hkt', 'us-sjc']);
+const META_ROLE3_EXCLUDED_SUBNETS = new Set(['218.102.0.0', '208.67.222.0']);
 
-/**
- * Canonicalize empirically verified same-suffix, same-VIP Meta CDN shard hostnames
- * (`cdninstagram.com`, `(xx|xy|xz).fbcdn.net`, `media-*.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net`)
- * for multi-region ECS lookups and caching while keeping DNS answer owner names untouched and
- * avoiding unsupported prefixes or cross-root-domain VIP mixing.
- */
-function canonicalizeMetaLookupDomain(normalizedQname: string): string {
-  const igMatch = META_SHARD_CDNINSTAGRAM_RE.exec(normalizedQname);
-  if (igMatch) {
-    return `${igMatch[1]}.cdninstagram.com`;
-  }
-  const fbcdnMatch = META_SHARD_REGION_FBCDN_RE.exec(normalizedQname);
-  if (fbcdnMatch) {
-    return `${fbcdnMatch[1]}.${fbcdnMatch[2]}.fbcdn.net`;
-  }
-  if (META_SHARD_WHATSAPP_RE.test(normalizedQname)) {
-    return 'mmx-ds.cdn.whatsapp.net';
-  }
-  return normalizedQname;
+interface MetaResolutionPlan {
+  readonly lookupDomain: string;
+  readonly groupCidrs: CompiledCidrs | null;
+  readonly ecsGroups: readonly MetaEcsGroup[];
+  readonly allowStage1Fallback: boolean;
+}
+
+function matchesDomainSuffix(normalizedQname: string, rootDomain: string): boolean {
+  return normalizedQname === rootDomain || normalizedQname.endsWith(`.${rootDomain}`);
 }
 
 /**
@@ -436,7 +428,85 @@ function canonicalizeMetaLookupDomain(normalizedQname: string): string {
  * outside `META_CIDRS`, so only `blockedCidrs` bogon/private filtering applies to them.
  */
 function isMetaFnaDomain(normalizedQname: string): boolean {
-  return normalizedQname === 'fna.fbcdn.net' || normalizedQname.endsWith('.fna.fbcdn.net');
+  return matchesDomainSuffix(normalizedQname, 'fna.fbcdn.net');
+}
+
+function isMetaFbcdnUserMediaDomain(normalizedQname: string): boolean {
+  if (!normalizedQname.endsWith('.fbcdn.net') || isMetaFnaDomain(normalizedQname)) {
+    return false;
+  }
+  const firstDot = normalizedQname.indexOf('.');
+  if (firstDot <= 0) return false;
+  return META_FBCDN_USER_MEDIA_LABEL_RE.test(normalizedQname.slice(0, firstDot));
+}
+
+/**
+ * Map a Meta domain to its empirically verified anti-blocking healthy carrier & ECS region list:
+ * - FNA ISP edge caches (`*.fna.fbcdn.net`): keep exact hostname, skip `META_CIDRS`, allow Stage-1 fallback.
+ * - Role ④ WhatsApp (`whatsapp.com`, `whatsapp.net`, `wa.me`): canonicalize `media-*.cdn.whatsapp.net` to `mmx-ds.cdn.whatsapp.net`, allow Stage-1 fallback.
+ * - Role ① IG Web / Threads / `cdninstagram.com`: `z-p42-instagram.c10r.instagram.com` (.34 VIP pool), no Stage-1 fallback.
+ * - Role ③ FB user media (`scontent*`/`video*`/`external*`/`z-m-scontent*`/`z-pN-scontent*` under non-FNA `*.fbcdn.net`): `video.xx.fbcdn.net` (.129 VIP pool) with JP/KR ECS only (excluding `:443`-blackholed HK/US regions unless filtering leaves empty), no Stage-1 fallback.
+ * - Role ② Default Meta (FB, Messenger, `static*.fbcdn.net`, FBSBX, IG API/auth/chat, Meta/Oculus, unlisted `META_CIDRS`): `star-mini.c10r.facebook.com` (.1 VIP pool), no Stage-1 fallback.
+ */
+function planMetaResolution(normalizedQname: string, config: WorkerConfig): MetaResolutionPlan {
+  if (isMetaFnaDomain(normalizedQname)) {
+    return {
+      lookupDomain: normalizedQname,
+      groupCidrs: null,
+      ecsGroups: config.metaEcsGroups,
+      allowStage1Fallback: true,
+    };
+  }
+
+  if (
+    matchesDomainSuffix(normalizedQname, 'whatsapp.com') ||
+    matchesDomainSuffix(normalizedQname, 'whatsapp.net') ||
+    matchesDomainSuffix(normalizedQname, 'wa.me')
+  ) {
+    return {
+      lookupDomain: META_SHARD_WHATSAPP_RE.test(normalizedQname)
+        ? 'mmx-ds.cdn.whatsapp.net'
+        : normalizedQname,
+      groupCidrs: META_CIDRS,
+      ecsGroups: config.metaEcsGroups,
+      allowStage1Fallback: true,
+    };
+  }
+
+  if (
+    META_ROLE1_IG_WEB_HOSTS.has(normalizedQname) ||
+    matchesDomainSuffix(normalizedQname, 'instagr.am') ||
+    matchesDomainSuffix(normalizedQname, 'ig.me') ||
+    matchesDomainSuffix(normalizedQname, 'threads.com') ||
+    matchesDomainSuffix(normalizedQname, 'threads.net') ||
+    matchesDomainSuffix(normalizedQname, 'cdninstagram.com')
+  ) {
+    return {
+      lookupDomain: 'z-p42-instagram.c10r.instagram.com',
+      groupCidrs: META_CIDRS,
+      ecsGroups: config.metaEcsGroups,
+      allowStage1Fallback: false,
+    };
+  }
+
+  if (isMetaFbcdnUserMediaDomain(normalizedQname)) {
+    const filtered = config.metaEcsGroups.filter(
+      (g) => !META_ROLE3_EXCLUDED_LABELS.has(g.label) && !META_ROLE3_EXCLUDED_SUBNETS.has(g.subnet),
+    );
+    return {
+      lookupDomain: 'video.xx.fbcdn.net',
+      groupCidrs: META_CIDRS,
+      ecsGroups: filtered.length > 0 ? filtered : config.metaEcsGroups,
+      allowStage1Fallback: false,
+    };
+  }
+
+  return {
+    lookupDomain: 'star-mini.c10r.facebook.com',
+    groupCidrs: META_CIDRS,
+    ecsGroups: config.metaEcsGroups,
+    allowStage1Fallback: false,
+  };
 }
 
 async function resolveMetaMultiRegion(
@@ -448,12 +518,11 @@ async function resolveMetaMultiRegion(
   execCtx?: ExecutionContext,
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
-  const lookupDomain = canonicalizeMetaLookupDomain(normalizedQname);
-  const groupCidrs = isMetaFnaDomain(normalizedQname) ? null : META_CIDRS;
-  const ecsSig = config.metaEcsGroups
+  const plan = planMetaResolution(normalizedQname, config);
+  const ecsSig = plan.ecsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
-  const cacheKey = `meta4:${lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
+  const cacheKey = `meta4:${plan.lookupDomain}:v4=${v4Only ? 1 : 0}:ecs=${ecsSig}`;
 
   const cached = await getOrLoadCached<AddressSet>({
     namespace: OPT_CACHE_NAMESPACE,
@@ -465,7 +534,7 @@ async function resolveMetaMultiRegion(
     deserialize: deserializeAddressSet,
     loader: async () => {
       const tasks: Array<{ subnet: string; rtype: number }> = [];
-      for (const ecsGroup of config.metaEcsGroups) {
+      for (const ecsGroup of plan.ecsGroups) {
         if (ecsGroup.v4 !== false) {
           tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
         }
@@ -488,7 +557,7 @@ async function resolveMetaMultiRegion(
           maxConcurrent: META_MAX_CONCURRENT,
         };
         const queryWires = tasks.map((task) =>
-          buildExplicitEcsQuery(lookupDomain, task.rtype, task.subnet, 24),
+          buildExplicitEcsQuery(plan.lookupDomain, task.rtype, task.subnet, 24),
         );
 
         let results = await queryBatchUpstream(queryWires, metaTarget, batchOpts);
@@ -508,7 +577,7 @@ async function resolveMetaMultiRegion(
           filterValidIpBytes(
             res.ips,
             isV4 ? 4 : 16,
-            groupCidrs,
+            plan.groupCidrs,
             config.blockedCidrs,
             isV4 ? seen4 : seen6,
             isV4 ? v4 : v6,
@@ -534,6 +603,10 @@ async function resolveMetaMultiRegion(
 
   if (cached !== null) {
     return cached.value;
+  }
+
+  if (!plan.allowStage1Fallback) {
+    return null;
   }
 
   return fallbackFromStage1('meta', v4Only, stage1Ips, config, normalizedQname);

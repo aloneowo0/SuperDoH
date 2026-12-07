@@ -82,6 +82,8 @@ export const META_DOMAINS: readonly string[] = [
   'fb.watch',
   'meta.ai',
   'oculuscdn.com',
+  'metacareers.com',
+  'workplace.com',
 ];
 
 export const VERCEL_DOMAINS: readonly string[] = ['vercel.app', 'vercel.com', 'vercel-dns.com'];
@@ -101,7 +103,7 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
     alpn: ['h2'],
   },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
-  { domains: META_DOMAINS, group: 'meta', v4Only: false },
+  { domains: META_DOMAINS, group: 'meta', v4Only: true },
   { domains: VERCEL_DOMAINS, group: 'vrc', v4Only: true, alpn: ['h2'] },
   ...(YOUTUBE_GGC_DOMAINS.length > 0
     ? [
@@ -147,9 +149,9 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
 ];
 
 export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [
-  { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },
-  { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
   { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: true },
+  { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
+  { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },
   { label: 'us-sjc', subnet: '208.67.222.0', v4: true, v6: true },
 ];
 

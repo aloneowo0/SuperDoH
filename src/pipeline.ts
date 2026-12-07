@@ -82,6 +82,7 @@ function decodeClassifiedKind(kind: ClassifiedKind): {
     case 'google-direct':
       return { group: 'google', v4Only: false, googleMode: 'direct' };
     case 'meta':
+      return { group: 'meta', v4Only: true, googleMode: null };
     case 'cf':
     case 'cft':
     case 'vrc':

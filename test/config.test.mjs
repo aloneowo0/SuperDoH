@@ -649,8 +649,10 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true && pixivRule.preferredDomain === 'icook.tw');
 
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
-    assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === false);
+    assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === true);
     assert.ok(configMod.META_DOMAINS.includes('connect.facebook.net'));
+    assert.ok(configMod.META_DOMAINS.includes('metacareers.com'));
+    assert.ok(configMod.META_DOMAINS.includes('workplace.com'));
     assert.ok(!configMod.META_DOMAINS.includes('atmeta.com'));
     assert.ok(!configMod.META_DOMAINS.includes('metaquest.com'));
     assert.ok(!configMod.META_DOMAINS.includes('facebook.net'));
@@ -720,9 +722,9 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.equal(googleMod.GOOGLE_PROXY_RULES[1].v4Only, true);
 
     assert.deepEqual(cfg.metaEcsGroups, [
-      { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },
-      { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
       { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: true },
+      { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
+      { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },
       { label: 'us-sjc', subnet: '208.67.222.0', v4: true, v6: true },
     ]);
 
