@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
 
 import {
+  GOOGLE_RELAY_SUPPLEMENT_IPS,
   VERCEL_CIDRS,
   YOUTUBE_GGC_DOMAINS,
   YOUTUBE_HYBRID_DOMAINS,
@@ -226,15 +227,16 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
 
     // Rule 0 MUST be the YouTube hybrid H3 rule (v4 -> relay, v6 -> google.spacetime.cc.cd)
     const hybridRule = rules[0];
+    assert.deepEqual(GOOGLE_RELAY_SUPPLEMENT_IPS, ['8.137.102.117']);
     assert.deepEqual(hybridRule.domains, [...YOUTUBE_HYBRID_DOMAINS]);
-    assert.deepEqual(hybridRule.ips, ['47.102.115.14']);
+    assert.deepEqual(hybridRule.ips, ['8.137.102.117', '47.102.115.14']);
     assert.deepEqual(hybridRule.v6Ips, ['google.spacetime.cc.cd']);
     assert.equal(hybridRule.v4Only, false);
     assert.equal(hybridRule.h3Ipv6OnlyHint, true);
 
     // Rule 1 MUST be the v4Only relay rule without YouTube hybrid or GGC domains
     const relayRule = rules[1];
-    assert.deepEqual(relayRule.ips, ['47.102.115.14']);
+    assert.deepEqual(relayRule.ips, ['8.137.102.117', '47.102.115.14']);
     assert.equal(relayRule.v4Only, true);
     assert.ok(relayRule.domains.includes('gemini.google.com'));
     assert.ok(relayRule.domains.includes('=google.com'));
@@ -268,12 +270,12 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     const ts = generateGoogleProxyTs([
       {
         domains: ['youtube.com', 'i.ytimg.com'],
-        ips: ['47.102.115.14'],
+        ips: ['8.137.102.117', '47.102.115.14'],
         v6Ips: ['google.spacetime.cc.cd'],
         v4Only: false,
         h3Ipv6OnlyHint: true,
       },
-      { domains: ['gemini.google.com', '=google.com'], ips: ['47.102.115.14'], v4Only: true },
+      { domains: ['gemini.google.com', '=google.com'], ips: ['8.137.102.117', '47.102.115.14'], v4Only: true },
       { domains: ['google.com', 'gstatic.com'], ips: ['google.spacetime.cc.cd'], v4Only: false },
     ]);
 
@@ -709,11 +711,13 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     }
     assert.deepEqual(googleMod.GOOGLE_PROXY_RULES[0], {
       domains: [...googleMod.YOUTUBE_HYBRID_DOMAINS],
-      ips: ['47.102.115.14'],
+      ips: ['8.137.102.117', '47.102.115.14'],
       v6Ips: ['google.spacetime.cc.cd'],
       v4Only: false,
       h3Ipv6OnlyHint: true,
     });
+    assert.deepEqual(googleMod.GOOGLE_PROXY_RULES[1].ips, ['8.137.102.117', '47.102.115.14']);
+    assert.equal(googleMod.GOOGLE_PROXY_RULES[1].v4Only, true);
 
     assert.deepEqual(cfg.metaEcsGroups, [
       { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },

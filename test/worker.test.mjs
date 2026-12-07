@@ -1918,16 +1918,16 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
       // Only instagram.com meta multi-region ECS A/AAAA queries ran; 0 Stage-1 queries for non-Google special domains
       assert.equal(stage1Seen.filter((s) => !s.startsWith('instagram.com:')).length, 0);
 
-      for (const [domain, expectedIp] of [
-        ['gemini.google.com', '47.102.115.14'],
-        ['www.google.com', '47.102.115.14'],
-        ['google.com', '47.102.115.14'],
-        ['www.google.com.hk', '142.250.4.100'],
-        ['scholar.google.com', '142.250.4.100'],
+      for (const [domain, expectedIps] of [
+        ['gemini.google.com', ['8.137.102.117', '47.102.115.14']],
+        ['www.google.com', ['8.137.102.117', '47.102.115.14']],
+        ['google.com', ['8.137.102.117', '47.102.115.14']],
+        ['www.google.com.hk', ['142.250.4.100']],
+        ['scholar.google.com', ['142.250.4.100']],
       ]) {
         const res = await postDohWire(mf, dns.query(domain, 'A', { id: 0x4012 }), { cf: { country: 'CN' } });
         const parsed = dns.parse(new Uint8Array(await res.arrayBuffer()));
-        assert.deepEqual(parsed.answers.map((a) => a.rdata.A.addr), [expectedIp]);
+        assert.deepEqual(parsed.answers.map((a) => a.rdata.A.addr), expectedIps);
       }
       const cnDlGoogle = await postDohWire(mf, dns.query('dl.google.com', 'A', { id: 0x4013 }), {
         cf: { country: 'CN' },
@@ -3113,7 +3113,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           );
         }
 
-        // Overseas YOUTUBE_HYBRID_DOMAINS (A -> 47.102.115.14, AAAA -> spacetime v6, HTTPS -> h3/h2 ipv6hint)
+        // Overseas YOUTUBE_HYBRID_DOMAINS (A -> ['8.137.102.117', '47.102.115.14'], AAAA -> spacetime v6, HTTPS -> h3/h2 ipv6hint)
         if (
           [
             'www.youtube.com',
@@ -3382,7 +3382,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.deepEqual(fontsAaaaMsg.answers.map((a) => a.rdata.Aaaa.addr), ['240e:983:1a04:7::1002']);
       assert.equal(fontsAaaaMsg.answers[0].ttl, 240);
 
-      // YouTube Hybrid (Overseas GFE -> A = 47.102.115.14, AAAA = spacetime v6, HTTPS = h3/h2 + ipv6hint only)
+      // YouTube Hybrid (Overseas GFE -> A = ['8.137.102.117', '47.102.115.14'], AAAA = spacetime v6, HTTPS = h3/h2 + ipv6hint only)
       const cnYtEdgeA = await postDohWire(mf, dns.query('cn-edge.youtube.com', 'A', { id: 0x5109 }), {
         cf: { country: 'CN' },
       });
@@ -3414,8 +3414,8 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         });
         assert.deepEqual(
           dns.parse(new Uint8Array(await hybA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-          ['47.102.115.14'],
-          `${hybridDomain} A must resolve to IPv4 relay fallback 47.102.115.14`,
+          ['8.137.102.117', '47.102.115.14'],
+          `${hybridDomain} A must resolve to IPv4 relay pool ['8.137.102.117', '47.102.115.14']`,
         );
 
         const hybAaaa = await postDohWire(mf, dns.query(hybridDomain, 'AAAA', { id: 0x5131 }), {
@@ -3491,7 +3491,7 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         );
       }
 
-      // Google Tier 1 (Overseas SNI-blocked & AI geo-locked -> 47.102.115.14, v4Only=true -> empty NOERROR on AAAA!)
+      // Google Tier 1 (Overseas SNI-blocked & AI geo-locked -> ['8.137.102.117', '47.102.115.14'], v4Only=true -> empty NOERROR on AAAA!)
       for (const relayDomain of [
         'gemini.google.com',
         'www.google.com',
@@ -3503,8 +3503,8 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         });
         assert.deepEqual(
           dns.parse(new Uint8Array(await relA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-          ['47.102.115.14'],
-          `${relayDomain} A must resolve to jump-host 47.102.115.14`,
+          ['8.137.102.117', '47.102.115.14'],
+          `${relayDomain} A must resolve to jump-host pool ['8.137.102.117', '47.102.115.14']`,
         );
 
         const relAaaa = await postDohWire(mf, dns.query(relayDomain, 'AAAA', { id: 0x5115 }), {
@@ -3913,14 +3913,14 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         [Array.from(dns.ip.parseBytes('2606:4700::47'))],
       );
 
-      // 4. www.youtube.com: A=['47.102.115.14'], AAAA=google.spacetime.cc.cd IPv6, HTTPS=alpn=['h3', 'h2'] + ipv6hint (no ipv4hint)
+      // 4. www.youtube.com: A=['8.137.102.117', '47.102.115.14'], AAAA=google.spacetime.cc.cd IPv6, HTTPS=alpn=['h3', 'h2'] + ipv6hint (no ipv4hint)
       const ytA = await postDohWire(mf, dns.query('www.youtube.com', 'A', { id: 0x6007 }), {
         headers: cnIpv4Headers,
         cf: { country: 'CN' },
       });
       assert.deepEqual(
         dns.parse(new Uint8Array(await ytA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['47.102.115.14'],
+        ['8.137.102.117', '47.102.115.14'],
       );
 
       const ytAaaa = await postDohWire(mf, dns.query('www.youtube.com', 'AAAA', { id: 0x6008 }), {
