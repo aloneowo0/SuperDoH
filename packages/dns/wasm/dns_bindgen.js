@@ -222,6 +222,13 @@ export class WasmPacket {
         }
     }
     /**
+     * @returns {WasmPacket}
+     */
+    clonePacket() {
+        const ret = wasm.wasmpacket_clonePacket(this.__wbg_ptr);
+        return WasmPacket.__wrap(ret);
+    }
+    /**
      * @returns {number}
      */
     flags() {

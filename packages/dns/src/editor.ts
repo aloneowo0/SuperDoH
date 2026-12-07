@@ -40,7 +40,9 @@ import {
 import {
   applyHttpsEch,
   decodeEchInputBytes,
+  mapWasmEchError,
   packAlpnWire,
+  parseEchConfigList,
   removeSvcParamWithMandatory,
   type ApplyHttpsEchOptions,
 } from './ech.js';
@@ -76,16 +78,17 @@ export interface HttpsHintsInput {
 
 const EMPTY_BYTES = new Uint8Array(0);
 
-const wasmPacketRegistry =
-  typeof FinalizationRegistry !== 'undefined'
-    ? new FinalizationRegistry<WasmPacket>((packet) => {
-        try {
-          packet.free();
-        } catch {
-          // Already freed or WASM instance torn down.
-        }
-      })
-    : undefined;
+function toEchOrError(error: unknown): Error {
+  const raw = error instanceof Error ? error.message : String(error);
+  if (
+    raw.startsWith('INVALID_BASE64:') ||
+    raw.startsWith('LIMIT:') ||
+    raw.startsWith('MALFORMED:')
+  ) {
+    return mapWasmEchError(error);
+  }
+  return toError(error);
+}
 
 function rrsetKey(rrset: DnsQuestion): string {
   return `${normalizeDomainName(rrset.name)}\0${rrset.rtype}\0${rrset.class}`;
@@ -253,19 +256,45 @@ export class DnsEditor {
   private _questionChanged = false;
   private _padBlockSize: number | undefined;
   private _padUdpPayloadSize: number | undefined;
-  private readonly _includeDisplay: boolean;
+  private readonly _includeDisplay: boolean = false;
   private _disposed = false;
 
-  constructor(input: Bytes | DnsMessage | DnsPacketView, options?: DnsEditorOptions) {
+  constructor(
+    input: Bytes | DnsMessage | DnsPacketView | DnsEditor,
+    options?: DnsEditorOptions,
+  ) {
+    if (input instanceof DnsEditor) {
+      input._assertActive();
+      if (options?.clone !== true) {
+        return input;
+      }
+      this._includeDisplay =
+        options?.includeDisplay !== undefined
+          ? options.includeDisplay === true
+          : input._includeDisplay;
+      this._padBlockSize = input._padBlockSize;
+      this._padUdpPayloadSize = input._padUdpPayloadSize;
+      if (input._wasm !== undefined) {
+        this._wasm = input._wasm.clonePacket();
+      } else if (input._message !== undefined) {
+        this._message = structuredClone(input._message);
+        this._questionChanged = input._questionChanged;
+        for (const [key, rrset] of input._invalidated) {
+          this._invalidated.set(key, { ...rrset });
+        }
+      } else {
+        throw new Error('DnsEditor has been disposed');
+      }
+      return;
+    }
+
     this._includeDisplay = options?.includeDisplay === true;
     if (isDnsMessage(input)) {
       this._message = options?.clone === true ? structuredClone(input) : input;
     } else {
       const raw = isPacketView(input) ? input.bytes : toBytes(input);
       try {
-        const wasm = getWasm().WasmPacket.fromWire(raw);
-        this._wasm = wasm;
-        wasmPacketRegistry?.register(this, wasm, this);
+        this._wasm = getWasm().WasmPacket.fromWire(raw);
       } catch (error) {
         throw toError(error);
       }
@@ -282,7 +311,6 @@ export class DnsEditor {
     const wasm = this._wasm;
     if (wasm !== undefined) {
       this._wasm = undefined;
-      wasmPacketRegistry?.unregister(this);
       wasm.free();
     }
   }
@@ -522,6 +550,9 @@ export class DnsEditor {
     const alpn = options.alpn !== undefined ? packAlpnWire(options.alpn) : EMPTY_BYTES;
     const hasAlpn = options.alpn !== undefined && options.alpn.length > 0;
     const echBytes = options.ech !== undefined ? decodeEchInputBytes(options.ech) : EMPTY_BYTES;
+    if (options.ech !== undefined && echBytes.byteLength === 0) {
+      parseEchConfigList(echBytes);
+    }
     const v4 = packIpHints(options.ipv4Hint, 4);
     const v6 = packIpHints(options.ipv6Hint, 16);
     try {
@@ -542,7 +573,7 @@ export class DnsEditor {
         v6.update,
       );
     } catch (error) {
-      throw toError(error);
+      throw toEchOrError(error);
     }
     return this;
   }
@@ -739,8 +770,20 @@ export class DnsEditor {
       }
       return this;
     }
-    rewriteQuery(this._message!, next, index);
-    this._questionChanged = true;
+    const msg = this._message!;
+    const prev = msg.questions[index];
+    const prevName = prev !== undefined ? normalizeDomainName(prev.name) : undefined;
+    const prevRtype = prev?.rtype;
+    const prevClass = prev?.class;
+    rewriteQuery(msg, next, index);
+    const updated = msg.questions[index]!;
+    if (
+      normalizeDomainName(updated.name) !== prevName ||
+      updated.rtype !== prevRtype ||
+      updated.class !== prevClass
+    ) {
+      this._questionChanged = true;
+    }
     return this;
   }
 
@@ -988,7 +1031,7 @@ export class DnsEditor {
           synthTtl,
         );
       } catch (error) {
-        throw toError(error);
+        throw toEchOrError(error);
       }
       return this;
     }
@@ -1292,9 +1335,9 @@ export class DnsEditor {
 
 registerEditorFactory((bytes, options) => new DnsEditor(bytes, options));
 
-/** Create a DNSSEC-safe fluent `DnsEditor` from DNS wire bytes, a `DnsPacketView`, or a `DnsMessage`. */
+/** Create a DNSSEC-safe fluent `DnsEditor` from DNS wire bytes, a `DnsPacketView`, a `DnsMessage`, or an existing `DnsEditor`. */
 export function edit(
-  input: Bytes | DnsMessage | DnsPacketView,
+  input: Bytes | DnsMessage | DnsPacketView | DnsEditor,
   options?: DnsEditorOptions,
 ): DnsEditor {
   return new DnsEditor(input, options);

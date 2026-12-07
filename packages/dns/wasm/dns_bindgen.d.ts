@@ -13,6 +13,7 @@ export class WasmPacket {
     alignToQuery(query_wire: Uint8Array): void;
     applyEch(ech_bytes: Uint8Array, name_opt: string | null | undefined, alpn_packed: Uint8Array, has_alpn: boolean, override_alpn: boolean, strip_hints: boolean, strip_cname: boolean, synthesize_ttl?: number | null): number;
     clampTtl(min_ttl: number, max_ttl: number, rtype_opt?: number | null): number;
+    clonePacket(): WasmPacket;
     flags(): number;
     flattenHttps(qname?: string | null): number;
     static fromWire(bytes: Uint8Array): WasmPacket;
@@ -181,6 +182,7 @@ export interface InitOutput {
     readonly wasmpacket_alignToQuery: (a: number, b: number, c: number, d: number) => void;
     readonly wasmpacket_applyEch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly wasmpacket_clampTtl: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmpacket_clonePacket: (a: number) => number;
     readonly wasmpacket_flags: (a: number) => number;
     readonly wasmpacket_flattenHttps: (a: number, b: number, c: number, d: number) => void;
     readonly wasmpacket_fromWire: (a: number, b: number, c: number) => void;

@@ -82,7 +82,7 @@ export interface EncodeOptions {
 }
 
 export interface DnsEditorOptions extends ParseOptions {
-  /** When `input` is a `DnsMessage`, deep-clone it instead of mutating in-place. Default `false`. */
+  /** When `input` is a `DnsMessage` or `DnsEditor`, deep-clone it instead of mutating in-place. Default `false`. */
   clone?: boolean | undefined;
 }
 

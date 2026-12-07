@@ -179,7 +179,7 @@ interface RawParsedEchDto {
   >;
 }
 
-function mapWasmEchError(error: unknown): EchConfigError {
+export function mapWasmEchError(error: unknown): EchConfigError {
   const raw = error instanceof Error ? error.message : String(error);
   if (raw.startsWith('INVALID_BASE64:')) {
     return new EchConfigError('INVALID_BASE64', raw.slice('INVALID_BASE64:'.length));

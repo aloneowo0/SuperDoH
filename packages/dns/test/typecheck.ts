@@ -1,4 +1,5 @@
 import {
+  DnsEditor,
   EDNS_OPTIONS,
   FLAGS,
   SVC_PARAMS,
@@ -163,11 +164,17 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
     .pad(468, 1232);
 
   const clonedEditor = edit(msg, { clone: true }).pad(128);
+  const reusedFromEditor: DnsEditor = edit(editor);
+  const clonedFromEditor: DnsEditor = edit(editor, { clone: true });
+  const constructedFromEditor: DnsEditor = new DnsEditor(clonedFromEditor, { clone: true });
   const paddedResponse: Uint8Array | null = editor.toResponseWire(parsedReq.wire, 4096, {
     padBlockSize: 468,
     padUdpPayloadSize: 1232,
   });
   void clonedEditor;
+  void reusedFromEditor;
+  void clonedFromEditor;
+  void constructedFromEditor;
   void paddedResponse;
 
   const finalWire: Uint8Array = finalizeResponse(editor.message, parsedReq.query, parsedReq.wire, {

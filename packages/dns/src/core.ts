@@ -1861,22 +1861,40 @@ export function rewriteQuery<T extends DnsMessage>(
     throw new RangeError(`question index ${index} out of range`);
   }
   const question = message.questions[index]!;
+  let changed = false;
   if (typeof next === 'string') {
     if (next.length === 0) throw new TypeError('question name must be non-empty');
+    if (normalizeDomainName(question.name) !== normalizeDomainName(next)) {
+      changed = true;
+    }
     question.name = next;
   } else {
+    let nextName = question.name;
+    let nextRtype = question.rtype;
+    let nextClass = question.class;
     if (next.name !== undefined) {
       if (typeof next.name !== 'string' || next.name.length === 0) {
         throw new TypeError('question name must be a non-empty string');
       }
-      question.name = next.name;
+      if (normalizeDomainName(question.name) !== normalizeDomainName(next.name)) {
+        changed = true;
+      }
+      nextName = next.name;
     }
     if (next.rtype !== undefined) {
-      question.rtype = resolveRtype(next.rtype);
+      nextRtype = resolveRtype(next.rtype);
+      if (nextRtype !== question.rtype) changed = true;
     }
     if (next.class !== undefined) {
-      question.class = u16(next.class, 'class');
+      nextClass = u16(next.class, 'class');
+      if (nextClass !== question.class) changed = true;
     }
+    question.name = nextName;
+    question.rtype = nextRtype;
+    question.class = nextClass;
+  }
+  if (changed) {
+    message.flags &= ~FLAGS.AD;
   }
   return message;
 }

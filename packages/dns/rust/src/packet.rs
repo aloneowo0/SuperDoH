@@ -48,6 +48,7 @@ fn section_mut(packet: &mut message::Packet, section: u8) -> Result<&mut Vec<mes
     }
 }
 
+#[derive(Clone)]
 #[wasm_bindgen]
 pub struct WasmPacket {
     packet: message::Packet,
@@ -307,6 +308,11 @@ impl WasmPacket {
         })
     }
 
+    #[wasm_bindgen(js_name = clonePacket)]
+    pub fn clone_packet(&self) -> WasmPacket {
+        self.clone()
+    }
+
     pub fn id(&self) -> u16 {
         self.packet.id
     }
@@ -395,20 +401,33 @@ impl WasmPacket {
             .questions
             .get_mut(index)
             .ok_or_else(|| js_err(format!("question index {index} out of range")))?;
+        let mut changed = false;
         if let Some(n) = name {
             if n.is_empty() {
                 return Err(js_err("question name must be non-empty"));
             }
             let _ = message::name(&n).map_err(js_err)?;
+            if !canonical_name_eq(&q.name, &n) {
+                changed = true;
+            }
             q.name = n;
         }
-        if let Some(t) = rtype {
+        if let Some(t) = rtype
+            && q.rtype != t
+        {
+            changed = true;
             q.rtype = t;
         }
-        if let Some(c) = class {
+        if let Some(c) = class
+            && q.class != c
+        {
+            changed = true;
             q.class = c;
         }
-        self.question_changed = true;
+        if changed {
+            self.question_changed = true;
+            self.packet.flags &= !0x0020;
+        }
         Ok(())
     }
 
@@ -1240,10 +1259,6 @@ impl WasmPacket {
             None
         };
         let effective_id = id_override.unwrap_or(self.packet.id);
-        let mut effective_flags = self.packet.flags;
-        if self.question_changed || !self.invalidated.is_empty() {
-            effective_flags &= !0x0020;
-        }
         let Some(wire) = self
             .to_wire_inner(id_override, strip_auth, Some(max_bytes as usize), truncate, None, None)
             .map_err(js_err)?
@@ -1251,7 +1266,6 @@ impl WasmPacket {
             return Ok(None);
         };
         let out_flags = u16::from_be_bytes([wire[2], wire[3]]);
-        let _ = effective_flags;
         validation::match_packet_identity(effective_id, out_flags, &self.packet.questions, query_wire)
             .map_err(js_err)?;
         Ok(Some(wire))

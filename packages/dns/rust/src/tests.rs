@@ -1932,3 +1932,41 @@ fn build_query_with_options_and_pad_message_wire_are_zero_json() {
     let parsed = message::parse(&padded, false).unwrap();
     assert_eq!(parsed.additional[0].class, 1400);
 }
+
+#[test]
+fn wasm_packet_rewrite_query_clears_ad_and_clone_packet_isolates_state() {
+    use crate::packet::WasmPacket;
+
+    let mut pkt = packet();
+    pkt.flags = 0x81a0; // QR | RD | RA | AD
+    pkt.answers
+        .push(record("example.com", 1, json!({"A":{"addr":"1.2.3.4"}})));
+    let wire = message::encode(pkt, Default::default()).unwrap();
+
+    let mut wp = WasmPacket::from_wire(&wire).unwrap();
+    // No-op rewrite preserves AD and questionChanged = false.
+    wp.rewrite_query(Some("EXAMPLE.COM.".into()), Some(1), Some(1), 0)
+        .unwrap();
+    assert_eq!(wp.flags() & 0x0020, 0x0020);
+    assert!(!wp.question_changed());
+
+    wp.invalidate_rrset("example.com", 1, 1).unwrap();
+    wp.set_pad_block(Some(256), Some(1400)).unwrap();
+
+    let mut cloned = wp.clone_packet();
+    cloned
+        .rewrite_query(Some("changed.example".into()), Some(28), None, 0)
+        .unwrap();
+    assert!(cloned.question_changed());
+    assert_eq!(cloned.flags() & 0x0020, 0);
+    assert_eq!(
+        cloned.invalidated_rrsets_json().unwrap(),
+        wp.invalidated_rrsets_json().unwrap()
+    );
+
+    // Original WasmPacket remains untouched by mutations on the clone.
+    assert!(!wp.question_changed());
+    assert_eq!(wp.flags() & 0x0020, 0x0020);
+    let orig_padded = wp.to_wire(false, None, false).unwrap();
+    assert_eq!(orig_padded.len() % 256, 0);
+}

@@ -939,12 +939,33 @@ describe('DNSSEC-safe DnsEditor / edit() and record helpers', () => {
 
     const editor = dns.edit(signedWire).rewriteQuery({ name: 'rewritten.example', rtype: 'AAAA' });
     assert.equal(editor.questionChanged, true);
+    assert.equal(editor.message.flags & dns.FLAGS.AD, 0);
     const out = dns.parse(editor.bytes());
     assert.equal(out.flags & dns.FLAGS.AD, 0);
     assert.equal(out.questions[0].name, 'rewritten.example');
     assert.equal(out.questions[0].rtype, 28);
     assert.equal(out.answers.filter((r) => r.rtype === 46).length, 0);
     assert.equal(out.authority.filter((r) => r.rtype === 46).length, 0);
+
+    // No-op rewriteQuery preserves AD and questionChanged === false on both fast and slow paths;
+    // substantive rewriteQuery immediately clears AD on both WASM fast path and materialized slow path.
+    const fastNoop = dns.edit(signedWire).rewriteQuery({ name: 'EXAMPLE.COM.', rtype: 1, class: 1 });
+    assert.equal(fastNoop.questionChanged, false);
+    assert.equal(fastNoop.message.flags & dns.FLAGS.AD, dns.FLAGS.AD);
+    fastNoop.dispose();
+
+    const slowEd = dns.edit(signedWire);
+    assert.equal(slowEd.message.flags & dns.FLAGS.AD, dns.FLAGS.AD);
+    slowEd.rewriteQuery({ name: 'EXAMPLE.COM.' });
+    assert.equal(slowEd.questionChanged, false);
+    assert.equal(slowEd.message.flags & dns.FLAGS.AD, dns.FLAGS.AD);
+    slowEd.rewriteQuery('slow-rewritten.example');
+    assert.equal(slowEd.questionChanged, true);
+    assert.equal(slowEd.message.flags & dns.FLAGS.AD, 0);
+
+    const plainMsg = dns.parse(signedWire);
+    dns.rr.rewriteQuery(plainMsg, { rtype: 'AAAA' });
+    assert.equal(plainMsg.flags & dns.FLAGS.AD, 0);
   });
 
   it('enforces TSIG and SIG(0) guard in DnsEditor, mutates in-place by default, and clones when { clone: true }', () => {
@@ -2204,5 +2225,113 @@ describe('WasmPacket zero-JSON fast paths, DnsEditor extensions, inspect/ip meta
     assert.equal(sanitized.wire.byteLength, 468);
     assert.equal(sanitized.cacheTtl, 88);
     ed.dispose();
+  });
+
+  it('unifies DnsEditor.ech() EchConfigError across WASM fast and materialized slow paths, and supports DnsEditor reuse/clone', () => {
+    const cfEch = extractRealCloudflareEchBase64();
+    const hWire = dns.reply(dns.query('ech-err.example', 'HTTPS', { id: 0x6161 }), [
+      dns.rr.https('ech-err.example', { priority: 1, target: '.' }),
+    ]);
+
+    const cases = [
+      ['', 'INVALID_BASE64'],
+      ['!!!not-base64!!!', 'INVALID_BASE64'],
+      ['AAA=', 'MALFORMED'],
+      [new Uint8Array(0), 'MALFORMED'],
+      [new Uint8Array([0, 0]), 'MALFORMED'],
+      [new Uint8Array([0, 1]), 'MALFORMED'],
+      [new Uint8Array(65538), 'LIMIT'],
+    ];
+
+    for (const [badInput, expectedCode] of cases) {
+      const fastEd = dns.edit(hWire);
+      assert.throws(
+        () => fastEd.ech(badInput),
+        (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
+        `fast path ech() must throw EchConfigError(${expectedCode})`,
+      );
+      assert.throws(
+        () => fastEd.https('ech-err.example', { ech: badInput }),
+        (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
+        `fast path https() must throw EchConfigError(${expectedCode})`,
+      );
+      fastEd.dispose();
+
+      const slowEd = dns.edit(hWire);
+      void slowEd.message; // materialize to _message fallback path
+      assert.throws(
+        () => slowEd.ech(badInput),
+        (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
+        `slow path ech() must throw EchConfigError(${expectedCode})`,
+      );
+      assert.throws(
+        () => slowEd.https('ech-err.example', { ech: badInput }),
+        (err) => err instanceof ech.EchConfigError && err.code === expectedCode,
+        `slow path https() must throw EchConfigError(${expectedCode})`,
+      );
+    }
+
+    // DnsEditor reuse (in-place by default) and independent clone ({ clone: true }) on WASM path
+    const aSig = makeRrsig(dns.TYPES.A);
+    const httpsSig = makeRrsig(dns.TYPES.HTTPS);
+    const signedWire = Uint8Array.from(
+      wire({
+        flags: 0x81a0,
+        qname: 'clone.example',
+        qtype: 65,
+        answers: [
+          wireRecord(65, [0, 1, 0], wireName('clone.example')),
+          wireRecord(46, httpsSig, wireName('clone.example')),
+          wireRecord(1, [1, 2, 3, 4], wireName('clone.example')),
+          wireRecord(46, aSig, wireName('clone.example')),
+        ],
+      }),
+    );
+
+    const wasmEd = dns.edit(signedWire).ech(cfEch, { name: 'clone.example' }).pad(468);
+    assert.equal(dns.edit(wasmEd), wasmEd);
+    assert.equal(new dns.DnsEditor(wasmEd), wasmEd);
+
+    const wasmClone = dns.edit(wasmEd, { clone: true });
+    assert.notEqual(wasmClone, wasmEd);
+    assert.deepEqual(wasmClone.invalidatedRrsets, wasmEd.invalidatedRrsets);
+    wasmClone.a('extra.clone.example', '9.9.9.9', 60).rewriteQuery('other.clone.example');
+    assert.equal(wasmClone.questionChanged, true);
+    assert.equal(wasmEd.questionChanged, false);
+
+    // Original WASM editor remains completely isolated from clone mutations and retains ECH invalidation + pad(468)
+    const origOut = wasmEd.toWire();
+    assert.equal(origOut.byteLength % 468, 0);
+    const origParsed = dns.parse(origOut);
+    assert.equal(origParsed.questions[0].name, 'clone.example');
+    assert.equal(origParsed.answers.some((r) => r.name === 'extra.clone.example'), false);
+    assert.equal(origParsed.answers.filter((r) => r.rtype === 46).length, 1);
+    assert.equal(origParsed.answers.filter((r) => r.rtype === 46)[0].rdata.Rrsig.type_covered, 'A');
+
+    // Clone retained its own ECH invalidation AND pad(468) AND stripped all RRSIGs after rewriteQuery
+    const cloneOut = wasmClone.toWire();
+    assert.equal(cloneOut.byteLength % 468, 0);
+    const cloneParsed = dns.parse(cloneOut);
+    assert.equal(cloneParsed.questions[0].name, 'other.clone.example');
+    assert.equal(cloneParsed.flags & dns.FLAGS.AD, 0);
+    assert.equal(cloneParsed.answers.filter((r) => r.rtype === 46).length, 0);
+    assert.equal(cloneParsed.answers.some((r) => r.name === 'extra.clone.example'), true);
+
+    wasmClone.dispose();
+    assert.throws(() => dns.edit(wasmClone), /disposed/i);
+    assert.throws(() => dns.edit(wasmClone, { clone: true }), /disposed/i);
+
+    // Materialized DnsEditor clone isolates _message, _invalidated, _questionChanged, and _padBlockSize
+    void wasmEd.message;
+    const matClone = new dns.DnsEditor(wasmEd, { clone: true });
+    assert.notEqual(matClone, wasmEd);
+    assert.notEqual(matClone.message, wasmEd.message);
+    assert.deepEqual(matClone.invalidatedRrsets, wasmEd.invalidatedRrsets);
+    matClone.a('mat.clone.example', '8.8.4.4', 120);
+    assert.equal(wasmEd.message.answers.some((r) => r.name === 'mat.clone.example'), false);
+    assert.equal(matClone.toWire().byteLength % 468, 0);
+
+    wasmEd.dispose();
+    matClone.dispose();
   });
 });

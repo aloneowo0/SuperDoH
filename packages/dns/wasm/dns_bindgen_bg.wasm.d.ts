@@ -51,6 +51,7 @@ export const wasmpacket_addTxt: (a: number, b: number, c: number, d: number, e: 
 export const wasmpacket_alignToQuery: (a: number, b: number, c: number, d: number) => void;
 export const wasmpacket_applyEch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
 export const wasmpacket_clampTtl: (a: number, b: number, c: number, d: number, e: number) => void;
+export const wasmpacket_clonePacket: (a: number) => number;
 export const wasmpacket_flags: (a: number) => number;
 export const wasmpacket_flattenHttps: (a: number, b: number, c: number, d: number) => void;
 export const wasmpacket_fromWire: (a: number, b: number, c: number) => void;
