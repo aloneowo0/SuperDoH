@@ -84,6 +84,8 @@ export const META_DOMAINS: readonly string[] = [
   'oculuscdn.com',
 ];
 
+export const VERCEL_DOMAINS: readonly string[] = ['vercel.app', 'vercel.com', 'vercel-dns.com'];
+
 export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
   {
     domains: ['x.com'],
@@ -100,6 +102,7 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
   },
   { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
   { domains: META_DOMAINS, group: 'meta', v4Only: false },
+  { domains: VERCEL_DOMAINS, group: 'vrc', v4Only: true, alpn: ['h2'] },
   ...(YOUTUBE_GGC_DOMAINS.length > 0
     ? [
         {

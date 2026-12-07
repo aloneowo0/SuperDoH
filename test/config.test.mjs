@@ -653,6 +653,12 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.ok(!configMod.META_DOMAINS.includes('metaquest.com'));
     assert.ok(!configMod.META_DOMAINS.includes('facebook.net'));
 
+    const vrcRule = cfg.specialDomains.find((r) => r.domains.includes('vercel.app'));
+    assert.ok(vrcRule && vrcRule.group === 'vrc' && vrcRule.v4Only === true);
+    assert.deepEqual(vrcRule.alpn, ['h2']);
+    assert.deepEqual(configMod.VERCEL_DOMAINS, ['vercel.app', 'vercel.com', 'vercel-dns.com']);
+    assert.deepEqual(vrcRule.domains, configMod.VERCEL_DOMAINS);
+
     const ytGgcIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('googlevideo.com'));
     const ytHybridIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('youtube.com'));
     const googleRelayIdx = cfg.specialDomains.findIndex((r) => r.domains.includes('www.google.com'));

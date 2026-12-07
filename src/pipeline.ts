@@ -834,9 +834,9 @@ export async function resolveDohFlow(
     }
   }
 
-  // Step 2: ECH Discovery & Synchronization (for cf / meta; HTTPS injection fuses into Step 3 single-pass editor)
+  // Step 2: ECH Discovery & Synchronization (for cf / meta / vrc; HTTPS injection fuses into Step 3 single-pass editor)
   let echOverride: HttpsEchOverride | null = null;
-  if (group === 'cf' || group === 'meta') {
+  if (group === 'cf' || group === 'meta' || group === 'vrc') {
     if (qtype === TYPES.A || (qtype === TYPES.AAAA && !v4Only)) {
       await syncColdEch(group, config, env, execCtx);
     } else if (qtype === TYPES.HTTPS) {
@@ -862,7 +862,7 @@ export async function resolveDohFlow(
           alpnOverride && alpnOverride.length > 0 ? alpnOverride : undefined;
         const effectiveEchConfig =
           effectiveAlpn !== undefined ? { ...echConfig, alpn: effectiveAlpn } : echConfig;
-        const forceAlpn = group === 'meta' || effectiveAlpn !== undefined;
+        const forceAlpn = group === 'meta' || group === 'vrc' || effectiveAlpn !== undefined;
         echOverride = { config: effectiveEchConfig, forceAlpn };
       }
     }

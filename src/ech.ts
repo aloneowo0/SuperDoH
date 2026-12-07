@@ -1,5 +1,5 @@
 /**
- * Strict CF / Meta ECH config discovery, single-flight L1/L2 caching, cold-start A sync,
+ * Strict CF / Meta / Vercel ECH config discovery, single-flight L1/L2 caching, cold-start A sync,
  * and HTTPS(65) CNAME-flattening ECH injection backed by `@superdoh/dns/ech` and `@superdoh/ech-probe`.
  */
 
@@ -19,22 +19,28 @@ import {
 } from '@superdoh/dns/ech';
 import { probeEch, probeWithConnect } from '@superdoh/ech-probe';
 import { getOrLoadCached } from './cache.js';
+import { matchCompiledBytes } from './cidr.js';
+import { VRC_CIDRS } from './data/cidrs.js';
 import { buildNoEcsQuery } from './edns.js';
-import type { CachedEchConfig, Env, WorkerConfig } from './types.js';
+import type { CachedEchConfig, CompiledCidrs, Env, WorkerConfig } from './types.js';
 import { queryPrimaryFallback } from './upstream.js';
 
 export const ECH_META_PUBLIC_NAME = 'ech-public.atmeta.com';
+export const ECH_VRC_PUBLIC_NAME = 'vercel-ech.com';
+
+export type EchGroup = 'cf' | 'meta' | 'vrc';
 
 const ECH_CACHE_NAMESPACE = 'ech';
 const CF_ECH_DOMAIN = 'cloudflare-ech.com';
 const META_PROBE_HOST = 'www.meta.com';
+const VRC_PROBE_HOST = 'vercel-ech.com';
 
 const CF_ECH_MIN_TTL_S = 300; // 5m
 const CF_ECH_MAX_TTL_S = 7200; // 2h
-const META_ECH_FRESH_TTL_MS = 3_600_000; // 1h
+const PROBE_ECH_FRESH_TTL_MS = 3_600_000; // 1h
 const ECH_STALE_TTL_MS = 43_200_000; // 12h
 const CF_ALPN: readonly string[] = ['h3', 'h2'];
-const META_ALPN: readonly string[] = ['h2'];
+const H2_ONLY_ALPN: readonly string[] = ['h2'];
 
 function clampSeconds(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -120,12 +126,40 @@ async function loadCfEchConfig(
   };
 }
 
-async function resolveMetaProbeTargets(config: WorkerConfig, env?: Env): Promise<readonly string[]> {
-  if (config.metaProbeIps && config.metaProbeIps.length > 0) {
-    return config.metaProbeIps;
+interface TlsEchProbeSpec {
+  readonly probeHost: string;
+  readonly publicName: string;
+  readonly alpn: readonly string[];
+  readonly overrideIps?: readonly string[] | undefined;
+  readonly allowedCidrs?: CompiledCidrs | undefined;
+}
+
+const TLS_PROBE_SPECS: Readonly<
+  Record<Exclude<EchGroup, 'cf'>, Omit<TlsEchProbeSpec, 'overrideIps'>>
+> = {
+  meta: {
+    probeHost: META_PROBE_HOST,
+    publicName: ECH_META_PUBLIC_NAME,
+    alpn: H2_ONLY_ALPN,
+  },
+  vrc: {
+    probeHost: VRC_PROBE_HOST,
+    publicName: ECH_VRC_PUBLIC_NAME,
+    alpn: H2_ONLY_ALPN,
+    allowedCidrs: VRC_CIDRS,
+  },
+};
+
+async function resolveProbeTargets(
+  spec: TlsEchProbeSpec,
+  config: WorkerConfig,
+  env?: Env,
+): Promise<readonly string[]> {
+  if (spec.overrideIps && spec.overrideIps.length > 0) {
+    return spec.overrideIps;
   }
 
-  const queryWire = buildNoEcsQuery(META_PROBE_HOST, TYPES.A);
+  const queryWire = buildNoEcsQuery(spec.probeHost, TYPES.A);
   const dnsRes = await queryPrimaryFallback(queryWire, config.upstreams, {
     timeoutMs: config.upstreams.hardTimeoutMs,
     primaryGraceMs: config.upstreams.primaryGraceMs,
@@ -142,6 +176,10 @@ async function resolveMetaProbeTargets(config: WorkerConfig, env?: Env): Promise
   for (let i = 0; i < dnsRes.ips.length; i++) {
     const item = dnsRes.ips[i]!;
     if (item.rtype !== TYPES.A) continue;
+    if (matchCompiledBytes(item.bytes, config.blockedCidrs)) continue;
+    if (spec.allowedCidrs !== undefined && !matchCompiledBytes(item.bytes, spec.allowedCidrs)) {
+      continue;
+    }
     if (!seen.has(item.address)) {
       seen.add(item.address);
       targets.push(item.address);
@@ -150,11 +188,12 @@ async function resolveMetaProbeTargets(config: WorkerConfig, env?: Env): Promise
   return targets;
 }
 
-async function loadMetaEchConfig(
+async function loadTlsEchConfig(
+  spec: TlsEchProbeSpec,
   config: WorkerConfig,
   env?: Env,
 ): Promise<{ value: CachedEchConfig; freshTtlMs: number } | null> {
-  const targets = await resolveMetaProbeTargets(config, env);
+  const targets = await resolveProbeTargets(spec, config, env);
   if (targets.length === 0) {
     return null;
   }
@@ -167,22 +206,19 @@ async function loadMetaEchConfig(
       const options = {
         hostname,
         port: 443,
-        serverName: META_PROBE_HOST,
-        alpn: META_ALPN,
+        serverName: spec.probeHost,
+        alpn: spec.alpn,
         timeoutMs: config.probeTimeoutMs,
       };
       const probeResult = connectFn
         ? await probeWithConnect(connectFn, options)
         : await probeEch(options);
 
-      const filtered = filterEchConfigList(
-        probeResult.bytes,
-        ECH_META_PUBLIC_NAME,
-      );
+      const filtered = filterEchConfigList(probeResult.bytes, spec.publicName);
       if (filtered.configs.length > 0) {
         return {
-          value: { base64: filtered.base64, alpn: META_ALPN },
-          freshTtlMs: META_ECH_FRESH_TTL_MS,
+          value: { base64: filtered.base64, alpn: spec.alpn },
+          freshTtlMs: PROBE_ECH_FRESH_TTL_MS,
         };
       }
     } catch {
@@ -193,24 +229,45 @@ async function loadMetaEchConfig(
   return null;
 }
 
+function echCacheKey(group: EchGroup): string {
+  switch (group) {
+    case 'cf':
+      return 'cf:h3h2';
+    case 'meta':
+      return 'meta';
+    case 'vrc':
+      return `vrc:${ECH_VRC_PUBLIC_NAME}`;
+  }
+}
+
 /**
- * Retrieve cached or freshly fetched ECH configuration for `'cf'` or `'meta'`
+ * Retrieve cached or freshly fetched ECH configuration for `'cf'`, `'meta'`, or `'vrc'`
  * using single-flight deduplication and L1/L2 SWR caching.
  */
 export async function getEchConfig(
-  group: 'cf' | 'meta',
+  group: EchGroup,
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
 ): Promise<CachedEchConfig | null> {
   const cached = await getOrLoadCached<CachedEchConfig>({
     namespace: ECH_CACHE_NAMESPACE,
-    key: group === 'cf' ? 'cf:h3h2' : 'meta',
-    freshTtlMs: META_ECH_FRESH_TTL_MS,
+    key: echCacheKey(group),
+    freshTtlMs: PROBE_ECH_FRESH_TTL_MS,
     staleTtlMs: ECH_STALE_TTL_MS,
     execCtx,
     deserialize: deserializeCachedEchConfig,
-    loader: () => (group === 'cf' ? loadCfEchConfig(config, env) : loadMetaEchConfig(config, env)),
+    loader: () =>
+      group === 'cf'
+        ? loadCfEchConfig(config, env)
+        : loadTlsEchConfig(
+            {
+              ...TLS_PROBE_SPECS[group],
+              ...(group === 'meta' ? { overrideIps: config.metaProbeIps } : {}),
+            },
+            config,
+            env,
+          ),
   });
 
   if (cached === null) {
@@ -225,7 +282,7 @@ export async function getEchConfig(
  * by awaiting the exact same single-flight `getEchConfig` promise.
  */
 export async function syncColdEch(
-  group: 'cf' | 'meta',
+  group: EchGroup,
   config: WorkerConfig,
   env?: Env,
   execCtx?: ExecutionContext,
@@ -246,7 +303,7 @@ export function applyEchToHttpsResponse(
   forceAlpn = false,
 ): { wire: Uint8Array; changed: boolean } {
   const resolvedTtl = ttl ?? 300;
-  const fallbackAlpn = echConfig.alpn.length > 0 ? echConfig.alpn : META_ALPN;
+  const fallbackAlpn = echConfig.alpn.length > 0 ? echConfig.alpn : H2_ONLY_ALPN;
 
   if (responseWire === null) {
     const emptyWire = reply.nodata(clientWire, { ttl: resolvedTtl });

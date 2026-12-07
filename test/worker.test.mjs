@@ -91,6 +91,63 @@ const ALT_META_ECH_BYTES = (() => {
   throw new Error('ech-public.atmeta.com entry not found in meta.json');
 })();
 
+function makeSingleEntryEchConfigListBytes(publicName, configIdXor = 0) {
+  const base = ech.parseEchConfigList(CF_ECH_BASE64).configs[0];
+  assert.ok(base.known);
+  const nameBytes = new TextEncoder().encode(publicName);
+  const pubLen = base.publicKey.length;
+  const suitesLen = base.cipherSuites.length * 4;
+  const contentsLen = 1 + 2 + 2 + pubLen + 2 + suitesLen + 1 + 1 + nameBytes.length + 2;
+  const out = new Uint8Array(2 + 4 + contentsLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, 4 + contentsLen);
+  dv.setUint16(2, 0xfe0d);
+  dv.setUint16(4, contentsLen);
+  let pos = 6;
+  out[pos++] = (base.configId ^ configIdXor) & 0xff;
+  dv.setUint16(pos, base.kemId);
+  pos += 2;
+  dv.setUint16(pos, pubLen);
+  pos += 2;
+  out.set(base.publicKey, pos);
+  pos += pubLen;
+  dv.setUint16(pos, suitesLen);
+  pos += 2;
+  for (const s of base.cipherSuites) {
+    dv.setUint16(pos, s.kdfId);
+    dv.setUint16(pos + 2, s.aeadId);
+    pos += 4;
+  }
+  out[pos++] = base.maximumNameLength;
+  out[pos++] = nameBytes.length;
+  out.set(nameBytes, pos);
+  pos += nameBytes.length;
+  dv.setUint16(pos, 0);
+  const parsed = ech.parseEchConfigList(out);
+  assert.equal(parsed.configs.length, 1);
+  assert.equal(parsed.configs[0].publicName, publicName);
+  return parsed.bytes;
+}
+
+const VRC_ECH_BYTES = makeSingleEntryEchConfigListBytes('vercel-ech.com');
+const VRC_ECH_BASE64 = ech.parseEchConfigList(VRC_ECH_BYTES).base64;
+const ALT_VRC_ECH_BYTES = makeSingleEntryEchConfigListBytes('vercel-ech.com', 0x44);
+const ALT_VRC_ECH_BASE64 = ech.parseEchConfigList(ALT_VRC_ECH_BYTES).base64;
+const SPOOFED_VRC_ECH_BYTES = makeSingleEntryEchConfigListBytes('evil-ech.example');
+const MIXED_VRC_ECH_BYTES = (() => {
+  const e1 = SPOOFED_VRC_ECH_BYTES.subarray(2);
+  const e2 = VRC_ECH_BYTES.subarray(2);
+  const out = new Uint8Array(2 + e1.length + e2.length);
+  new DataView(out.buffer).setUint16(0, e1.length + e2.length);
+  out.set(e1, 2);
+  out.set(e2, 2 + e1.length);
+  const parsed = ech.parseEchConfigList(out);
+  assert.equal(parsed.configs.length, 2);
+  assert.equal(parsed.configs[0].publicName, 'evil-ech.example');
+  assert.equal(parsed.configs[1].publicName, 'vercel-ech.com');
+  return parsed.bytes;
+})();
+
 const WORKERD_MODULE_RULES = [
   { type: 'ESModule', include: ['**/*.js'], fallthrough: true },
   { type: 'CompiledWasm', include: ['**/*.wasm'], fallthrough: true },
@@ -336,6 +393,8 @@ before(async () => {
       wrapperEntryPath,
       `import { createWorkerHandler } from ${JSON.stringify(srcFsPath('index.ts'))};
 import { DEFAULT_CONFIG } from ${JSON.stringify(srcFsPath('config.ts'))};
+import { matchCompiledBytes } from ${JSON.stringify(srcFsPath('cidr.ts'))};
+import { VRC_CIDRS } from ${JSON.stringify(srcFsPath('data/cidrs.ts'))};
 import * as dns from '@superdoh/dns';
 import { createTcpFramer, frameTcpMessage } from '@superdoh/dns/tcp';
 import { decode, makeFlight, readClientHello } from ${JSON.stringify(supportFsPath)};
@@ -343,6 +402,10 @@ import { decode, makeFlight, readClientHello } from ${JSON.stringify(supportFsPa
 const rawMetaEch = decode(${JSON.stringify(metaFixture.base64)});
 const fbcdnOnlyEch = ${JSON.stringify(Array.from(FBCDN_ONLY_ECH_BYTES))};
 const altMetaEch = ${JSON.stringify(Array.from(ALT_META_ECH_BYTES))};
+const vrcEchBytes = Uint8Array.from(${JSON.stringify(Array.from(VRC_ECH_BYTES))});
+const altVrcEchBytes = Uint8Array.from(${JSON.stringify(Array.from(ALT_VRC_ECH_BYTES))});
+const spoofedVrcEchBytes = Uint8Array.from(${JSON.stringify(Array.from(SPOOFED_VRC_ECH_BYTES))});
+const mixedVrcEchBytes = Uint8Array.from(${JSON.stringify(Array.from(MIXED_VRC_ECH_BYTES))});
 const metaCerts = ${JSON.stringify(certFixture)};
 
 const realDateNow = Date.now.bind(Date);
@@ -359,8 +422,12 @@ console.log = (...args: unknown[]) => {
 
 let workerInvocations = 0;
 let echProbeCalls = 0;
+let vrcProbeSeq = 0;
+let echProbeTargets: Array<{ hostname: string; serverName: string; alpn: string[] }> = [];
 let metaMode: 'normal' | 'fbcdn-only' | 'fail-first-then-normal' | 'fail-all' | 'alt' | 'slow-normal' = 'normal';
 let metaProbeDelayMs = 0;
+let vrcMode: 'normal' | 'spoofed-only' | 'fail-first-then-normal' | 'mixed' | 'fail-all' | 'alt' = 'normal';
+let vrcProbeDelayMs = 0;
 let dnsConnectCalls: Array<{ hostname: string; port: number; secureTransport: string }> = [];
 let metaPipelineWriteCalls = 0;
 let metaPipelineWrittenFrames: Array<{ id: number; name: string; rtype: number; ecs: string | null }> = [];
@@ -386,7 +453,7 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
   return realFetch(input, init);
 }) as typeof fetch;
 
-function makeEchSocket(echBytes: Uint8Array, delayMs = 0, failOpen = false) {
+function makeEchSocket(hostname: string, echBytes: Uint8Array, delayMs = 0, failOpen = false) {
   let ctrlRef: ReadableStreamDefaultController<Uint8Array>;
   let seen = false;
   const readable = new ReadableStream<Uint8Array>({
@@ -397,6 +464,7 @@ function makeEchSocket(echBytes: Uint8Array, delayMs = 0, failOpen = false) {
       if (seen) return;
       seen = true;
       const ch = readClientHello(chunk);
+      echProbeTargets.push({ hostname, serverName: ch.serverName, alpn: [...ch.alpn] });
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
       const flight = await makeFlight(ch, echBytes, { certificates: metaCerts });
       ctrlRef.enqueue(flight.wire);
@@ -416,25 +484,49 @@ function makeEchSocket(echBytes: Uint8Array, delayMs = 0, failOpen = false) {
 
 function testEchConnect(target: { hostname: string; port: number }) {
   echProbeCalls++;
+  const parsedIp = dns.ip.parseBytes(target.hostname);
+  const isVrcTarget = parsedIp !== null && matchCompiledBytes(parsedIp, VRC_CIDRS);
+  if (isVrcTarget) {
+    vrcProbeSeq++;
+    if (vrcMode === 'fail-all') {
+      return makeEchSocket(target.hostname, vrcEchBytes, 0, true);
+    }
+    if (vrcMode === 'spoofed-only') {
+      return makeEchSocket(target.hostname, spoofedVrcEchBytes, vrcProbeDelayMs, false);
+    }
+    if (vrcMode === 'fail-first-then-normal') {
+      if (vrcProbeSeq === 1) {
+        return makeEchSocket(target.hostname, spoofedVrcEchBytes, 0, false);
+      }
+      return makeEchSocket(target.hostname, mixedVrcEchBytes, vrcProbeDelayMs, false);
+    }
+    if (vrcMode === 'mixed') {
+      return makeEchSocket(target.hostname, mixedVrcEchBytes, vrcProbeDelayMs, false);
+    }
+    if (vrcMode === 'alt') {
+      return makeEchSocket(target.hostname, altVrcEchBytes, vrcProbeDelayMs, false);
+    }
+    return makeEchSocket(target.hostname, vrcEchBytes, vrcProbeDelayMs, false);
+  }
   if (metaMode === 'fail-all') {
-    return makeEchSocket(rawMetaEch, 0, true);
+    return makeEchSocket(target.hostname, rawMetaEch, 0, true);
   }
   if (metaMode === 'fbcdn-only') {
-    return makeEchSocket(Uint8Array.from(fbcdnOnlyEch), metaProbeDelayMs, false);
+    return makeEchSocket(target.hostname, Uint8Array.from(fbcdnOnlyEch), metaProbeDelayMs, false);
   }
   if (metaMode === 'fail-first-then-normal') {
     if (echProbeCalls === 1) {
-      return makeEchSocket(Uint8Array.from(fbcdnOnlyEch), 0, false);
+      return makeEchSocket(target.hostname, Uint8Array.from(fbcdnOnlyEch), 0, false);
     }
-    return makeEchSocket(rawMetaEch, metaProbeDelayMs, false);
+    return makeEchSocket(target.hostname, rawMetaEch, metaProbeDelayMs, false);
   }
   if (metaMode === 'alt') {
-    return makeEchSocket(Uint8Array.from(altMetaEch), metaProbeDelayMs, false);
+    return makeEchSocket(target.hostname, Uint8Array.from(altMetaEch), metaProbeDelayMs, false);
   }
   if (metaMode === 'slow-normal') {
-    return makeEchSocket(rawMetaEch, 60, false);
+    return makeEchSocket(target.hostname, rawMetaEch, 60, false);
   }
-  return makeEchSocket(rawMetaEch, metaProbeDelayMs, false);
+  return makeEchSocket(target.hostname, rawMetaEch, metaProbeDelayMs, false);
 }
 
 function makeOfflineDnsConnect() {
@@ -676,6 +768,7 @@ export default {
       return Response.json({
         workerInvocations,
         echProbeCalls,
+        echProbeTargets,
         clockOffsetMs,
         dnsConnectCalls,
         metaPipelineWriteCalls,
@@ -703,6 +796,8 @@ export default {
       if (body.resetStats) {
         workerInvocations = 0;
         echProbeCalls = 0;
+        vrcProbeSeq = 0;
+        echProbeTargets = [];
         dnsConnectCalls = [];
         metaPipelineWriteCalls = 0;
         metaPipelineWrittenFrames = [];
@@ -717,6 +812,16 @@ export default {
       if (body.mode) metaMode = body.mode;
       if (typeof body.delayMs === 'number') metaProbeDelayMs = body.delayMs;
       return Response.json({ metaMode, metaProbeDelayMs });
+    }
+
+    if (url.pathname === '/__spy_vrc_mode__') {
+      const body = (await request.json()) as { mode?: typeof vrcMode; delayMs?: number };
+      if (body.mode) {
+        vrcMode = body.mode;
+        vrcProbeSeq = 0;
+      }
+      if (typeof body.delayMs === 'number') vrcProbeDelayMs = body.delayMs;
+      return Response.json({ vrcMode, vrcProbeDelayMs });
     }
 
     if (url.pathname === '/__spy_oversized_get_dns__') {
@@ -2159,6 +2264,262 @@ describe('Slice 3: Non-CN Passthrough, CN Special Domains, Classification, CF/Me
       assert.equal(dns.parse(new Uint8Array(await expiredCfRes.arrayBuffer())).rcode, 2);
     });
   });
+
+  it('supports dynamic Vercel ECH probing (vercel-ech.com + VRC_CIDRS filter + strict publicName + h2 ALPN), *.vercel.app special routing, unlisted Vercel domains, and SERVFAIL vs allowPlaintextFallback', async () => {
+    // 1. ECH unavailable (fail-all and spoofed-only) -> HTTPS(65) returns SERVFAIL(2) by default
+    await withSpyMiniflare({}, async (mf, ctrl) => {
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'])));
+        }
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'fail-all' }),
+      });
+      const sfFailRes = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0x4201, edns: true }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(sfFailRes.status, 200);
+      const sfFailMsg = dns.parse(new Uint8Array(await sfFailRes.arrayBuffer()));
+      assert.equal(sfFailMsg.rcode, 2);
+      assert.deepEqual(dns.edns.ede.get(sfFailMsg), { code: 22, text: 'ECH config unavailable' });
+
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'spoofed-only' }),
+      });
+      const sfSpoofRes = await postDohWire(mf, dns.query('vercel.com', 'HTTPS', { id: 0x4202, edns: true }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(sfSpoofRes.status, 200);
+      assert.equal(dns.parse(new Uint8Array(await sfSpoofRes.arrayBuffer())).rcode, 2);
+    });
+
+    // 2. allowPlaintextFallback: true degrades gracefully without ECH (both special *.vercel.app and unlisted Vercel domain)
+    await withSpyMiniflare({ configMode: 'plaintext-fallback' }, async (mf, ctrl) => {
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'])));
+        }
+        if (q.name === 'worker.vercel.182682.xyz' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.99'], 300)));
+        }
+        if (q.name === 'worker.vercel.182682.xyz' && q.rtype === dns.TYPES.AAAA) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+        if (q.name === 'custom-vrc-pt.example' && q.rtype === dns.TYPES.HTTPS) {
+          const rec = makeServiceHttpsRecord(q.name, {
+            ttl: 120,
+            alpn: ['h2'],
+            ipv4hint: ['76.76.21.21'],
+          });
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+        }
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'spoofed-only' }),
+      });
+
+      const ptSpecialRes = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0x4203 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(ptSpecialRes.status, 200);
+      const ptSpecialMsg = dns.parse(new Uint8Array(await ptSpecialRes.arrayBuffer()));
+      assert.equal(ptSpecialMsg.rcode, 0, 'allowPlaintextFallback: true allows special Vercel HTTPS without ECH');
+      assert.deepEqual(ech.extractHttpsEch(ptSpecialMsg), []);
+
+      const ptCustomRes = await postDohWire(mf, dns.query('custom-vrc-pt.example', 'HTTPS', { id: 0x4204 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(ptCustomRes.status, 200);
+      const ptCustomMsg = dns.parse(new Uint8Array(await ptCustomRes.arrayBuffer()));
+      assert.equal(ptCustomMsg.rcode, 0, 'allowPlaintextFallback: true returns optimized plaintext record');
+      assert.deepEqual(ech.extractHttpsEch(ptCustomMsg), []);
+      assert.deepEqual(dns.svcb.getParam(ptCustomMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), ['76.76.21.99']);
+    });
+
+    // 3. Full Vercel ECH lifecycle: VRC_CIDRS probe target filtering, publicName failover & strict filtering,
+    //    0 Stage-1 *.vercel.app (A, empty AAAA, HTTPS with h2 + ipv4hint + ECH), unlisted custom-vrc.example
+    //    (Stage-1 h3,h2 + ipv6hint forced down to h2 + ipv4hint + ECH), cold-start A+HTTPS sync, L2 peer hit & 1h SWR.
+    await withSpyMiniflare({ withPeer: true }, async (mf, ctrl) => {
+      const stage1Seen = [];
+
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          assert.equal(dns.edns.ecs.get(qMsg), null, 'vercel-ech.com probe resolution must omit ECS');
+          // 198.51.100.1 & 93.184.216.34 are NOT in VRC_CIDRS and must be skipped before probing
+          return dnsWireResponse(
+            makeDnsAnswerWire(
+              qMsg,
+              makeARecords(q.name, ['198.51.100.1', '93.184.216.34', '76.76.21.21', '76.76.21.22'], 300),
+            ),
+          );
+        }
+        if (q.name === 'worker.vercel.182682.xyz') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.99'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+
+        stage1Seen.push(`${q.name}:${q.rtype}`);
+
+        if (q.name === 'app.vercel.app') {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.123'], 777)));
+        }
+
+        if (q.name === 'custom-vrc.example') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'], 300)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              ttl: 120,
+              mandatory: [dns.SVC_PARAMS.ALPN, dns.SVC_PARAMS.IPV4HINT, dns.SVC_PARAMS.IPV6HINT],
+              alpn: ['h3', 'h2'],
+              ipv4hint: ['76.76.21.21'],
+              ipv6hint: ['2001:db8::1'],
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      // Non-CN passthrough still queries Stage-1 for app.vercel.app
+      const usVrc = await postDohWire(mf, dns.query('app.vercel.app', 'A', { id: 0x4210 }), {
+        cf: { country: 'US' },
+      });
+      const usVrcMsg = dns.parse(new Uint8Array(await usVrc.arrayBuffer()));
+      assert.equal(usVrcMsg.answers[0].rdata.A.addr, '76.76.21.123');
+      assert.equal(usVrcMsg.answers[0].ttl, 777);
+
+      // CN special domain: 0 Stage-1 queries, cold-start A + HTTPS sync, fail-first-then-normal with mixed ECHConfigList
+      stage1Seen.length = 0;
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'fail-first-then-normal', delayMs: 60 }),
+      });
+
+      let vrcATime = 0;
+      let vrcHttpsTime = 0;
+      const [coldVrcA, coldVrcHttps] = await Promise.all([
+        postDohWire(mf, dns.query('app.vercel.app', 'A', { id: 0x4211 }), {
+          cf: { country: 'CN' },
+        }).then((r) => {
+          vrcATime = performance.now();
+          return r;
+        }),
+        postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0x4212 }), {
+          cf: { country: 'CN' },
+        }).then((r) => {
+          vrcHttpsTime = performance.now();
+          return r;
+        }),
+      ]);
+      assert.equal(stage1Seen.length, 0, '*.vercel.app CN queries must skip Stage-1');
+      assert.equal(coldVrcA.status, 200);
+      assert.equal(coldVrcHttps.status, 200);
+      assert.ok(
+        Math.abs(vrcATime - vrcHttpsTime) < 45,
+        `Cold-start Vercel A and HTTPS must synchronize (delta=${Math.abs(vrcATime - vrcHttpsTime).toFixed(1)}ms)`,
+      );
+
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await coldVrcA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['76.76.21.99'],
+      );
+      const coldVrcHttpsWire = new Uint8Array(await coldVrcHttps.arrayBuffer());
+      const coldVrcHttpsMsg = dns.parse(coldVrcHttpsWire);
+      const coldVrcSummary = ech.inspectHttps(coldVrcHttpsWire);
+      assert.deepEqual(coldVrcSummary.alpn, ['h2']);
+      assert.deepEqual(coldVrcSummary.echConfigs, [VRC_ECH_BASE64]);
+      assert.deepEqual(dns.svcb.getParam(coldVrcHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), ['76.76.21.99']);
+      assert.equal(dns.svcb.getParam(coldVrcHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT), undefined);
+
+      // Verify VRC_CIDRS filtering, serverName='vercel-ech.com', alpn=['h2'], and failover from 76.76.21.21 -> 76.76.21.22
+      const vrcStats = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.deepEqual(vrcStats.echProbeTargets, [
+        { hostname: '76.76.21.21', serverName: 'vercel-ech.com', alpn: ['h2'] },
+        { hostname: '76.76.21.22', serverName: 'vercel-ech.com', alpn: ['h2'] },
+      ]);
+
+      // *.vercel.app / vercel.com / *.vercel-dns.com AAAA -> empty NOERROR with 0 upstream queries
+      for (const specialVrcDomain of ['app.vercel.app', 'vercel.com', 'ns1.vercel-dns.com']) {
+        const aaaaRes = await postDohWire(mf, dns.query(specialVrcDomain, 'AAAA', { id: 0x4213 }), {
+          cf: { country: 'CN' },
+        });
+        const aaaaMsg = dns.parse(new Uint8Array(await aaaaRes.arrayBuffer()));
+        assert.equal(aaaaMsg.rcode, 0);
+        assert.equal(aaaaMsg.answers.length, 0);
+      }
+      assert.equal(stage1Seen.length, 0);
+
+      // Unlisted custom Vercel domain: Stage-1 classifies via VRC_CIDRS, forces alpn=['h2'], strips ipv6hint, injects VRC ECH
+      const customHttpsRes = await postDohWire(mf, dns.query('custom-vrc.example', 'HTTPS', { id: 0x4214 }), {
+        cf: { country: 'CN' },
+      });
+      const customHttpsWire = new Uint8Array(await customHttpsRes.arrayBuffer());
+      const customHttpsMsg = dns.parse(customHttpsWire);
+      const customHttpsSummary = ech.inspectHttps(customHttpsWire);
+      assert.deepEqual(customHttpsSummary.alpn, ['h2']);
+      assert.deepEqual(customHttpsSummary.echConfigs, [VRC_ECH_BASE64]);
+      assert.deepEqual(dns.svcb.getParam(customHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), ['76.76.21.99']);
+      assert.equal(dns.svcb.getParam(customHttpsMsg.answers[0], dns.SVC_PARAMS.IPV6HINT), undefined);
+      assert.deepEqual(dns.svcb.getParam(customHttpsMsg.answers[0], dns.SVC_PARAMS.MANDATORY), [
+        dns.SVC_PARAMS.ALPN,
+        dns.SVC_PARAMS.IPV4HINT,
+      ]);
+
+      // Peer isolate hits L2 caches.default for vrc:vercel-ech.com (0 peer probe calls)
+      await mf.dispatchFetch('https://superdoh.test/__spy_flush__');
+      const peer = await mf.getWorker('peer');
+      const peerVrcRes = await peer.fetch(`https://superdoh.test${ENTRANCE}`, {
+        method: 'POST',
+        headers: { 'Content-Type': doh.DNS_MEDIA_TYPE, 'X-Test-Country': 'CN' },
+        body: dns.query('vercel.com', 'HTTPS', { id: 0x4215 }),
+      });
+      assert.deepEqual(ech.extractHttpsEch(new Uint8Array(await peerVrcRes.arrayBuffer())), [VRC_ECH_BASE64]);
+      const peerVrcStats = await (await peer.fetch('https://superdoh.test/__spy_stats__')).json();
+      assert.equal(peerVrcStats.echProbeCalls, 0);
+
+      // Clock shift SWR: at +3_700_000ms (> 1h fresh, < 12h stale), serves stale VRC_ECH_BASE64 immediately + waitUntil refreshes to ALT_VRC_ECH_BASE64
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'alt', delayMs: 60 }),
+      });
+      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
+        method: 'POST',
+        body: JSON.stringify({ offsetMs: 3_700_000 }),
+      });
+      const vrcSwrRes = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0x4216 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(ech.extractHttpsEch(new Uint8Array(await vrcSwrRes.arrayBuffer())), [VRC_ECH_BASE64]);
+      await mf.dispatchFetch('https://superdoh.test/__spy_flush__');
+      const vrcRefreshedRes = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0x4217 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        ech.extractHttpsEch(new Uint8Array(await vrcRefreshedRes.arrayBuffer())),
+        [ALT_VRC_ECH_BASE64],
+      );
+    });
+  });
 });
 
 // ============================================================================
@@ -2177,6 +2538,10 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
 
         if (q.name === 'cloudflare-ech.com') {
           return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+        }
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          assert.equal(dns.edns.ecs.get(qMsg), null, 'vercel-ech.com probe resolution must omit ECS');
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'], 300)));
         }
 
         if (q.name === 'icook.tw') {
@@ -2324,6 +2689,14 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         }
 
         if (q.name === 'vrc-site.example') {
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              ttl: 300,
+              alpn: ['h3', 'h2'],
+              ipv4hint: ['76.76.21.21'],
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
           return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'], 300)));
         }
 
@@ -2465,6 +2838,15 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       );
       const lastVrcPref = seenPreferredQueries.findLast((q) => q.name === 'worker.vercel.182682.xyz');
       assert.deepEqual(lastVrcPref.ecs, { address: '0.0.0.0', sourcePrefix: 0, scopePrefix: 0 });
+      const vrcHttpsRes = await postDohWire(mf, dns.query('vrc-site.example', 'HTTPS', { id: 0x5031 }), {
+        headers: { 'CF-Connecting-IP': '203.0.114.88' },
+        cf: { country: 'CN' },
+      });
+      const vrcHttpsWire = new Uint8Array(await vrcHttpsRes.arrayBuffer());
+      const vrcHttpsMsg = dns.parse(vrcHttpsWire);
+      assert.deepEqual(ech.inspectHttps(vrcHttpsWire).alpn, ['h2']);
+      assert.deepEqual(ech.extractHttpsEch(vrcHttpsMsg), [VRC_ECH_BASE64]);
+      assert.deepEqual(dns.svcb.getParam(vrcHttpsMsg.answers[0], dns.SVC_PARAMS.IPV4HINT), ['76.76.21.99']);
 
       // 6. CFT Stage-1 fallback when preferred fails (using distinct ECS client IP for cache miss)
       failCftPreferred = true;
