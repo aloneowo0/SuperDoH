@@ -72,56 +72,56 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 
 ```mermaid
 flowchart TD
-  ReqIn(["客户端请求 → Cloudflare 边缘节点 (Static Assets 优先直出 public/ 静态站点)"])
+  ReqIn(["客户端请求 → Cloudflare 边缘节点<br/>Static Assets 优先直出 public/ 静态站点"])
   AssetCheck{"命中静态资源文件?"}
-  AssetServe(["边缘直接返回静态资产 (0 Worker 调用)"])
+  AssetServe(["边缘直接返回静态资产<br/>0 Worker 调用"])
   WorkerFetch["miss → 进入 Worker.fetch(request, env, ctx)"]
 
   ReqIn --> AssetCheck
-  AssetCheck -->|"是 (/, /style.css, /robots.txt 等)"| AssetServe
+  AssetCheck -->|"是（/, /style.css, /robots.txt 等）"| AssetServe
   AssetCheck -->|"否"| WorkerFetch
 
-  subgraph Gate1["关卡 1: Fail-Closed 隐蔽入口与静态 404 伪装 (src/index.ts & src/entrance.ts)"]
-    EntCheck{"normalizeEntrance(env.ENTRANCE) 合法且 pathname === entrance?"}
-    ParseBin{"parseBinaryDohRequest: 严格校验 POST Wire / GET|HEAD ?dns="}
-    Serve404(["serveStatic404: 返回与随机缺失路径字节一致的 404.html"])
-    EntCheck -->|"否 (含 ENTRANCE 缺失/非法)"| Serve404
+  subgraph Gate1["关卡 1：Fail-Closed 隐蔽入口与静态 404 伪装（src/index.ts & src/entrance.ts）"]
+    EntCheck{"normalizeEntrance(env.ENTRANCE) 合法<br/>且 pathname 等于 entrance?"}
+    ParseBin{"parseBinaryDohRequest<br/>严格校验 POST Wire / GET|HEAD ?dns="}
+    Serve404(["serveStatic404<br/>返回与随机缺失路径字节一致的 404.html"])
+    EntCheck -->|"否（含 ENTRANCE 缺失或非法）"| Serve404
     EntCheck -->|"是"| ParseBin
     ParseBin -->|"HTTP 方法/头/Base64url/报文非法"| Serve404
   end
 
-  subgraph Gate2["关卡 2: 本地协议错误与保留域拦截 (0 上游请求)"]
-    ProtoErr{"protocolErrorRcode !== null?"}
+  subgraph Gate2["关卡 2：本地协议错误与保留域拦截（0 上游请求）"]
+    ProtoErr{"protocolErrorRcode 非空?"}
     ReplyProto(["本地构造 BADVERS(16) / NOTIMP(4) / FORMERR(1) / REFUSED(5)"])
     Reserved{"isLocalReservedDomain(qname)?"}
-    ReplyNx(["0ms 返回本地 NXDOMAIN(3) (syntheticTtl=300)"])
+    ReplyNx(["0ms 返回本地 NXDOMAIN(3)<br/>syntheticTtl=300"])
     ProtoErr -->|"是"| ReplyProto
     ProtoErr -->|"否"| Reserved
-    Reserved -->|"是 (use-application-dns.net / .local / 私网 PTR 等)"| ReplyNx
+    Reserved -->|"是（use-application-dns.net / .local / 私网 PTR 等）"| ReplyNx
   end
 
-  subgraph Gate3["关卡 3: 地区门控 (src/pipeline.ts)"]
-    CnGate{"request.cf?.country === 'CN' 且 qtype 为 A/AAAA/HTTPS?"}
-    NonCnRace["prepareQuery (保留 DO, /24 /56 ECS) → queryPrimaryFallback (10ms 宽限竞速)"]
+  subgraph Gate3["关卡 3：地区门控（src/pipeline.ts）"]
+    CnGate{"request.cf.country 为 CN<br/>且 qtype 为 A / AAAA / HTTPS?"}
+    NonCnRace["prepareQuery（保留 DO，注入 /24 与 /56 ECS）<br/>→ queryPrimaryFallback（10ms 宽限竞速）"]
     CnPipeline["进入 CN 四步管线"]
-    CnGate -->|"否 (非 CN 或 TXT/MX 等)"| NonCnRace
+    CnGate -->|"否（非 CN 或 TXT/MX 等）"| NonCnRace
     CnGate -->|"是"| CnPipeline
   end
 
-  subgraph Gate4["关卡 4: CN 四步管线 (特殊域名 → 严格 ECH → {v4,v6} 优化 → 透传)"]
-    Step1{"Step 1: X/Pixiv/Meta/GGC 短路，或执行 Stage-1 + CN_CIDRS/CompiledCidrs 分类"}
-    Step2["Step 2 (cf/meta): getEchConfig (CF DNS 5m-2h / Meta TLS 严格 ech-public.atmeta.com 1h), syncColdEch 同步冷启动 A 与非 v4Only AAAA, HTTPS 注入并展平 CNAME (失败默认 SERVFAIL)"]
-    Step3["Step 3 (group !== 'none'): v4Only AAAA 快速空 NOERROR; 否则 resolveAddressSet (优选域名 / Meta hk-hkt·kr-kt·jp-iij·us-sjc 四区全双栈 6+2 分批并发按序去重 · 同后缀 Meta 分片收敛 · *.fna.fbcdn.net 豁免 META_CIDRS / Google) + A/AAAA/HTTPS 三记录同步替换"]
-    Step4["Step 4 (group === 'none'): 原样透传 Stage-1 报文与原始 TTL"]
+  subgraph Gate4["关卡 4：CN 四步管线（特殊域名 → 严格 ECH → v4/v6 优化 → 透传）"]
+    Step1{"Step 1：X / Pixiv / Meta / GGC 短路<br/>或执行 Stage-1 + CN_CIDRS / CompiledCidrs 分类"}
+    Step2["Step 2（cf / meta）：getEchConfig（CF DNS 5m-2h / Meta TLS 严格 ech-public.atmeta.com 1h）<br/>syncColdEch 同步冷启动 A 与非 v4Only AAAA，HTTPS 注入并展平 CNAME（失败默认 SERVFAIL）"]
+    Step3["Step 3（group 不为 none）：v4Only AAAA 快速空 NOERROR；否则 resolveAddressSet<br/>（优选域名 / Meta hk-hkt·kr-kt·jp-iij·us-sjc 四区全双栈 6+2 分批并发按序去重<br/>· 同后缀 Meta 分片收敛 · fna.fbcdn.net 豁免 META_CIDRS / Google）+ A/AAAA/HTTPS 三记录同步替换"]
+    Step4["Step 4（group 为 none）：原样透传 Stage-1 报文与原始 TTL"]
     Step1 -->|"cf / meta / cft / vrc / google"| Step2
     Step2 --> Step3
     Step1 -->|"none"| Step4
   end
 
-  subgraph Gate5["关卡 5: 出站清洗、468B 填充与内部单行日志 (createFinalDohResponse)"]
-    Egress["sanitizeDohResponseWire → 有 OPT 走 EDNS Pad 468B / 无 OPT 走 X-Padding → Cache-Control: private → HEAD 空包体"]
-    InternalLog["console.log 单行 JSON { region, stage, group, upstream, rcode, ms }"]
-    RespOut(["返回 HTTP 200 DoH 二进制响应 (零追踪/计时/CORS 头)"])
+  subgraph Gate5["关卡 5：出站清洗、468B 填充与内部单行日志（createFinalDohResponse）"]
+    Egress["sanitizeDohResponseWire → 有 OPT 走 EDNS Pad 468B / 无 OPT 走 X-Padding<br/>→ Cache-Control private → HEAD 空包体"]
+    InternalLog["console.log 单行 JSON 日志（region / stage / group / upstream / rcode / ms）"]
+    RespOut(["返回 HTTP 200 DoH 二进制响应（零追踪/计时/CORS 头）"])
     Egress --> InternalLog --> RespOut
   end
 
@@ -142,47 +142,46 @@ flowchart TD
 sequenceDiagram
   autonumber
   participant Client as 客户端
-  participant Worker as Edge Worker (entrance + pipeline)
-  participant Cache as 两级缓存 (L1 Map + L2 caches.default)
-  participant Upstream as 主备上游 (Google / Quad9)
+  participant Worker as Edge Worker
+  participant Cache as 两级边缘缓存
+  participant Upstream as 主备上游 Google 与 Quad9
   participant Probe as Meta TLS 1.3 探测器
 
-  Client->>Worker: POST / GET {ENTRANCE} (application/dns-message)
+  Client->>Worker: POST 或 GET ENTRANCE 路径（application/dns-message）
   Worker->>Worker: normalizeEntrance + parseBinaryDohRequest + 本地保留域检查
 
-  alt 命中非 Google 特殊域名 (X / Pixiv / Meta) 或 YOUTUBE_GGC_DOMAINS
-    Worker->>Worker: 直接确定路由策略 (X/Pixiv/Meta 0 Stage-1；GGC 走无 ECS 纯 IPv6 + h3,h2)
+  alt 命中 X · Pixiv · Meta 或 YOUTUBE_GGC_DOMAINS
+    Worker->>Worker: 直接确定路由策略（X/Pixiv/Meta 零 Stage-1；GGC 走无 ECS 纯 IPv6 与 h3,h2）
   else 其他 Google/YouTube 规则或普通域名
-    Worker->>Upstream: prepareQuery (保留 DO) → queryPrimaryFallback (10ms 宽限竞速)
-    Upstream-->>Worker: 主力或备用合法非 bogon 应答胜出并立即 abort 败者 (命中 CN_CIDRS 即透传)
-    Note over Worker: 仅 A 记录注册 classificationInFlight 与写入 'none'；HTTPS 无 hints 时查缓存或轻量 A 探测；非 Google 仅 ipv4hint 自动 v4Only
+    Worker->>Upstream: prepareQuery（保留 DO）→ queryPrimaryFallback（10ms 宽限竞速）
+    Upstream-->>Worker: 主力或备用合法非 bogon 应答胜出并立即 abort 败者（命中 CN_CIDRS 即透传）
+    Note over Worker: 仅 A 记录注册 classificationInFlight 与写入 none；<br/>HTTPS 无 hints 时查缓存或轻量 A 探测；非 Google 仅 ipv4hint 自动 v4Only
   end
 
   opt group 为 cf 或 meta
-    Worker->>Cache: 查询 L1 / L2 ECHConfigList (单飞去重 + waitUntil SWR)
-    alt 缓存未命中
-      alt group === 'cf'
-        Worker->>Upstream: 无 ECS DO=0 查询 cloudflare-ech.com HTTPS(65)
-        Upstream-->>Worker: 返回 cloudflare-ech.com ECHConfigList
-      else group === 'meta'
-        Worker->>Upstream: 无 ECS DO=0 解析 www.meta.com A
-        Worker->>Probe: TLS 1.3 握手并严格过滤 publicName === 'ech-public.atmeta.com'
-        Probe-->>Worker: 返回 ech-public.atmeta.com ECHConfigList
-      end
-      Worker->>Cache: 写入 L1 + L2 (CF 5m–2h / Meta 1h, 12h 陈旧)
+    Worker->>Cache: 查询 L1 Map 与 L2 caches.default ECHConfigList（单飞去重 + waitUntil SWR）
+    alt 缓存未命中且 group 为 cf
+      Worker->>Upstream: 无 ECS DO=0 查询 cloudflare-ech.com HTTPS(65)
+      Upstream-->>Worker: 返回 cloudflare-ech.com ECHConfigList
+      Worker->>Cache: 写入 L1 + L2（5m 至 2h 动态 TTL，12h 陈旧回退）
+    else 缓存未命中且 group 为 meta
+      Worker->>Upstream: 无 ECS DO=0 解析 www.meta.com A
+      Worker->>Probe: TLS 1.3 握手并校验 publicName 为 ech-public.atmeta.com
+      Probe-->>Worker: 返回 ech-public.atmeta.com ECHConfigList
+      Worker->>Cache: 写入 L1 + L2（1h 新鲜，12h 陈旧回退）
     end
-    Note over Worker: 冷启动 A 与非 v4Only AAAA 均经 syncColdEch 共享同一单飞 Promise；HTTPS(65) 缺 ECH 默认 SERVFAIL(2)
+    Note over Worker: 冷启动 A 与非 v4Only AAAA 经 syncColdEch 共享单飞 Promise；<br/>HTTPS(65) 缺 ECH 默认返回 SERVFAIL(2)
   end
 
-  opt group !== 'none'
-    Worker->>Cache: resolveAddressSet 查询优选/Meta/Google 地址集 (JSON DTO, 3m–30m/20m/10m, waitUntil SWR)
+  opt group 不为 none
+    Worker->>Cache: resolveAddressSet 查询优选/Meta/Google 地址集（JSON DTO，3m-30m/20m/10m，waitUntil SWR）
     opt 缓存未命中
-      Worker->>Upstream: 查询优选域名 / Meta 多区 (hk-hkt · kr-kt · jp-iij · us-sjc 四区全双栈按序去重 + 同后缀 Meta 分片收敛 + *.fna.fbcdn.net 豁免 META_CIDRS) /24 ECS (META_MAX_CONCURRENT=6 分批) / Google 代理主机
+      Worker->>Upstream: 查询优选域名 / Meta 四区（hk-hkt·kr-kt·jp-iij·us-sjc 全双栈按序去重<br/>+ 同后缀 Meta 分片收敛 + fna.fbcdn.net 豁免 META_CIDRS）<br/>/24 ECS（META_MAX_CONCURRENT=6 分批）/ Google 代理主机
     end
     Worker->>Worker: applyAddressSetToResponse 同步替换 A / AAAA / HTTPS(65) hints 并修剪 mandatory
   end
 
-  Worker->>Worker: sanitizeDohResponseWire + 468B 填充 + Cache-Control: private + 单行 JSON 日志
+  Worker->>Worker: sanitizeDohResponseWire + 468B 填充 + Cache-Control private + 单行 JSON 日志
   Worker-->>Client: HTTP 200 application/dns-message
 ```
 
