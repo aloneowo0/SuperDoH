@@ -302,18 +302,9 @@ export const YOUTUBE_GGC_DOMAINS = Object.freeze([
 ]);
 
 /**
- * Active-standby supplementary IPv4 relay pool prepended ahead of upstream Cealing relay IPs.
- * Shared identically by `YOUTUBE_HYBRID_DOMAINS` and `GOOGLE_RELAY_DOMAINS` so browsers pick the
- * same primary IP across Google/Gemini/YouTube for HTTP/2 Connection Coalescing.
- */
-export const GOOGLE_RELAY_SUPPLEMENT_IPS = Object.freeze([
-  '8.137.102.117',
-]);
-
-/**
  * YouTube web, API, thumbnail, avatar, and IPv4-TLS-dropped Google/shortlink GFE domains
  * supporting hybrid dual-stack routing:
- * `A` -> IPv4 relay (`8.137.102.117`, `47.102.115.14`), `AAAA` -> clean GFE IPv6 (`google.spacetime.cc.cd`),
+ * `A` -> IPv4 relay (`47.102.115.14`), `AAAA` -> clean GFE IPv6 (`google.spacetime.cc.cd`),
  * and `HTTPS(65)` -> `1 . alpn="h3,h2" ipv6hint=<v6>` (no `ipv4hint`).
  */
 export const YOUTUBE_HYBRID_DOMAINS = Object.freeze([
@@ -575,7 +566,6 @@ export function extractCealingGoogleRules(data) {
 
   const relayEntry = merged.find((entry) => entry.sni !== 'g.cn');
   if (relayEntry) {
-    relayEntry.ips = Array.from(new Set([...GOOGLE_RELAY_SUPPLEMENT_IPS, ...relayEntry.ips]));
     relayEntry.match = relayEntry.match
       .filter((d) => !isExcludedYoutubeDomain(d))
       .concat(GOOGLE_RELAY_SUPPLEMENTS);
