@@ -479,7 +479,13 @@ describe('core packet, wire fast-scan, RDATA, and validation ops', () => {
     const ipWire = dns.encode(ipMsg);
     const ips = dns.ip.extract(ipWire);
     assert.equal(ips.length, 2);
-    assert.deepEqual(ips[0], { name: 'example.com', rtype: 1, address: '8.8.8.8', bytes: [8, 8, 8, 8] });
+    assert.deepEqual(ips[0], {
+      name: 'example.com',
+      rtype: 1,
+      address: '8.8.8.8',
+      bytes: new Uint8Array([8, 8, 8, 8]),
+      ttl: 300,
+    });
     assert.equal(ips[1].address, '2001:db8::1');
     assert.equal(ips[1].bytes.length, 16);
     assert.equal(dns.ip.extract(ipWire, 1).length, 1);
@@ -1949,5 +1955,254 @@ describe('@superdoh/dns/ech (zero-network ECH config & HTTPS helpers)', () => {
     const tpRes = ech.rewriteHttpsEch(thirdPartyOnly, hQuery, cfEch, { alpn: ['h2'] });
     assert.equal(tpRes.changed, false);
     assert.equal(tpRes.status, 'unchanged');
+  });
+});
+
+describe('WasmPacket zero-JSON fast paths, DnsEditor extensions, inspect/ip metadata, and filterEchConfigList', () => {
+  it('supports DnsEditor zero-JSON WasmPacket fast path, multi-encode lifecycle, and dispose()', () => {
+    const cfEch = extractRealCloudflareEchBase64();
+    const qWire = dns.query('fast.example', 'HTTPS', {
+      id: 0x1122,
+      ecs: { address: '203.0.114.99', sourcePrefix: 24 },
+      pad: true,
+    });
+    const qView = dns.inspect(qWire);
+    assert.equal(qView.qname, 'fast.example');
+    assert.equal(qView.qtype, dns.TYPES.HTTPS);
+    assert.equal(qView.qclass, 1);
+    assert.equal(qView.hasEdns, true);
+    assert.equal(qView.ednsVersion, 0);
+    assert.equal(qView.ednsUdpPayload, 4096);
+    assert.equal(qView.ednsDnssecOk, true);
+    assert.deepEqual(qView.clientEcs, {
+      address: '203.0.114.0',
+      sourcePrefix: 24,
+      scopePrefix: 0,
+    });
+    assert.equal(qView.minAnswerTtl, null);
+
+    const aSig = makeRrsig(dns.TYPES.A);
+    const respWire = Uint8Array.from(
+      wire({
+        id: 0x9999,
+        flags: 0x81a0, // QR | RD | RA | AD
+        qname: 'other.example',
+        qtype: 1,
+        answers: [
+          wireRecord(1, [1, 2, 3, 4], wireName('fast.example'), 1, 600),
+          wireRecord(46, aSig, wireName('fast.example'), 1, 600),
+        ],
+      }),
+    );
+
+    const ed = dns
+      .edit(respWire)
+      .alignToQuery(qView)
+      .id(0x1122)
+      .a('fast.example', '93.184.216.34', 120)
+      .aaaa('fast.example', '2001:db8::1', 45)
+      .txt('fast.example', ['hello', 'world'], 90)
+      .https('fast.example', {
+        priority: 1,
+        target: '.',
+        alpn: ['h2', 'h3'],
+        port: 443,
+        ech: cfEch,
+        ipv4Hint: ['93.184.216.34'],
+        ipv6Hint: ['2001:db8::1'],
+        ttl: 300,
+      })
+      .clampTtl(60, 200)
+      .edns({ udpPayloadSize: 1232, dnssecOk: true })
+      .ecs({ address: '198.51.100.77', sourcePrefix: 24 })
+      .ede({ code: 0, text: 'fast-path' })
+      .cookie({ client: [1, 2, 3, 4, 5, 6, 7, 8] })
+      .keepalive({ timeout: 250 })
+      .pad(468);
+
+    // .toWire() must NOT destroy the resident WasmPacket handle
+    const wire1 = ed.toWire();
+    assert.equal(wire1.byteLength % 468, 0);
+    const wire2 = ed.cname('alias.fast.example', 'fast.example', 180).toWire();
+    assert.equal(wire2.byteLength % 468, 0);
+
+    const view2 = dns.inspect(wire2, qView);
+    assert.equal(view2.id, 0x1122);
+    assert.equal(view2.minAnswerTtl, 60); // 45 was clamped to 60!
+    assert.equal(view2.qdcount, 1);
+    assert.equal(view2.ancount, 6);
+    assert.equal(view2.nscount, 0);
+    assert.equal(view2.arcount, 1);
+    assert.equal(view2.ips[0].bytes instanceof Uint8Array, true);
+    assert.equal(view2.ips[0].ttl, 200); // 600 was clamped to 200!
+    assert.equal(view2.ips[2].ttl, 60); // 45 was clamped to 60!
+
+    const parsed2 = view2.parse();
+    assert.equal(parsed2.flags & dns.FLAGS.AD, 0);
+    assert.equal(parsed2.answers.filter((r) => r.rtype === dns.TYPES.RRSIG).length, 0);
+    assert.equal(ech.getHttpsEch(parsed2.answers.find((r) => r.rtype === dns.TYPES.HTTPS)), cfEch);
+
+    // .toResponseWire() fast path
+    const respChecked = ed.toResponseWire(qView, 4096);
+    assert.ok(respChecked instanceof Uint8Array);
+
+    // dispose() & Symbol.dispose are idempotent, and post-dispose calls throw
+    ed.dispose();
+    ed[Symbol.dispose]();
+    assert.throws(() => ed.toWire(), /disposed/i);
+  });
+
+  it('supports .flattenHttps(), .httpsHints() with mandatory pruning, and seamless lazy fallback', () => {
+    const cfEch = extractRealCloudflareEchBase64();
+    const httpsSig = makeRrsig(dns.TYPES.HTTPS);
+    const aSig = makeRrsig(dns.TYPES.A);
+
+    const editor = dns
+      .edit(dns.reply(dns.query('app.example', 'HTTPS', { id: 0x2020 }), []))
+      .mutate((msg) => {
+        msg.flags |= dns.FLAGS.AD;
+      })
+      .cname('app.example', 'cdn.app.example', 120)
+      .https('app.example', { priority: 0, target: 'alias.app.example', ttl: 60 })
+      .add(
+        dns.rr.https('cdn.app.example', {
+          priority: 2,
+          target: 'edge.cdn.app.example',
+          port: 8443,
+          alpn: ['h2', 'h3'],
+          ech: cfEch,
+          ipv4Hint: ['192.0.2.1'],
+          ipv6Hint: ['2001:db8::1'],
+          mandatory: [3, 4, 6],
+        }),
+      );
+    // Test wire-backed editor (without initial .mutate()) for full WASM flattenHttps + httpsHints
+    const wireWithExtras = editor.toWire();
+    const signedEditor = dns
+      .edit(wireWithExtras)
+      .add(
+        [
+          { name: 'app.example', rtype: 46, class: 1, ttl: 60, rdata: dns.rr.decodeRdata(46, httpsSig) },
+          { name: 'keep.example', rtype: 46, class: 1, ttl: 60, rdata: dns.rr.decodeRdata(46, aSig) },
+        ],
+        'answers',
+      );
+    const signedWire = signedEditor.toWire();
+    signedEditor.dispose();
+
+    const flattened = dns
+      .edit(signedWire)
+      .flattenHttps('app.example')
+      .httpsHints({
+        ipv4: new Uint8Array([203, 0, 113, 10, 203, 0, 113, 11]),
+        ipv6: null, // removes ipv6hint(6) and prunes 6 from mandatory(0)
+      });
+
+    const outWire = flattened.toWire();
+    const parsed = dns.parse(outWire);
+    assert.equal(parsed.flags & dns.FLAGS.AD, 0);
+    // CNAME and AliasMode HTTPS stripped; only ServiceMode HTTPS + unrelated RRSIG remain
+    const httpsList = parsed.answers.filter((r) => r.rtype === dns.TYPES.HTTPS);
+    assert.equal(httpsList.length, 1);
+    assert.equal(httpsList[0].name, 'app.example');
+    assert.equal(httpsList[0].rdata.Https.priority, 2);
+    assert.equal(httpsList[0].rdata.Https.target, '.');
+    assert.equal(dns.svcb.getParam(httpsList[0], dns.SVC_PARAMS.PORT), 8443);
+    assert.deepEqual(dns.svcb.getParam(httpsList[0], dns.SVC_PARAMS.IPV4HINT), [
+      '203.0.113.10',
+      '203.0.113.11',
+    ]);
+    assert.equal(dns.svcb.getParam(httpsList[0], dns.SVC_PARAMS.IPV6HINT), undefined);
+    assert.deepEqual(dns.svcb.getParam(httpsList[0], dns.SVC_PARAMS.MANDATORY), [3, 4]);
+
+    // Remove ipv4hint too -> mandatory(0) had only [3, 4], so mandatory becomes [3]; then test empty mandatory removal
+    const strippedV4 = dns.edit(outWire).httpsHints({ ipv4: [] }).toWire();
+    const parsedV4 = dns.parse(strippedV4);
+    assert.deepEqual(
+      dns.svcb.getParam(parsedV4.answers.find((r) => r.rtype === 65), dns.SVC_PARAMS.MANDATORY),
+      [3],
+    );
+
+    // When mandatory only contained [4, 6], removing both removes key 0 completely
+    const onlyHintsWire = dns.encode(
+      baseMsg({
+        answers: [
+          dns.rr.https('hints.example', {
+            ipv4Hint: ['1.1.1.1'],
+            ipv6Hint: ['2606:4700::1'],
+            mandatory: [4, 6],
+          }),
+        ],
+      }),
+    );
+    const clearedHints = dns.parse(
+      dns.edit(onlyHintsWire).httpsHints({ ipv4: null, ipv6: [] }).toWire(),
+    );
+    assert.equal(dns.svcb.getParam(clearedHints.answers[0], dns.SVC_PARAMS.MANDATORY), undefined);
+    assert.equal(dns.svcb.getParam(clearedHints.answers[0], dns.SVC_PARAMS.IPV4HINT), undefined);
+    assert.equal(dns.svcb.getParam(clearedHints.answers[0], dns.SVC_PARAMS.IPV6HINT), undefined);
+
+    // Lazy fallback: WASM edits -> access .message / .mutate() preserves state & invalidations
+    const fallbackEd = dns
+      .edit(signedWire)
+      .a('extra.example', '1.1.1.1', 60)
+      .flattenHttps('app.example');
+    assert.ok(fallbackEd.invalidatedRrsets.length >= 2);
+    const msgRef = fallbackEd.message;
+    assert.ok(msgRef.answers.some((r) => r.name === 'extra.example'));
+    fallbackEd.mutate((m) => {
+      m.answers.push(dns.rr.txt('mutated.example', 'via-js'));
+    });
+    const fallbackParsed = dns.parse(fallbackEd.toWire());
+    assert.ok(fallbackParsed.answers.some((r) => r.name === 'mutated.example'));
+    assert.equal(fallbackParsed.flags & dns.FLAGS.AD, 0);
+  });
+
+  it('supports filterEchConfigList and broad DnsPacketView/DnsEditor input compatibility', () => {
+    const makeEntry = (id, pubName) => {
+      const nameBytes = Array.from(Buffer.from(pubName));
+      const contents = [
+        id, 0x00, 0x20, 0x00, 32, ...Array(32).fill(id),
+        0x00, 4, 0x00, 0x01, 0x00, 0x01,
+        64, nameBytes.length, ...nameBytes,
+        0x00, 0x00,
+      ];
+      return [...u16(0xfe0d), ...u16(contents.length), ...contents];
+    };
+    const e1 = makeEntry(1, 'alpha.example');
+    const e2 = makeEntry(2, 'beta.example');
+    const unknown = [...u16(0xfe0e), ...u16(2), 0xaa, 0xbb];
+    const body = [...e1, ...unknown, ...e2];
+    const listBytes = new Uint8Array([...u16(body.length), ...body]);
+
+    const byStr = ech.filterEchConfigList(listBytes, 'BETA.EXAMPLE.');
+    assert.equal(byStr.configs.length, 1);
+    assert.equal(byStr.configs[0].configId, 2);
+    assert.equal(byStr.configs[0].publicName, 'beta.example');
+    assert.equal(ech.parseEchConfigList(byStr.base64).configs.length, 1);
+
+    const byFn = ech.filterEchConfigList(
+      Buffer.from(listBytes).toString('base64'),
+      (cfg) => cfg.configId === 1,
+    );
+    assert.equal(byFn.configs.length, 1);
+    assert.equal(byFn.configs[0].publicName, 'alpha.example');
+    assert.equal(ech.parseEchConfigList(byFn.bytes).configs[0].configId, 1);
+
+    const emptyFilter = ech.filterEchConfigList(listBytes, 'missing.example');
+    assert.equal(emptyFilter.configs.length, 0);
+    assert.deepEqual(Array.from(emptyFilter.bytes), [0, 0]);
+
+    // Broad input compatibility across reply.ips, pad, ech.inspect, doh.sanitizeResponse
+    const qView = dns.inspect(dns.query('compat.example', 'A', { id: 0x5151, edns: true }));
+    const fastIp = dns.reply.ips(qView, ['1.1.1.1'], { ttl: 77 });
+    const ed = dns.edit(fastIp).ttl(88);
+    const padded = dns.pad(dns.inspect(ed), 468);
+    assert.equal(padded.byteLength % 468, 0);
+    assert.equal(ech.inspectHttps(ed).rcode, 0);
+    const sanitized = doh.sanitizeDohResponseWire(ed, qView, { padBlockSize: 468 });
+    assert.equal(sanitized.wire.byteLength, 468);
+    assert.equal(sanitized.cacheTtl, 88);
+    ed.dispose();
   });
 });

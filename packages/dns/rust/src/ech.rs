@@ -206,6 +206,83 @@ fn parse_ech_extensions(ext_bytes: &[u8]) -> Result<Vec<EchExtensionDto>, String
     Ok(extensions)
 }
 
+fn parse_known_ech_contents(contents_slice: &[u8]) -> Result<ParsedEchConfigDto, String> {
+    let mut cfg = Parser::from_ref(contents_slice);
+    let config_id = cfg
+        .parse_u8()
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    let kem_id = cfg
+        .parse_u16_be()
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    let pk_len = usize::from(
+        cfg.parse_u16_be()
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
+    );
+    let public_key = cfg
+        .parse_octets(pk_len)
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    if public_key.is_empty()
+        || (kem_id == HPKE_KEM_DHKEM_X25519_HKDF_SHA256 && public_key.len() != 32)
+    {
+        return Err("MALFORMED:Invalid ECH public key length.".into());
+    }
+
+    let suites_len = usize::from(
+        cfg.parse_u16_be()
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
+    );
+    let suites_slice = cfg
+        .parse_octets(suites_len)
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    if suites_slice.is_empty() || !suites_slice.len().is_multiple_of(4) {
+        return Err("MALFORMED:Invalid ECH cipher suites.".into());
+    }
+    let mut cipher_suites = Vec::with_capacity(suites_slice.len() / 4);
+    for chunk in suites_slice.as_chunks::<4>().0 {
+        cipher_suites.push(EchCipherSuiteDto {
+            kdf_id: u16::from_be_bytes([chunk[0], chunk[1]]),
+            aead_id: u16::from_be_bytes([chunk[2], chunk[3]]),
+        });
+    }
+
+    let maximum_name_length = cfg
+        .parse_u8()
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    let name_len = usize::from(
+        cfg.parse_u8()
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
+    );
+    let name_bytes = cfg
+        .parse_octets(name_len)
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    let public_name = validate_ech_public_name(name_bytes)?;
+
+    let ext_len = usize::from(
+        cfg.parse_u16_be()
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
+    );
+    let ext_slice = cfg
+        .parse_octets(ext_len)
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    let extensions = parse_ech_extensions(ext_slice)?;
+    if cfg.remaining() != 0 {
+        return Err("MALFORMED:Unexpected trailing ECH bytes.".into());
+    }
+
+    Ok(ParsedEchConfigDto::Known {
+        version: ECH_VERSION_DRAFT_18,
+        known: true,
+        contents: contents_slice.to_vec(),
+        config_id,
+        kem_id,
+        public_key: public_key.to_vec(),
+        cipher_suites,
+        maximum_name_length,
+        public_name,
+        extensions,
+    })
+}
+
 pub fn parse_ech_config_list_bytes(data: &[u8]) -> Result<ParsedEchConfigListDto, String> {
     if data.len() > MAX_ECH_CONFIG_LIST_BYTES {
         return Err("LIMIT:ECHConfigList exceeds its uint16 vector size.".into());
@@ -247,81 +324,7 @@ pub fn parse_ech_config_list_bytes(data: &[u8]) -> Result<ParsedEchConfigListDto
             });
             continue;
         }
-
-        let mut cfg = Parser::from_ref(contents_slice);
-        let config_id = cfg
-            .parse_u8()
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        let kem_id = cfg
-            .parse_u16_be()
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        let pk_len = usize::from(
-            cfg.parse_u16_be()
-                .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
-        );
-        let public_key = cfg
-            .parse_octets(pk_len)
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        if public_key.is_empty()
-            || (kem_id == HPKE_KEM_DHKEM_X25519_HKDF_SHA256 && public_key.len() != 32)
-        {
-            return Err("MALFORMED:Invalid ECH public key length.".into());
-        }
-
-        let suites_len = usize::from(
-            cfg.parse_u16_be()
-                .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
-        );
-        let suites_slice = cfg
-            .parse_octets(suites_len)
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        if suites_slice.is_empty() || !suites_slice.len().is_multiple_of(4) {
-            return Err("MALFORMED:Invalid ECH cipher suites.".into());
-        }
-        let mut cipher_suites = Vec::with_capacity(suites_slice.len() / 4);
-        for chunk in suites_slice.as_chunks::<4>().0 {
-            cipher_suites.push(EchCipherSuiteDto {
-                kdf_id: u16::from_be_bytes([chunk[0], chunk[1]]),
-                aead_id: u16::from_be_bytes([chunk[2], chunk[3]]),
-            });
-        }
-
-        let maximum_name_length = cfg
-            .parse_u8()
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        let name_len = usize::from(
-            cfg.parse_u8()
-                .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
-        );
-        let name_bytes = cfg
-            .parse_octets(name_len)
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        let public_name = validate_ech_public_name(name_bytes)?;
-
-        let ext_len = usize::from(
-            cfg.parse_u16_be()
-                .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
-        );
-        let ext_slice = cfg
-            .parse_octets(ext_len)
-            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
-        let extensions = parse_ech_extensions(ext_slice)?;
-        if cfg.remaining() != 0 {
-            return Err("MALFORMED:Unexpected trailing ECH bytes.".into());
-        }
-
-        configs.push(ParsedEchConfigDto::Known {
-            version: ECH_VERSION_DRAFT_18,
-            known: true,
-            contents: contents_slice.to_vec(),
-            config_id,
-            kem_id,
-            public_key: public_key.to_vec(),
-            cipher_suites,
-            maximum_name_length,
-            public_name,
-            extensions,
-        });
+        configs.push(parse_known_ech_contents(contents_slice)?);
     }
 
     Ok(ParsedEchConfigListDto {
@@ -334,6 +337,126 @@ pub fn parse_ech_config_list_bytes(data: &[u8]) -> Result<ParsedEchConfigListDto
 pub fn parse_ech_config_list_base64(input: &str) -> Result<ParsedEchConfigListDto, String> {
     let bytes = decode_ech_base64(input)?;
     parse_ech_config_list_bytes(&bytes)
+}
+
+pub fn inspect_https_wire_bin(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let summary = inspect_https_wire(bytes)?;
+    let mut out = Vec::with_capacity(
+        14 + summary.ech_configs.len() * 64
+            + summary.alpn.len() * 8
+            + summary.ipv4_hints.len() * 4
+            + summary.ipv6_hints.len() * 16,
+    );
+    out.extend_from_slice(&summary.rcode.to_be_bytes());
+    out.extend_from_slice(&(summary.answer_count as u16).to_be_bytes());
+    out.extend_from_slice(&(summary.service_mode_count as u16).to_be_bytes());
+    out.extend_from_slice(&(summary.ech_configs.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(summary.alpn.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(summary.ipv4_hints.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(summary.ipv6_hints.len() as u16).to_be_bytes());
+    for cfg in &summary.ech_configs {
+        let b = cfg.as_bytes();
+        out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        out.extend_from_slice(b);
+    }
+    for a in &summary.alpn {
+        let b = a.as_bytes();
+        out.push(b.len() as u8);
+        out.extend_from_slice(b);
+    }
+    for v4 in &summary.ipv4_hints {
+        out.extend_from_slice(v4);
+    }
+    for v6 in &summary.ipv6_hints {
+        out.extend_from_slice(v6);
+    }
+    Ok(out)
+}
+
+pub struct FilteredEchResult {
+    pub bytes: Vec<u8>,
+    pub base64: String,
+    pub configs_json: String,
+}
+
+/// Parse an ECHConfigList once, optionally filter `Known` entries by `public_name` (case-insensitive,
+/// optional trailing dot), and reassemble the 2-byte length header + raw entry slices with zero re-validation.
+pub fn filter_ech_config_list_bytes(
+    data: &[u8],
+    public_name_filter: Option<&str>,
+) -> Result<FilteredEchResult, String> {
+    if data.len() > MAX_ECH_CONFIG_LIST_BYTES {
+        return Err("LIMIT:ECHConfigList exceeds its uint16 vector size.".into());
+    }
+    let mut outer = Parser::from_ref(data);
+    let list_len = usize::from(
+        outer
+            .parse_u16_be()
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
+    );
+    let mut list = outer
+        .parse_parser(list_len)
+        .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+    if outer.remaining() != 0 {
+        return Err("MALFORMED:Unexpected trailing ECH bytes.".into());
+    }
+    if list.remaining() == 0 {
+        return Err("MALFORMED:ECHConfigList must not be empty.".into());
+    }
+
+    let target_name = public_name_filter.map(|s| s.trim().trim_end_matches('.'));
+    let mut kept_raw: Vec<u8> = Vec::with_capacity(data.len());
+    kept_raw.extend_from_slice(&[0u8, 0u8]); // placeholder for 2-byte total length
+    let mut kept_configs: Vec<ParsedEchConfigDto> = Vec::new();
+
+    while list.remaining() > 0 {
+        let entry_start = 2 + (list_len - list.remaining());
+        let version = list
+            .parse_u16_be()
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+        let contents_len = usize::from(
+            list.parse_u16_be()
+                .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?,
+        );
+        let contents_slice = list
+            .parse_octets(contents_len)
+            .map_err(|_| "MALFORMED:Truncated ECH protocol field.".to_string())?;
+        let entry_end = 2 + (list_len - list.remaining());
+
+        if version != ECH_VERSION_DRAFT_18 {
+            continue;
+        }
+
+        let parsed = parse_known_ech_contents(contents_slice)?;
+        let matches = match target_name {
+            Some(t) => matches!(&parsed, ParsedEchConfigDto::Known { public_name, .. } if public_name.eq_ignore_ascii_case(t)),
+            None => true,
+        };
+        if !matches {
+            continue;
+        }
+
+        kept_raw.extend_from_slice(&data[entry_start..entry_end]);
+        kept_configs.push(parsed);
+    }
+
+    let body_len = (kept_raw.len() - 2) as u16;
+    kept_raw[0..2].copy_from_slice(&body_len.to_be_bytes());
+    let base64 = STANDARD.encode(&kept_raw);
+    let configs_json = serde_json::to_string(&kept_configs).map_err(|e| e.to_string())?;
+    Ok(FilteredEchResult {
+        bytes: kept_raw,
+        base64,
+        configs_json,
+    })
+}
+
+pub fn filter_ech_config_list_base64(
+    input: &str,
+    public_name_filter: Option<&str>,
+) -> Result<FilteredEchResult, String> {
+    let bytes = decode_ech_base64(input)?;
+    filter_ech_config_list_bytes(&bytes, public_name_filter)
 }
 
 pub fn inspect_https_wire(bytes: &[u8]) -> Result<HttpsWireSummaryDto, String> {
@@ -708,17 +831,15 @@ pub fn rewrite_https_ech_wire(
                             continue;
                         }
                         if (strip_hints || override_alpn) && key == 0 {
-                            let mut kept = Vec::with_capacity(val.len());
-                            for chunk in val.as_chunks::<2>().0 {
-                                let mkey = u16::from_be_bytes(*chunk);
-                                if strip_hints && (mkey == 4 || mkey == 6) {
-                                    continue;
-                                }
-                                if override_alpn && mkey == 2 {
-                                    continue;
-                                }
-                                kept.extend_from_slice(chunk);
+                            let mut remove_keys = Vec::with_capacity(3);
+                            if strip_hints {
+                                remove_keys.push(4u16);
+                                remove_keys.push(6u16);
                             }
+                            if override_alpn {
+                                remove_keys.push(2u16);
+                            }
+                            let kept = crate::svcb::prune_mandatory_bytes(val, &remove_keys);
                             if !kept.is_empty() {
                                 let param =
                                     UnknownSvcParam::new(SvcParamKey::MANDATORY, &kept)
@@ -857,4 +978,59 @@ pub fn rewrite_https_ech_wire(
         status: "injected",
         wire: Some(out),
     })
+}
+
+pub fn encode_ech_base64(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_https_ech_wire_bin(
+    response_wire: &[u8],
+    query_wire: &[u8],
+    ech_bytes: &[u8],
+    alpn_packed: &[u8],
+    strip_cname: bool,
+    strip_hints: bool,
+    override_alpn: bool,
+    ttl: u32,
+) -> Result<Vec<u8>, String> {
+    let mut alpn = Vec::new();
+    let mut p = 0usize;
+    while p < alpn_packed.len() {
+        let n = usize::from(alpn_packed[p]);
+        p += 1;
+        if n == 0 || p + n > alpn_packed.len() {
+            return Err("invalid packed ALPN".into());
+        }
+        let s = core::str::from_utf8(&alpn_packed[p..p + n])
+            .map_err(|_| "ALPN ID must be valid UTF-8")?;
+        alpn.push(s.to_owned());
+        p += n;
+    }
+    let res = rewrite_https_ech_wire(
+        response_wire,
+        query_wire,
+        ech_bytes,
+        &alpn,
+        strip_cname,
+        strip_hints,
+        override_alpn,
+        ttl,
+    )?;
+    let status_code: u8 = match res.status {
+        "injected" => 0,
+        "built" => 1,
+        "unchanged" => 2,
+        "rcode_not_noerror" => 3,
+        _ => 4,
+    };
+    let wire_len = res.wire.as_ref().map_or(0, Vec::len);
+    let mut out = Vec::with_capacity(2 + wire_len);
+    out.push(status_code);
+    out.push(u8::from(res.changed));
+    if let Some(w) = res.wire {
+        out.extend_from_slice(&w);
+    }
+    Ok(out)
 }

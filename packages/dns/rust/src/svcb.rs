@@ -173,6 +173,54 @@ pub fn encode(rtype: u16, svc: &ServiceBinding) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Filter a `mandatory(key 0)` payload, keeping only keys not in `removed_keys`.
+pub fn prune_mandatory_bytes(mandatory_bytes: &[u8], removed_keys: &[u16]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(mandatory_bytes.len());
+    for chunk in mandatory_bytes.as_chunks::<2>().0 {
+        let key = u16::from_be_bytes(*chunk);
+        if !removed_keys.contains(&key) {
+            kept.extend_from_slice(chunk);
+        }
+    }
+    kept
+}
+
+/// Remove a SvcParam key from `params`, automatically pruning it from `mandatory(key 0)`
+/// and removing `key 0` if it becomes empty. Returns `true` if `params` changed.
+pub fn remove_param(params: &mut Vec<Param>, key: u16) -> bool {
+    let before = params.len();
+    params.retain(|p| p.key != key);
+    let mut changed = params.len() != before;
+    if key != 0
+        && changed
+        && let Some(pos) = params.iter().position(|p| p.key == 0)
+    {
+        let pruned = prune_mandatory_bytes(&params[pos].data, &[key]);
+        if pruned.is_empty() {
+            params.remove(pos);
+        } else if pruned != params[pos].data {
+            params[pos].data = pruned;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Set or replace a SvcParam key in `params`, keeping keys sorted in ascending order.
+/// Returns `true` if the value was inserted or changed.
+pub fn set_param(params: &mut Vec<Param>, key: u16, data: Vec<u8>) -> bool {
+    if let Some(existing) = params.iter_mut().find(|p| p.key == key) {
+        if existing.data == data {
+            return false;
+        }
+        existing.data = data;
+        return true;
+    }
+    let idx = params.partition_point(|p| p.key < key);
+    params.insert(idx, Param { key, data });
+    true
+}
+
 pub fn check_ech(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 6 || usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) != bytes.len() - 2 {
         return Err("invalid ECHConfigList length".into());
@@ -192,7 +240,7 @@ pub fn check_ech(bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Fast wire validation without constructing serde_json::Value.
-fn validate_param_wire(key: u16, bytes: &[u8]) -> Result<(), String> {
+pub fn validate_param_wire(key: u16, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > u16::MAX as usize {
         return Err("SvcParam value exceeds 65535 bytes".into());
     }

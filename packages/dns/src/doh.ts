@@ -16,12 +16,16 @@ import {
   parse,
   parseIpBytes,
   query,
+  resolveWireBytes,
   toDnsJson,
   toError,
   typeCode,
   typeName,
+  type DnsPacketView,
 } from './core.js';
+import type { DnsEditor } from './editor.js';
 import type {
+  Bytes,
   DnsJson,
   DnsMessage,
   DnsQuestion,
@@ -247,11 +251,8 @@ function toBodyInit(wire: Uint8Array): BodyInit {
  * Encode DNS wire bytes into canonical unpadded Base64url (RFC 4648 Section 5 / RFC 8484 Section 6)
  * via native Rust `base64` (`URL_SAFE_NO_PAD`).
  */
-export function encodeDnsBase64Url(wire: Uint8Array): string {
-  if (!(wire instanceof Uint8Array)) {
-    throw new TypeError('DNS wire message must be a Uint8Array.');
-  }
-  return getWasm().encodeDnsBase64Url(wire);
+export function encodeDnsBase64Url(wire: Bytes | DnsPacketView | DnsEditor): string {
+  return getWasm().encodeDnsBase64Url(resolveWireBytes(wire));
 }
 
 /**
@@ -289,13 +290,11 @@ export function decodeDnsBase64Url(
  */
 export function createDohRequest(
   url: string | URL,
-  queryWire: Uint8Array,
+  queryWire: Bytes | DnsPacketView | DnsEditor,
   options: CreateDohRequestOptions = {},
 ): Request {
-  if (!(queryWire instanceof Uint8Array)) {
-    throw new TypeError('queryWire must be a Uint8Array.');
-  }
-  if (queryWire.byteLength < MIN_DNS_WIRE_BYTES || queryWire.byteLength > MAX_DNS_WIRE_BYTES) {
+  const wireBytes = resolveWireBytes(queryWire);
+  if (wireBytes.byteLength < MIN_DNS_WIRE_BYTES || wireBytes.byteLength > MAX_DNS_WIRE_BYTES) {
     throw new RangeError('DNS query wire message must be in 12..65535 bytes.');
   }
   const method = options.method ?? 'POST';
@@ -311,13 +310,13 @@ export function createDohRequest(
   if (method === 'GET' || method === 'HEAD') {
     const target = url instanceof URL ? new URL(url.href) : new URL(url);
     headers.delete('Content-Type');
-    target.searchParams.set('dns', encodeDnsBase64Url(queryWire));
+    target.searchParams.set('dns', encodeDnsBase64Url(wireBytes));
     return new Request(target.toString(), { method, headers });
   }
 
   const targetUrl = url instanceof URL ? url.href : url;
   headers.set('Content-Type', DNS_MEDIA_TYPE);
-  return new Request(targetUrl, { method: 'POST', headers, body: toBodyInit(queryWire) });
+  return new Request(targetUrl, { method: 'POST', headers, body: toBodyInit(wireBytes) });
 }
 
 function toAsciiLowerCase(value: string): string {
@@ -1029,12 +1028,10 @@ export async function readDohResponse(
  * Construct an RFC 8484 wire or DNS-JSON `Response` from DNS response wire bytes.
  */
 export function createDohResponse(
-  wire: Uint8Array,
+  wire: Bytes | DnsPacketView | DnsEditor,
   options: CreateDohResponseOptions = {},
 ): Response {
-  if (!(wire instanceof Uint8Array)) {
-    throw new TypeError('DNS wire message must be a Uint8Array.');
-  }
+  const wireBytes = resolveWireBytes(wire);
   const format = options.format ?? 'wire';
   if (format !== 'wire' && format !== 'json') {
     throw new RangeError("DoH response format must be 'wire' or 'json'.");
@@ -1053,7 +1050,7 @@ export function createDohResponse(
   }
 
   if (format === 'json') {
-    const jsonBody = JSON.stringify(toDnsJson(wire));
+    const jsonBody = JSON.stringify(toDnsJson(wireBytes));
     if (options.isHead === true) {
       const byteLength = new TextEncoder().encode(jsonBody).byteLength;
       headers.set('Content-Length', String(byteLength));
@@ -1062,10 +1059,10 @@ export function createDohResponse(
     return new Response(jsonBody, { status, headers });
   }
   if (options.isHead === true) {
-    headers.set('Content-Length', String(wire.byteLength));
+    headers.set('Content-Length', String(wireBytes.byteLength));
     return new Response(null, { status, headers });
   }
-  return new Response(toBodyInit(wire), { status, headers });
+  return new Response(toBodyInit(wireBytes), { status, headers });
 }
 
 /**
@@ -1073,16 +1070,12 @@ export function createDohResponse(
  * RFC 8467 block padder, and RFC 8484 §5.1 + RFC 2308 §5 `cacheTtl` calculator.
  */
 export function sanitizeDohResponseWire(
-  responseWire: Uint8Array,
-  queryWire: Uint8Array,
+  responseWire: Bytes | DnsPacketView | DnsEditor,
+  queryWire: Bytes | DnsPacketView | DnsEditor,
   options?: SanitizeDohResponseOptions,
 ): SanitizedDohResponse {
-  if (!(responseWire instanceof Uint8Array)) {
-    throw new TypeError('responseWire must be a Uint8Array.');
-  }
-  if (!(queryWire instanceof Uint8Array)) {
-    throw new TypeError('queryWire must be a Uint8Array.');
-  }
+  const rawResp = resolveWireBytes(responseWire);
+  const rawQuery = resolveWireBytes(queryWire);
   const rawPad = options?.padBlockSize;
   let padBlock: number | undefined;
   if (rawPad !== undefined && rawPad !== null) {
@@ -1092,7 +1085,7 @@ export function sanitizeDohResponseWire(
     padBlock = rawPad > 0 ? rawPad : undefined;
   }
   try {
-    const res = getWasm().sanitizeDohResponseWire(responseWire, queryWire, padBlock) as {
+    const res = getWasm().sanitizeDohResponseWire(rawResp, rawQuery, padBlock) as {
       wire: Uint8Array;
       rcode: number;
       cacheTtl: number | null | undefined;
@@ -1131,7 +1124,7 @@ function questionsEqual(a: readonly DnsQuestion[], b: readonly DnsQuestion[]): b
 export function finalizeResponse(
   response: DnsMessage,
   originalQuery: DnsMessage,
-  originalWire: Uint8Array,
+  originalWire: Bytes | DnsPacketView | DnsEditor,
   options: FinalizeResponseOptions = {},
 ): Uint8Array {
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;

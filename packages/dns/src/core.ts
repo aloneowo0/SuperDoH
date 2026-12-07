@@ -95,6 +95,8 @@ const SECTIONS: readonly MessageSection[] = ['answers', 'authority', 'additional
 const EMPTY_OPTIONS_JSON = '{}';
 const DEFAULT_RESPONSE_OPTIONS_JSON = '{"strip_message_authentication":true}';
 const EDNS_DO_BIT = 0x8000;
+export const TEXT_DECODER = new TextDecoder();
+export const TEXT_ENCODER = new TextEncoder();
 
 export function integer(value: unknown, max: number, label: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
@@ -128,6 +130,31 @@ export function toBytes(value: Bytes): Uint8Array {
     return Uint8Array.from(value);
   }
   throw new TypeError('expected an ArrayBuffer, byte view or byte array');
+}
+
+export function isPacketView(value: unknown): value is DnsPacketView {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'valid' in value &&
+    'bytes' in value &&
+    (value as DnsPacketView).bytes instanceof Uint8Array
+  );
+}
+
+export function isDnsEditor(value: unknown): value is DnsEditor {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as DnsEditor).toWire === 'function' &&
+    typeof (value as DnsEditor).dispose === 'function'
+  );
+}
+
+export function resolveWireBytes(value: Bytes | DnsPacketView | DnsEditor): Uint8Array {
+  if (isPacketView(value)) return value.bytes;
+  if (isDnsEditor(value)) return value.toWire();
+  return toBytes(value);
 }
 
 export function toError(error: unknown): Error {
@@ -422,8 +449,8 @@ export function createMessage(options: Partial<DnsMessage> = {}): DnsMessage {
 }
 
 /** Parse a DNS wire-format message into a structured `ParsedMessage`. */
-export function parse(wire: Bytes, options?: ParseOptions): ParsedMessage {
-  const raw = toBytes(wire);
+export function parse(wire: Bytes | DnsPacketView | DnsEditor, options?: ParseOptions): ParsedMessage {
+  const raw = resolveWireBytes(wire);
   const includeDisplay = options?.includeDisplay === true;
   let jsonStr: string;
   try {
@@ -450,13 +477,13 @@ function encodeMessageInternal(msg: DnsMessage, options?: EncodeOptions): Uint8A
  */
 export function encodeResponseMessage(
   msg: DnsMessage,
-  queryWire: Bytes,
+  queryWire: Bytes | DnsPacketView | DnsEditor,
   maxBytes: number = 65535,
   options?: EncodeOptions,
 ): Uint8Array | null {
   u32(maxBytes, 'maximum response bytes');
   const input = serializeMessage(msg);
-  const original = toBytes(queryWire);
+  const original = resolveWireBytes(queryWire);
   const encodedOptions = serializeEncodeOptions(options, true);
   try {
     return getWasm().encodeResponseJson(input, original, maxBytes, encodedOptions);
@@ -500,8 +527,8 @@ export function encodeRdata(rtype: number | string, value: Rdata): Uint8Array {
 }
 
 /** Convert a DNS wire message directly into Google/Cloudflare DNS-JSON format. */
-export function toDnsJson(wire: Bytes): DnsJson {
-  const raw = toBytes(wire);
+export function toDnsJson(wire: Bytes | DnsPacketView | DnsEditor): DnsJson {
+  const raw = resolveWireBytes(wire);
   try {
     return JSON.parse(getWasm().toDnsJson(raw)) as DnsJson;
   } catch (error) {
@@ -523,78 +550,177 @@ export function isPublicIp(ipStr: string): boolean {
   return getWasm().isPublicIp(ipStr);
 }
 
-export function extractIps(wire: Bytes, rtype?: number | string): ExtractedIp[] {
-  const raw = toBytes(wire);
+export function extractIps(
+  wire: Bytes | DnsPacketView | DnsEditor,
+  rtype?: number | string,
+): ExtractedIp[] {
+  const raw = resolveWireBytes(wire);
   const resolved = rtype === undefined ? undefined : resolveRtype(rtype);
+  let bin: Uint8Array;
   try {
-    const output =
+    bin =
       resolved === undefined
-        ? getWasm().extractIpsJson(raw)
-        : getWasm().extractIpsJson(raw, resolved);
-    return JSON.parse(output) as ExtractedIp[];
+        ? getWasm().extractIpsBin(raw)
+        : getWasm().extractIpsBin(raw, resolved);
   } catch (error) {
     throw toError(error);
   }
+  const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const count = view.getUint16(0);
+  const out = new Array<ExtractedIp>(count);
+  let pos = 2;
+  for (let i = 0; i < count; i++) {
+    const recType = bin[pos]!;
+    pos += 1;
+    const ttl = view.getUint32(pos);
+    pos += 4;
+    const ipLen = recType === 1 ? 4 : 16;
+    const ipBytes = bin.slice(pos, pos + ipLen);
+    pos += ipLen;
+    const nameLen = view.getUint16(pos);
+    pos += 2;
+    const name = TEXT_DECODER.decode(bin.subarray(pos, pos + nameLen));
+    pos += nameLen;
+    const addrLen = bin[pos]!;
+    pos += 1;
+    const address = TEXT_DECODER.decode(bin.subarray(pos, pos + addrLen));
+    pos += addrLen;
+    out[i] = { name, rtype: recType, address, bytes: ipBytes, ttl };
+  }
+  return out;
 }
 
-interface RawValidationDto {
-  valid: true;
-  id: number;
-  is_response: boolean;
-  rcode: number;
-  question_count: number;
-  answer_count: number;
-}
+export function validateWire(
+  wire: Bytes | DnsPacketView | DnsEditor,
+  expectedQuery?: Bytes | DnsPacketView | DnsEditor,
+): Validation {
+  const raw = resolveWireBytes(wire);
+  const expectedRaw = expectedQuery === undefined ? undefined : resolveWireBytes(expectedQuery);
+  let bin: Uint8Array;
+  try {
+    bin =
+      expectedRaw === undefined
+        ? getWasm().inspectWireBin(raw)
+        : getWasm().inspectWireBin(raw, expectedRaw);
+  } catch (error) {
+    throw toError(error);
+  }
+  const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const id = view.getUint16(0);
+  const flags = view.getUint16(2);
+  const rcode = view.getUint16(4);
+  const qdcount = view.getUint16(6);
+  const ancount = view.getUint16(8);
+  const nscount = view.getUint16(10);
+  const arcount = view.getUint16(12);
+  const presence = bin[14]!;
+  const hasQuestion = (presence & 1) !== 0;
+  const hasEdns = (presence & 2) !== 0;
+  const ednsDnssecOk = (presence & 4) !== 0;
+  const hasClientEcs = (presence & 8) !== 0;
+  const hasMinAnswerTtl = (presence & 16) !== 0;
+  const ednsVersion = hasEdns ? bin[15]! : null;
+  const ednsUdpPayload = hasEdns ? view.getUint16(16) : null;
+  const minAnswerTtl = hasMinAnswerTtl ? view.getUint32(18) : null;
+  const qtype = hasQuestion ? view.getUint16(22) : null;
+  const qclass = hasQuestion ? view.getUint16(24) : null;
+  const qnameLen = view.getUint16(26);
+  let pos = 28;
+  const qname = hasQuestion ? TEXT_DECODER.decode(bin.subarray(pos, pos + qnameLen)) : null;
+  pos += qnameLen;
 
-function mapValidationDto(dto: RawValidationDto): Validation {
+  let clientEcs: DecodedEcs | null = null;
+  if (hasClientEcs) {
+    const sourcePrefix = bin[pos]!;
+    const scopePrefix = bin[pos + 1]!;
+    const addrLen = bin[pos + 2]!;
+    pos += 3;
+    const address = TEXT_DECODER.decode(bin.subarray(pos, pos + addrLen));
+    clientEcs = { address, sourcePrefix, scopePrefix };
+  }
+
   return {
     valid: true,
-    id: dto.id,
-    isResponse: dto.is_response,
-    rcode: dto.rcode,
-    questionCount: dto.question_count,
-    answerCount: dto.answer_count,
+    id,
+    flags,
+    opcode: (flags >>> 11) & 15,
+    isResponse: (flags & FLAGS.QR) !== 0,
+    truncated: (flags & FLAGS.TC) !== 0,
+    rcode,
+    questionCount: qdcount,
+    answerCount: ancount,
+    qdcount,
+    ancount,
+    nscount,
+    arcount,
+    qname,
+    qtype,
+    qclass,
+    hasEdns,
+    ednsVersion,
+    ednsUdpPayload,
+    ednsDnssecOk,
+    clientEcs,
+    minAnswerTtl,
   };
 }
 
-export function validateWire(wire: Bytes, expectedQuery?: Bytes): Validation {
-  const raw = toBytes(wire);
+export function inspectHttpsWireInternal(
+  responseWire: Bytes | DnsPacketView | DnsEditor,
+): HttpsSummary {
+  const raw = resolveWireBytes(responseWire);
+  let bin: Uint8Array;
   try {
-    const jsonStr =
-      expectedQuery === undefined
-        ? getWasm().validateMessageJson(raw)
-        : getWasm().matchResponseJson(raw, toBytes(expectedQuery));
-    return mapValidationDto(JSON.parse(jsonStr) as RawValidationDto);
+    bin = getWasm().inspectHttpsWireBin(raw);
   } catch (error) {
     throw toError(error);
   }
-}
+  const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const rcode = view.getUint16(0);
+  const answerCount = view.getUint16(2);
+  const serviceModeCount = view.getUint16(4);
+  const echCount = view.getUint16(6);
+  const alpnCount = view.getUint16(8);
+  const v4Count = view.getUint16(10);
+  const v6Count = view.getUint16(12);
+  let pos = 14;
 
-export function inspectHttpsWireInternal(responseWire: Bytes): HttpsSummary {
-  const raw = toBytes(responseWire);
-  let jsonStr: string;
-  try {
-    jsonStr = getWasm().inspectHttpsWireJson(raw);
-  } catch (error) {
-    throw toError(error);
+  const echConfigs = new Array<string>(echCount);
+  for (let i = 0; i < echCount; i++) {
+    const len = view.getUint16(pos);
+    pos += 2;
+    echConfigs[i] = TEXT_DECODER.decode(bin.subarray(pos, pos + len));
+    pos += len;
   }
-  const dto = JSON.parse(jsonStr) as {
-    rcode: number;
-    answerCount: number;
-    serviceModeCount: number;
-    echConfigs: string[];
-    alpn: string[];
-    ipv4Hints: number[][];
-    ipv6Hints: number[][];
-  };
+
+  const alpn = new Array<string>(alpnCount);
+  for (let i = 0; i < alpnCount; i++) {
+    const len = bin[pos]!;
+    pos += 1;
+    alpn[i] = TEXT_DECODER.decode(bin.subarray(pos, pos + len));
+    pos += len;
+  }
+
+  const ipv4Hints = new Array<Uint8Array>(v4Count);
+  for (let i = 0; i < v4Count; i++) {
+    ipv4Hints[i] = bin.slice(pos, pos + 4);
+    pos += 4;
+  }
+
+  const ipv6Hints = new Array<Uint8Array>(v6Count);
+  for (let i = 0; i < v6Count; i++) {
+    ipv6Hints[i] = bin.slice(pos, pos + 16);
+    pos += 16;
+  }
+
   return {
-    rcode: dto.rcode,
-    answerCount: dto.answerCount,
-    serviceModeCount: dto.serviceModeCount,
-    echConfigs: dto.echConfigs,
-    alpn: dto.alpn,
-    ipv4Hints: dto.ipv4Hints.map((b) => Uint8Array.from(b)),
-    ipv6Hints: dto.ipv6Hints.map((b) => Uint8Array.from(b)),
+    rcode,
+    answerCount,
+    serviceModeCount,
+    echConfigs,
+    alpn,
+    ipv4Hints,
+    ipv6Hints,
   };
 }
 
@@ -639,8 +765,11 @@ export function registerEditorFactory(
  * Validate a DNS wire packet (and optionally verify it matches `expectedQuery` ID/opcode/questions)
  * in a single zero-AST WASM scan, returning a rich `DnsPacketView`.
  */
-export function inspect(wire: Bytes, expectedQuery?: Bytes): DnsPacketView {
-  const bytes = toBytes(wire);
+export function inspect(
+  wire: Bytes | DnsPacketView | DnsEditor,
+  expectedQuery?: Bytes | DnsPacketView | DnsEditor,
+): DnsPacketView {
+  const bytes = resolveWireBytes(wire);
   const summary = validateWire(bytes, expectedQuery);
   let cachedIps: ExtractedIp[] | undefined;
   let cachedHttps: HttpsSummary | undefined;
@@ -663,11 +792,27 @@ export function inspect(wire: Bytes, expectedQuery?: Bytes): DnsPacketView {
     bytes,
     valid: true,
     id: summary.id,
+    flags: summary.flags,
+    opcode: summary.opcode,
     ok: summary.rcode === 0,
     isResponse: summary.isResponse,
+    truncated: summary.truncated,
     rcode: summary.rcode,
     questionCount: summary.questionCount,
     answerCount: summary.answerCount,
+    qdcount: summary.qdcount,
+    ancount: summary.ancount,
+    nscount: summary.nscount,
+    arcount: summary.arcount,
+    qname: summary.qname,
+    qtype: summary.qtype,
+    qclass: summary.qclass,
+    hasEdns: summary.hasEdns,
+    ednsVersion: summary.ednsVersion,
+    ednsUdpPayload: summary.ednsUdpPayload,
+    ednsDnssecOk: summary.ednsDnssecOk,
+    clientEcs: summary.clientEcs,
+    minAnswerTtl: summary.minAnswerTtl,
     get ips() {
       return getIps();
     },
@@ -995,17 +1140,21 @@ export function setRcode<T extends DnsMessage>(
 
 /**
  * Unified RFC 8467 EDNS(0) block padding:
- * - Given `Bytes`, runs single-pass `wire -> wire` WASM padding and returns padded `Uint8Array`.
+ * - Given `Bytes | DnsPacketView | DnsEditor`, runs single-pass `wire -> wire` WASM padding and returns padded `Uint8Array`.
  * - Given `DnsMessage`, mutates `message` OPT padding in-place and returns `message`.
  */
-export function pad(wire: Bytes, blockSize?: number, udpPayloadSize?: number): Uint8Array;
+export function pad(
+  wire: Bytes | DnsPacketView | DnsEditor,
+  blockSize?: number,
+  udpPayloadSize?: number,
+): Uint8Array;
 export function pad<T extends DnsMessage>(
   message: T,
   blockSize?: number,
   udpPayloadSize?: number,
 ): T;
 export function pad(
-  input: Bytes | DnsMessage,
+  input: Bytes | DnsMessage | DnsPacketView | DnsEditor,
   blockSize?: number,
   udpPayloadSize?: number,
 ): Uint8Array | DnsMessage {
@@ -1018,7 +1167,7 @@ export function pad(
     udpPayloadSize === undefined ? undefined : u16(udpPayloadSize, 'udpPayloadSize');
 
   if (!isDnsMessage(input)) {
-    const raw = toBytes(input);
+    const raw = resolveWireBytes(input);
     try {
       return getWasm().padMessageWire(raw, blockSize, validatedPayload);
     } catch (error) {
@@ -1182,8 +1331,11 @@ export const svcb = Object.freeze({
  * Ensures EDNS(0) (`udpPayloadSize` default `4096`, `DO` bit default `true`), injects masked
  * public ECS when `clientIp` is globally routable, and optionally prefixes the 2-byte TCP length header.
  */
-export function prepareQuery(queryWire: Bytes, options: PrepareQueryOptions = {}): Uint8Array {
-  const raw = toBytes(queryWire);
+export function prepareQuery(
+  queryWire: Bytes | DnsPacketView | DnsEditor,
+  options: PrepareQueryOptions = {},
+): Uint8Array {
+  const raw = resolveWireBytes(queryWire);
   const ipv4Prefix = integer(options.ipv4Prefix ?? 24, 32, 'ipv4Prefix');
   const ipv6Prefix = integer(options.ipv6Prefix ?? 56, 128, 'ipv6Prefix');
   const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
@@ -1216,55 +1368,70 @@ function buildQueryInternal(
   const flags = u16(options.flags ?? FLAGS.RD, 'flags');
   const qclass = u16(options.class ?? 1, 'class');
 
-  let wire: Uint8Array;
+  const hasPad = options.pad === true || typeof options.pad === 'number';
+  const hasEdns =
+    Boolean(options.edns) ||
+    options.clientIp !== undefined ||
+    options.ecs !== undefined ||
+    hasPad;
+  if (!hasEdns && !options.tcp) {
+    try {
+      return getWasm().buildQuery(name, resolvedType, id, flags, qclass);
+    } catch (error) {
+      throw toError(error);
+    }
+  }
+
+  const ipv4Prefix = integer(options.ipv4Prefix ?? 24, 32, 'ipv4Prefix');
+  const ipv6Prefix = integer(options.ipv6Prefix ?? 56, 128, 'ipv6Prefix');
+  const ednsCfg =
+    typeof options.edns === 'object' && options.edns !== null ? options.edns : undefined;
+  const udpPayloadSize = u16(ednsCfg?.udpPayloadSize ?? 4096, 'udpPayloadSize');
+  const dnssecOk = ednsCfg?.dnssecOk ?? true;
+  const includeEdns = Boolean(options.edns) || hasPad;
+  const clientIp = typeof options.clientIp === 'string' ? options.clientIp : undefined;
+
+  let ecsAddr: string | undefined;
+  let ecsSrcPrefix = 0;
+  let ecsScopePrefix = 0;
+  if (options.ecs !== undefined) {
+    ecsAddr = options.ecs.address;
+    ecsSrcPrefix = integer(options.ecs.sourcePrefix, 128, 'ecs.sourcePrefix');
+    ecsScopePrefix = integer(options.ecs.scopePrefix ?? 0, 128, 'ecs.scopePrefix');
+  }
+
+  let padBlockSize: number | undefined;
+  if (options.pad === true) {
+    padBlockSize = 128;
+  } else if (typeof options.pad === 'number') {
+    if (!Number.isInteger(options.pad) || options.pad < 1 || options.pad > 65535) {
+      throw new RangeError('pad block size must be an integer in 1..65535');
+    }
+    padBlockSize = options.pad;
+  }
+
   try {
-    wire = getWasm().buildQuery(name, resolvedType, id, flags, qclass);
+    return getWasm().buildQueryWithOptionsWire(
+      name,
+      resolvedType,
+      id,
+      flags,
+      qclass,
+      includeEdns,
+      udpPayloadSize,
+      dnssecOk,
+      clientIp,
+      ipv4Prefix,
+      ipv6Prefix,
+      ecsAddr,
+      ecsSrcPrefix,
+      ecsScopePrefix,
+      padBlockSize,
+      options.tcp === true,
+    );
   } catch (error) {
     throw toError(error);
   }
-
-  const hasEdns = Boolean(options.edns) || options.clientIp !== undefined || options.ecs !== undefined;
-  if (!hasEdns && options.pad === undefined && !options.tcp) {
-    return wire;
-  }
-
-  const ednsCfg = typeof options.edns === 'object' && options.edns !== null ? options.edns : undefined;
-  const udpPayloadSize = ednsCfg?.udpPayloadSize ?? 4096;
-  const dnssecOk = ednsCfg?.dnssecOk ?? true;
-
-  if (options.ecs === undefined && options.pad === undefined) {
-    return prepareQuery(wire, {
-      clientIp: options.clientIp,
-      ipv4Prefix: options.ipv4Prefix,
-      ipv6Prefix: options.ipv6Prefix,
-      udpPayloadSize,
-      dnssecOk,
-      tcp: options.tcp,
-    });
-  }
-
-  const msg = parse(wire);
-  setEdns(msg, { udpPayloadSize, dnssecOk });
-  if (options.ecs !== undefined) {
-    setEcs(msg, options.ecs);
-  } else if (typeof options.clientIp === 'string' && isPublicIp(options.clientIp)) {
-    const isV6 = options.clientIp.includes(':');
-    setEcs(msg, {
-      address: options.clientIp.trim(),
-      sourcePrefix: isV6 ? (options.ipv6Prefix ?? 56) : (options.ipv4Prefix ?? 24),
-    });
-  }
-  const padBlockSize =
-    options.pad === true ? 128 : typeof options.pad === 'number' ? options.pad : undefined;
-  const encoded = encodeMessageInternal(msg, {
-    ...(padBlockSize !== undefined ? { padBlockSize, padUdpPayloadSize: udpPayloadSize } : {}),
-  });
-  if (!options.tcp) return encoded;
-  const framed = new Uint8Array(encoded.byteLength + 2);
-  framed[0] = (encoded.byteLength >>> 8) & 0xff;
-  framed[1] = encoded.byteLength & 0xff;
-  framed.set(encoded, 2);
-  return framed;
 }
 
 /**
@@ -1279,11 +1446,13 @@ export const query: {
 });
 
 function buildIpReply(
-  queryInput: Bytes | DnsMessage,
+  queryInput: Bytes | DnsMessage | DnsPacketView | DnsEditor,
   ips: readonly (string | Bytes)[],
   options: { rtype?: number | string | undefined; ttl?: number | undefined; rcode?: number | undefined } = {},
 ): Uint8Array {
-  const rawQuery = isDnsMessage(queryInput) ? encodeMessageInternal(queryInput) : toBytes(queryInput);
+  const rawQuery = isDnsMessage(queryInput)
+    ? encodeMessageInternal(queryInput)
+    : resolveWireBytes(queryInput);
   const ttl = u32(options.ttl ?? 60, 'ttl');
   const rcode = integer(options.rcode ?? 0, 4095, 'rcode');
 
@@ -1327,11 +1496,13 @@ function buildIpReply(
 }
 
 function buildErrorReply(
-  queryInput: Bytes | DnsMessage,
+  queryInput: Bytes | DnsMessage | DnsPacketView | DnsEditor,
   rcode: number,
   options: ErrorReplyOptions = {},
 ): Uint8Array {
-  const raw = isDnsMessage(queryInput) ? encodeMessageInternal(queryInput) : toBytes(queryInput);
+  const raw = isDnsMessage(queryInput)
+    ? encodeMessageInternal(queryInput)
+    : resolveWireBytes(queryInput);
   const validatedRcode = integer(rcode, 4095, 'rcode');
   const edeCode = options.edeCode === undefined ? undefined : u16(options.edeCode, 'edeCode');
   const udpPayloadSize = u16(options.udpPayloadSize ?? 4096, 'udpPayloadSize');
@@ -1361,7 +1532,7 @@ function isDnsRecordItem(value: unknown): value is DnsRecord {
 }
 
 function replyInternal(
-  queryInput: Bytes | DnsMessage,
+  queryInput: Bytes | DnsMessage | DnsPacketView | DnsEditor,
   answersOrIps?: readonly (DnsRecord | string | Bytes)[],
   options: ReplyOptions = {},
 ): Uint8Array {
@@ -1386,7 +1557,7 @@ function replyInternal(
     });
   }
 
-  const q = isDnsMessage(queryInput) ? queryInput : parse(queryInput);
+  const q = isDnsMessage(queryInput) ? queryInput : parse(resolveWireBytes(queryInput));
   const raBit = options.ra === false ? 0 : FLAGS.RA;
   const defaultFlags = (q.flags & 0x7910) | FLAGS.QR | raBit;
   const ownerName = q.questions[0]?.name ?? '.';
@@ -1465,23 +1636,33 @@ function replyInternal(
  */
 export const reply: {
   (
-    query: Bytes | DnsMessage,
+    query: Bytes | DnsMessage | DnsPacketView | DnsEditor,
     answersOrIps?: readonly (DnsRecord | string | Bytes)[],
     options?: ReplyOptions,
   ): Uint8Array;
   readonly ips: typeof buildIpReply;
-  readonly nodata: (query: Bytes | DnsMessage, options?: { ttl?: number | undefined }) => Uint8Array;
-  readonly nxdomain: (query: Bytes | DnsMessage) => Uint8Array;
-  readonly servfail: (query: Bytes | DnsMessage, options?: ErrorReplyOptions) => Uint8Array;
+  readonly nodata: (
+    query: Bytes | DnsMessage | DnsPacketView | DnsEditor,
+    options?: { ttl?: number | undefined },
+  ) => Uint8Array;
+  readonly nxdomain: (query: Bytes | DnsMessage | DnsPacketView | DnsEditor) => Uint8Array;
+  readonly servfail: (
+    query: Bytes | DnsMessage | DnsPacketView | DnsEditor,
+    options?: ErrorReplyOptions,
+  ) => Uint8Array;
   readonly error: typeof buildErrorReply;
 } = Object.assign(replyInternal, {
   ips: buildIpReply,
-  nodata: (queryInput: Bytes | DnsMessage, options?: { ttl?: number | undefined }) =>
-    buildIpReply(queryInput, [], { rtype: TYPES.A, ttl: options?.ttl ?? 60, rcode: 0 }),
-  nxdomain: (queryInput: Bytes | DnsMessage) =>
+  nodata: (
+    queryInput: Bytes | DnsMessage | DnsPacketView | DnsEditor,
+    options?: { ttl?: number | undefined },
+  ) => buildIpReply(queryInput, [], { rtype: TYPES.A, ttl: options?.ttl ?? 60, rcode: 0 }),
+  nxdomain: (queryInput: Bytes | DnsMessage | DnsPacketView | DnsEditor) =>
     buildIpReply(queryInput, [], { rtype: TYPES.A, ttl: 60, rcode: 3 }),
-  servfail: (queryInput: Bytes | DnsMessage, options?: ErrorReplyOptions) =>
-    buildErrorReply(queryInput, 2, options),
+  servfail: (
+    queryInput: Bytes | DnsMessage | DnsPacketView | DnsEditor,
+    options?: ErrorReplyOptions,
+  ) => buildErrorReply(queryInput, 2, options),
   error: buildErrorReply,
 });
 

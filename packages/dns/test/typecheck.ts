@@ -42,11 +42,13 @@ import {
   applyHttpsEch,
   ech,
   extractHttpsEch,
+  filterEchConfigList,
   getHttpsEch,
   inspectHttps,
   parseEchConfigList,
   rewriteHttpsEch,
   setHttpsEch,
+  type FilteredEchConfigList,
   type ParsedEchConfigList,
 } from '@superdoh/dns/ech';
 import init, { initSync, isInitialized } from '@superdoh/dns/init';
@@ -135,6 +137,8 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
   void EDNS_OPTIONS.PADDING;
 
   const echList: ParsedEchConfigList = parseEchConfigList(new Uint8Array(0));
+  const filteredEch: FilteredEchConfigList = filterEchConfigList(echList.bytes, 'example.com');
+  void filteredEch;
   void ECH_VERSION_DRAFT_18;
   setHttpsEch(httpsRec, echList.base64);
   const echStr: string | undefined = getHttpsEch(httpsRec);
@@ -206,6 +210,10 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
   void frames;
 
   const ips = ip.extract(finalWire, TYPES.A);
+  const firstIpTtl: number | undefined = ips[0]?.ttl;
+  const firstIpBytes: Uint8Array | undefined = ips[0]?.bytes;
+  void firstIpTtl;
+  void firstIpBytes;
   const isPub: boolean = ip.isPublic('8.8.8.8');
   const dnsJson = toDnsJson(finalWire);
   void ips;
@@ -213,6 +221,39 @@ async function verifyTypes(request: Request, wasmBytes: Uint8Array): Promise<Res
   void dnsJson;
   void DohHttpError;
   void EchConfigError;
+
+  void view.qname;
+  void view.qtype;
+  void view.qclass;
+  void view.qdcount;
+  void view.ancount;
+  void view.nscount;
+  void view.arcount;
+  void view.hasEdns;
+  void view.ednsVersion;
+  void view.ednsUdpPayload;
+  void view.ednsDnssecOk;
+  void view.clientEcs;
+  void view.minAnswerTtl;
+
+  const fastEditor = edit(finalWire)
+    .id(0x1234)
+    .alignToQuery(parsedReq.wire)
+    .clampTtl(60, 300)
+    .flattenHttps('example.com')
+    .httpsHints({ ipv4: ['1.1.1.1'], ipv6: null });
+  const multiWire1: Uint8Array = fastEditor.toWire();
+  const multiWire2: Uint8Array = fastEditor.a('example.com', '1.0.0.1', 60).toWire();
+  void multiWire1;
+  void multiWire2;
+  fastEditor.dispose();
+
+  const replyFromView: Uint8Array = reply.ips(view, ['1.1.1.1']);
+  const padFromView: Uint8Array = pad(view, 468);
+  const inspectFromView = inspectHttps(view);
+  void replyFromView;
+  void padFromView;
+  void inspectFromView;
 
   const served: Response = await serveDoh(
     request,

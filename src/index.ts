@@ -85,7 +85,6 @@ export function createWorkerHandler(
         if (clientReq !== null) {
           const clientCountry = extractClientCountry(request);
           const sfWire = buildServfailWire(
-            clientReq.query,
             clientReq.wire,
             0,
             '',

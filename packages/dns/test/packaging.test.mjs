@@ -48,7 +48,7 @@ const CONSUMER_APP_SOURCE = `
 import { TYPES, FLAGS, query, inspect, reply, edit, parse, rr, ip, toDnsJson, sanitizeDohResponseWire } from '@superdoh/dns';
 import { createDohRequest, parseDohRequest, createDohResponse, finalizeResponse, serveDoh } from '@superdoh/dns/doh';
 import { frameTcpMessage, unframeTcpMessage, createTcpFramer } from '@superdoh/dns/tcp';
-import { parseEchConfigList, applyHttpsEch, getHttpsEch, inspectHttps, rewriteHttpsEch } from '@superdoh/dns/ech';
+import { parseEchConfigList, filterEchConfigList, applyHttpsEch, getHttpsEch, inspectHttps, rewriteHttpsEch } from '@superdoh/dns/ech';
 import init, { isInitialized } from '@superdoh/dns/init';
 
 export { init, isInitialized };
@@ -87,6 +87,7 @@ export async function runSmoke() {
   void parse(paddedWire);
   void unframeTcpMessage(framed);
   void parseEchConfigList;
+  void filterEchConfigList;
   void applyHttpsEch;
   void getHttpsEch;
   void inspectHttps;

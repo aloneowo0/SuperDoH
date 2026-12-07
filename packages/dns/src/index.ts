@@ -1,6 +1,6 @@
 export type * from './types.js';
 export type { DnsPacketView } from './core.js';
-export type { MutateResult } from './editor.js';
+export type { HttpsHintsInput, MutateResult } from './editor.js';
 export type {
   ApplyHttpsEchOptions,
   ApplyHttpsEchResult,
@@ -8,6 +8,7 @@ export type {
   EchConfigErrorCode,
   EchExtension,
   ExtractHttpsEchOptions,
+  FilteredEchConfigList,
   HttpsWireSummary,
   KnownEchConfig,
   ParsedEchConfig,

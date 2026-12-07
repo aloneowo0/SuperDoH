@@ -24,11 +24,11 @@ const TRIALS = 3;
 // Prepare real DNS fixtures
 const cfHttpsWire = new Uint8Array(Buffer.from(realCaptures['cloudflare-ech.com:65'], 'base64'));
 const cfAWire = new Uint8Array(Buffer.from(realCaptures['cf.090227.xyz:1'], 'base64'));
-const cfHttpsParsed = dns.parseMessage(cfHttpsWire);
-const cfHttpsQueryMatched = dns.buildQuery('cloudflare-ech.com', 65, cfHttpsParsed.id);
-const cfEchB64 = dns.getSvcParam(cfHttpsParsed.answers.find((r) => r.rtype === 65), 5);
+const cfHttpsParsed = dns.parse(cfHttpsWire);
+const cfHttpsQueryMatched = dns.query('cloudflare-ech.com', 65, { id: cfHttpsParsed.id });
+const cfEchB64 = dns.svcb.getParam(cfHttpsParsed.answers.find((r) => r.rtype === 65), 5);
 assert.equal(typeof cfEchB64, 'string');
-assert.equal(dns.matchResponse(cfHttpsWire, cfHttpsQueryMatched).valid, true);
+assert.equal(dns.inspect(cfHttpsWire, cfHttpsQueryMatched).valid, true);
 
 // Build a realistic ~7.7 KB multi-record DNSSEC response (58 RRs: A, AAAA, TXT, HTTPS w/ ECH, RRSIG, OPT)
 function makeRrsig(typeCovered, owner = 'large.example.com') {
@@ -99,15 +99,15 @@ function buildLargeDnssecWire() {
       ttl: 300,
       rdata: { Https: { priority: i + 1, target: `edge${i}.example.com`, params: [] } },
     };
-    dns.setSvcParam(rec, 1, ['h3', 'h2']);
-    dns.setSvcParam(rec, 4, [`198.51.100.${100 + i}`, `198.51.100.${110 + i}`]);
-    dns.setSvcParam(rec, 5, cfEchB64);
-    dns.setSvcParam(rec, 6, [`2001:db8::100${i}`]);
+    dns.svcb.setParam(rec, 1, ['h3', 'h2']);
+    dns.svcb.setParam(rec, 4, [`198.51.100.${100 + i}`, `198.51.100.${110 + i}`]);
+    dns.svcb.setParam(rec, 5, cfEchB64);
+    dns.svcb.setParam(rec, 6, [`2001:db8::100${i}`]);
     answers.push(rec);
   }
   answers.push(makeRrsig('HTTPS'), makeRrsig('HTTPS'));
 
-  const msg = dns.createMessage({
+  const msg = dns.rr.createMessage({
     id: 0x7777,
     flags: 0x81a0, // QR | RD | RA | AD
     questions: [{ name: 'large.example.com', rtype: 255, class: 1 }],
@@ -115,13 +115,17 @@ function buildLargeDnssecWire() {
     authority: [makeRrsig('NS', 'example.com')],
     additional: [],
   });
-  dns.setEdns(msg, { udp_payload_size: 16384, flags: 0x8000 });
-  return dns.encodeMessage(msg);
+  dns.edns.set(msg, { udpPayloadSize: 16384, flags: 0x8000 });
+  return dns.encode(msg);
 }
 
 const largeWire = buildLargeDnssecWire();
-const largeParsed = dns.parseMessage(largeWire);
-assert.equal(dns.editMessage(cfHttpsWire).pad(468).toWire().byteLength % 468, 0);
+const largeParsed = dns.parse(largeWire);
+{
+  const ed = dns.edit(cfHttpsWire).pad(468);
+  assert.equal(ed.bytes().byteLength % 468, 0);
+  ed.dispose();
+}
 
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
@@ -150,37 +154,50 @@ console.log(`Large DNSSEC fixture: ${largeWire.byteLength.toLocaleString('en-US'
 // 2. Node.js V8 benchmark
 const benchOps = [
   {
-    name: 'buildQuery',
+    name: 'query()',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.buildQuery('cloudflare-ech.com', 65, 0x1234).byteLength,
+    fn: () => dns.query('cloudflare-ech.com', 65, { id: 0x1234 }).byteLength,
   },
   {
-    name: 'parseMessage (default)',
+    name: 'parse (default)',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.parseMessage(cfHttpsWire).answers.length,
+    fn: () => dns.parse(cfHttpsWire).answers.length,
   },
   {
-    name: 'parseMessage (includeDisplay)',
+    name: 'parse (includeDisplay)',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.parseMessage(cfHttpsWire, { includeDisplay: true }).answers.length,
+    fn: () => dns.parse(cfHttpsWire, { includeDisplay: true }).answers.length,
   },
   {
-    name: 'encodeMessage',
+    name: 'encode',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.encodeMessage(cfHttpsParsed).byteLength,
+    fn: () => dns.encode(cfHttpsParsed).byteLength,
   },
   {
     name: 'parse + edit A + encode',
     iterations: ITERATIONS,
     warmup: WARMUP,
     fn: () => {
-      const m = dns.parseMessage(cfAWire);
+      const m = dns.parse(cfAWire);
       m.answers.find((r) => r.rtype === 1).rdata.A.addr = '203.0.113.10';
-      return dns.encodeMessage(m).byteLength;
+      return dns.encode(m).byteLength;
+    },
+  },
+  {
+    name: 'edit(A) zero-JSON + dispose',
+    iterations: ITERATIONS,
+    warmup: WARMUP,
+    fn: () => {
+      const ed = dns.edit(cfAWire);
+      try {
+        return ed.remove({ section: 'answers', rtype: 1 }).a('cf.090227.xyz', '203.0.113.10', 60).bytes().byteLength;
+      } finally {
+        ed.dispose();
+      }
     },
   },
   {
@@ -188,30 +205,55 @@ const benchOps = [
     iterations: ITERATIONS,
     warmup: WARMUP,
     fn: () => {
-      const m = dns.parseMessage(cfHttpsWire);
+      const m = dns.parse(cfHttpsWire);
       const h = m.answers.find((r) => r.rtype === 65);
-      dns.setSvcParam(h, 4, ['203.0.113.10']);
-      dns.setSvcParam(h, 5, cfEchB64);
-      return dns.encodeMessage(m).byteLength;
+      dns.svcb.setParam(h, 4, ['203.0.113.10']);
+      dns.svcb.setParam(h, 5, cfEchB64);
+      return dns.encode(m).byteLength;
     },
   },
   {
-    name: 'editMessage.pad(468).toWire()',
+    name: 'edit(HTTPS/ECH) zero-JSON',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.editMessage(cfHttpsWire).pad(468).toWire().byteLength,
+    fn: () => {
+      const ed = dns.edit(cfHttpsWire);
+      try {
+        return ed
+          .alignToQuery(cfHttpsQueryMatched)
+          .flattenHttps('cloudflare-ech.com')
+          .ech(cfEchB64)
+          .httpsHints({ ipv4: ['203.0.113.10'] })
+          .toResponseWire(cfHttpsQueryMatched).byteLength;
+      } finally {
+        ed.dispose();
+      }
+    },
   },
   {
-    name: 'matchResponse',
+    name: 'edit.pad(468).bytes()',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.matchResponse(cfHttpsWire, cfHttpsQueryMatched).rcode,
+    fn: () => {
+      const ed = dns.edit(cfHttpsWire);
+      try {
+        return ed.pad(468).bytes().byteLength;
+      } finally {
+        ed.dispose();
+      }
+    },
   },
   {
-    name: 'extractIps',
+    name: 'inspect (matched)',
     iterations: ITERATIONS,
     warmup: WARMUP,
-    fn: () => dns.extractIps(cfAWire).length,
+    fn: () => dns.inspect(cfHttpsWire, cfHttpsQueryMatched).rcode,
+  },
+  {
+    name: 'ip.extract',
+    iterations: ITERATIONS,
+    warmup: WARMUP,
+    fn: () => dns.ip.extract(cfAWire).length,
   },
   {
     name: 'toDnsJson',
@@ -220,26 +262,29 @@ const benchOps = [
     fn: () => dns.toDnsJson(cfHttpsWire).Answer.length,
   },
   {
-    name: `large (${(largeWire.byteLength / 1024).toFixed(1)}KB) parseMessage`,
+    name: `large (${(largeWire.byteLength / 1024).toFixed(1)}KB) parse`,
     iterations: LARGE_ITERATIONS,
     warmup: LARGE_WARMUP,
-    fn: () => dns.parseMessage(largeWire).answers.length,
+    fn: () => dns.parse(largeWire).answers.length,
   },
   {
-    name: `large (${(largeWire.byteLength / 1024).toFixed(1)}KB) encodeMessage`,
+    name: `large (${(largeWire.byteLength / 1024).toFixed(1)}KB) encode`,
     iterations: LARGE_ITERATIONS,
     warmup: LARGE_WARMUP,
-    fn: () => dns.encodeMessage(largeParsed).byteLength,
+    fn: () => dns.encode(largeParsed).byteLength,
   },
   {
-    name: `large (${(largeWire.byteLength / 1024).toFixed(1)}KB) editMessage (DNSSEC)`,
+    name: `large (${(largeWire.byteLength / 1024).toFixed(1)}KB) edit (DNSSEC)`,
     iterations: LARGE_ITERATIONS,
     warmup: LARGE_WARMUP,
-    fn: () =>
-      dns
-        .editMessage(largeWire)
-        .setTtl(60, { section: 'answers', rtype: 1 })
-        .toWire().byteLength,
+    fn: () => {
+      const ed = dns.edit(largeWire);
+      try {
+        return ed.ttl(60, { section: 'answers', rtype: 1 }).bytes().byteLength;
+      } finally {
+        ed.dispose();
+      }
+    },
   },
 ];
 
@@ -284,43 +329,78 @@ let fixtures = null;
 function runOp(op, n) {
   const { cfHttpsWire, cfHttpsQueryMatched, cfAWire, cfHttpsParsed, cfEchB64, largeWire, largeParsed } = fixtures;
   let sink = 0;
-  if (op === 'buildQuery') {
-    for (let i = 0; i < n; i++) sink ^= dns.buildQuery('cloudflare-ech.com', 65, 0x1234).byteLength;
-  } else if (op === 'parseMessage (default)') {
-    for (let i = 0; i < n; i++) sink ^= dns.parseMessage(cfHttpsWire).answers.length;
-  } else if (op === 'parseMessage (includeDisplay)') {
-    for (let i = 0; i < n; i++) sink ^= dns.parseMessage(cfHttpsWire, { includeDisplay: true }).answers.length;
-  } else if (op === 'encodeMessage') {
-    for (let i = 0; i < n; i++) sink ^= dns.encodeMessage(cfHttpsParsed).byteLength;
+  if (op === 'query()') {
+    for (let i = 0; i < n; i++) sink ^= dns.query('cloudflare-ech.com', 65, { id: 0x1234 }).byteLength;
+  } else if (op === 'parse (default)') {
+    for (let i = 0; i < n; i++) sink ^= dns.parse(cfHttpsWire).answers.length;
+  } else if (op === 'parse (includeDisplay)') {
+    for (let i = 0; i < n; i++) sink ^= dns.parse(cfHttpsWire, { includeDisplay: true }).answers.length;
+  } else if (op === 'encode') {
+    for (let i = 0; i < n; i++) sink ^= dns.encode(cfHttpsParsed).byteLength;
   } else if (op === 'parse + edit A + encode') {
     for (let i = 0; i < n; i++) {
-      const m = dns.parseMessage(cfAWire);
+      const m = dns.parse(cfAWire);
       m.answers.find(r => r.rtype === 1).rdata.A.addr = '203.0.113.10';
-      sink ^= dns.encodeMessage(m).byteLength;
+      sink ^= dns.encode(m).byteLength;
+    }
+  } else if (op === 'edit(A) zero-JSON + dispose') {
+    for (let i = 0; i < n; i++) {
+      const ed = dns.edit(cfAWire);
+      try {
+        sink ^= ed.remove({ section: 'answers', rtype: 1 }).a('cf.090227.xyz', '203.0.113.10', 60).bytes().byteLength;
+      } finally {
+        ed.dispose();
+      }
     }
   } else if (op === 'parse + edit HTTPS/ECH + encode') {
     for (let i = 0; i < n; i++) {
-      const m = dns.parseMessage(cfHttpsWire);
+      const m = dns.parse(cfHttpsWire);
       const h = m.answers.find(r => r.rtype === 65);
-      dns.setSvcParam(h, 4, ['203.0.113.10']);
-      dns.setSvcParam(h, 5, cfEchB64);
-      sink ^= dns.encodeMessage(m).byteLength;
+      dns.svcb.setParam(h, 4, ['203.0.113.10']);
+      dns.svcb.setParam(h, 5, cfEchB64);
+      sink ^= dns.encode(m).byteLength;
     }
-  } else if (op === 'editMessage.pad(468).toWire()') {
-    for (let i = 0; i < n; i++) sink ^= dns.editMessage(cfHttpsWire).pad(468).toWire().byteLength;
-  } else if (op === 'matchResponse') {
-    for (let i = 0; i < n; i++) sink ^= dns.matchResponse(cfHttpsWire, cfHttpsQueryMatched).rcode;
-  } else if (op === 'extractIps') {
-    for (let i = 0; i < n; i++) sink ^= dns.extractIps(cfAWire).length;
+  } else if (op === 'edit(HTTPS/ECH) zero-JSON') {
+    for (let i = 0; i < n; i++) {
+      const ed = dns.edit(cfHttpsWire);
+      try {
+        sink ^= ed
+          .alignToQuery(cfHttpsQueryMatched)
+          .flattenHttps('cloudflare-ech.com')
+          .ech(cfEchB64)
+          .httpsHints({ ipv4: ['203.0.113.10'] })
+          .toResponseWire(cfHttpsQueryMatched).byteLength;
+      } finally {
+        ed.dispose();
+      }
+    }
+  } else if (op === 'edit.pad(468).bytes()') {
+    for (let i = 0; i < n; i++) {
+      const ed = dns.edit(cfHttpsWire);
+      try {
+        sink ^= ed.pad(468).bytes().byteLength;
+      } finally {
+        ed.dispose();
+      }
+    }
+  } else if (op === 'inspect (matched)') {
+    for (let i = 0; i < n; i++) sink ^= dns.inspect(cfHttpsWire, cfHttpsQueryMatched).rcode;
+  } else if (op === 'ip.extract') {
+    for (let i = 0; i < n; i++) sink ^= dns.ip.extract(cfAWire).length;
   } else if (op === 'toDnsJson') {
     for (let i = 0; i < n; i++) sink ^= dns.toDnsJson(cfHttpsWire).Answer.length;
-  } else if (op.endsWith('parseMessage')) {
-    for (let i = 0; i < n; i++) sink ^= dns.parseMessage(largeWire).answers.length;
-  } else if (op.endsWith('encodeMessage')) {
-    for (let i = 0; i < n; i++) sink ^= dns.encodeMessage(largeParsed).byteLength;
-  } else if (op.endsWith('editMessage (DNSSEC)')) {
+  } else if (op.endsWith('parse')) {
+    for (let i = 0; i < n; i++) sink ^= dns.parse(largeWire).answers.length;
+  } else if (op.endsWith('encode')) {
+    for (let i = 0; i < n; i++) sink ^= dns.encode(largeParsed).byteLength;
+  } else if (op.endsWith('edit (DNSSEC)')) {
     for (let i = 0; i < n; i++) {
-      sink ^= dns.editMessage(largeWire).setTtl(60, { section: 'answers', rtype: 1 }).toWire().byteLength;
+      const ed = dns.edit(largeWire);
+      try {
+        sink ^= ed.ttl(60, { section: 'answers', rtype: 1 }).bytes().byteLength;
+      } finally {
+        ed.dispose();
+      }
     }
   }
   return sink;
@@ -334,10 +414,10 @@ export default {
       const cfHttpsWire = b64(body.cfHttpsB64);
       const cfAWire = b64(body.cfAB64);
       const largeWire = b64(body.largeB64);
-      const cfHttpsParsed = dns.parseMessage(cfHttpsWire);
-      const cfHttpsQueryMatched = dns.buildQuery('cloudflare-ech.com', 65, cfHttpsParsed.id);
-      const cfEchB64 = dns.getSvcParam(cfHttpsParsed.answers.find(r => r.rtype === 65), 5);
-      const largeParsed = dns.parseMessage(largeWire);
+      const cfHttpsParsed = dns.parse(cfHttpsWire);
+      const cfHttpsQueryMatched = dns.query('cloudflare-ech.com', 65, { id: cfHttpsParsed.id });
+      const cfEchB64 = dns.svcb.getParam(cfHttpsParsed.answers.find(r => r.rtype === 65), 5);
+      const largeParsed = dns.parse(largeWire);
       fixtures = { cfHttpsWire, cfHttpsQueryMatched, cfAWire, cfHttpsParsed, cfEchB64, largeWire, largeParsed };
       return Response.json({ ok: true });
     }
@@ -384,9 +464,9 @@ try {
     return dt;
   }
 
-  await callBench('buildQuery', 0);
+  await callBench('query()', 0);
   const ipcSamples = [];
-  for (let i = 0; i < 10; i++) ipcSamples.push(await callBench('buildQuery', 0));
+  for (let i = 0; i < 10; i++) ipcSamples.push(await callBench('query()', 0));
   const ipcBaselineMs = median(ipcSamples);
 
   const workerdResults = [];

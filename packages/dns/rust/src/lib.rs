@@ -1,6 +1,7 @@
 mod ech;
 mod edns;
 mod message;
+mod packet;
 mod rdata;
 mod serde_bridge;
 mod svcb;
@@ -8,6 +9,8 @@ mod svcb;
 mod tests;
 mod validation;
 mod wire_ops;
+
+pub use packet::WasmPacket;
 
 use domain::base::iana::Rtype;
 use serde::{Serialize, de::DeserializeOwned};
@@ -49,6 +52,46 @@ pub fn encode_response(
 #[wasm_bindgen(js_name = buildQuery)]
 pub fn build_query(name: &str, rtype: u16, id: u16, flags: u16, class: u16) -> Result<Vec<u8>, JsValue> {
     binary(message::query(name, rtype, id, flags, class))
+}
+
+#[wasm_bindgen(js_name = buildQueryWithOptionsWire)]
+#[allow(clippy::too_many_arguments)]
+pub fn build_query_with_options_wire(
+    name: &str,
+    rtype: u16,
+    id: u16,
+    flags: u16,
+    class: u16,
+    include_edns: bool,
+    udp_payload_size: u16,
+    dnssec_ok: bool,
+    client_ip: Option<String>,
+    v4_prefix: u8,
+    v6_prefix: u8,
+    ecs_addr: Option<String>,
+    ecs_src_prefix: u8,
+    ecs_scope_prefix: u8,
+    pad_block_size: Option<u16>,
+    tcp_framed: bool,
+) -> Result<Vec<u8>, JsValue> {
+    binary(wire_ops::build_query_with_options_wire(
+        name,
+        rtype,
+        id,
+        flags,
+        class,
+        include_edns,
+        udp_payload_size,
+        dnssec_ok,
+        client_ip.as_deref(),
+        v4_prefix,
+        v6_prefix,
+        ecs_addr.as_deref(),
+        ecs_src_prefix,
+        ecs_scope_prefix,
+        pad_block_size,
+        tcp_framed,
+    ))
 }
 
 #[wasm_bindgen(js_name = decodeRdataJson)]
@@ -121,19 +164,17 @@ pub fn decode_svc_param(key: u16, bytes: &[u8]) -> Result<String, JsValue> {
     output(svcb::decode_param(key, bytes))
 }
 
-#[wasm_bindgen(js_name = validateMessageJson)]
-pub fn validate_message(bytes: &[u8]) -> Result<String, JsValue> {
-    output(validation::validate(bytes, None))
+#[wasm_bindgen(js_name = inspectWireBin)]
+pub fn inspect_wire_bin(bytes: &[u8], expected_query: Option<Vec<u8>>) -> Result<Vec<u8>, JsValue> {
+    binary(validation::inspect_wire_bin(
+        bytes,
+        expected_query.as_deref(),
+    ))
 }
 
-#[wasm_bindgen(js_name = matchResponseJson)]
-pub fn match_response(bytes: &[u8], query: &[u8]) -> Result<String, JsValue> {
-    output(validation::validate(bytes, Some(query)))
-}
-
-#[wasm_bindgen(js_name = extractIpsJson)]
-pub fn extract_ips(bytes: &[u8], rtype: Option<u16>) -> Result<String, JsValue> {
-    output(validation::extract_ips(bytes, rtype))
+#[wasm_bindgen(js_name = extractIpsBin)]
+pub fn extract_ips_bin(bytes: &[u8], rtype: Option<u16>) -> Result<Vec<u8>, JsValue> {
+    binary(validation::extract_ips_bin(bytes, rtype))
 }
 
 #[wasm_bindgen(js_name = toDnsJson)]
@@ -242,6 +283,15 @@ extern "C" {
 
     #[wasm_bindgen(method, setter, js_name = cacheTtl)]
     fn set_cache_ttl(this: &JsObject, val: JsValue);
+
+    #[wasm_bindgen(method, setter)]
+    fn set_bytes(this: &JsObject, val: Vec<u8>);
+
+    #[wasm_bindgen(method, setter)]
+    fn set_base64(this: &JsObject, val: String);
+
+    #[wasm_bindgen(method, setter, js_name = configsJson)]
+    fn set_configs_json(this: &JsObject, val: String);
 }
 
 #[wasm_bindgen(js_name = padMessageWire)]
@@ -276,6 +326,11 @@ pub fn decode_ech_base64(value: &str) -> Result<Vec<u8>, JsValue> {
     binary(ech::decode_ech_base64(value))
 }
 
+#[wasm_bindgen(js_name = encodeEchBase64)]
+pub fn encode_ech_base64(bytes: &[u8]) -> String {
+    ech::encode_ech_base64(bytes)
+}
+
 #[wasm_bindgen(js_name = parseEchConfigListBytesJson)]
 pub fn parse_ech_config_list_bytes_json(bytes: &[u8]) -> Result<String, JsValue> {
     output(ech::parse_ech_config_list_bytes(bytes))
@@ -286,29 +341,56 @@ pub fn parse_ech_config_list_str_json(value: &str) -> Result<String, JsValue> {
     output(ech::parse_ech_config_list_base64(value))
 }
 
-#[wasm_bindgen(js_name = inspectHttpsWireJson)]
-pub fn inspect_https_wire_json(bytes: &[u8]) -> Result<String, JsValue> {
-    output(ech::inspect_https_wire(bytes))
+fn filtered_ech_to_js(res: ech::FilteredEchResult) -> JsValue {
+    let obj = JsObject::new();
+    obj.set_bytes(res.bytes);
+    obj.set_base64(res.base64);
+    obj.set_configs_json(res.configs_json);
+    obj.into()
 }
 
-#[wasm_bindgen(js_name = rewriteHttpsEchWireJson)]
+#[wasm_bindgen(js_name = filterEchConfigListBytes)]
+pub fn filter_ech_config_list_bytes(
+    bytes: &[u8],
+    public_name_filter: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let res = ech::filter_ech_config_list_bytes(bytes, public_name_filter.as_deref())
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(filtered_ech_to_js(res))
+}
+
+#[wasm_bindgen(js_name = filterEchConfigListStr)]
+pub fn filter_ech_config_list_str(
+    value: &str,
+    public_name_filter: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let res = ech::filter_ech_config_list_base64(value, public_name_filter.as_deref())
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(filtered_ech_to_js(res))
+}
+
+#[wasm_bindgen(js_name = inspectHttpsWireBin)]
+pub fn inspect_https_wire_bin(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    binary(ech::inspect_https_wire_bin(bytes))
+}
+
+#[wasm_bindgen(js_name = rewriteHttpsEchWireBin)]
 #[allow(clippy::too_many_arguments)]
-pub fn rewrite_https_ech_wire_json(
+pub fn rewrite_https_ech_wire_bin(
     response_wire: &[u8],
     query_wire: &[u8],
     ech_bytes: &[u8],
-    alpn_json: &str,
+    alpn_packed: &[u8],
     strip_cname: bool,
     strip_hints: bool,
     override_alpn: bool,
     ttl: u32,
-) -> Result<String, JsValue> {
-    let alpn: Vec<String> = input(alpn_json)?;
-    output(ech::rewrite_https_ech_wire(
+) -> Result<Vec<u8>, JsValue> {
+    binary(ech::rewrite_https_ech_wire_bin(
         response_wire,
         query_wire,
         ech_bytes,
-        &alpn,
+        alpn_packed,
         strip_cname,
         strip_hints,
         override_alpn,

@@ -156,9 +156,9 @@ console.log(pkt.id, pkt.questionCount);
 | --- | --- |
 | `query(name, rtype?, options?)` | 构建查询报文（支持 `id`、`flags`、`class`、`edns`、`clientIp`、`ecs`、`pad`、`tcp` 及 `TYPE<N>`） |
 | `query.prepare(wire, options?)` | 单遍 `wire -> wire` 附加 EDNS(0)、公网掩码 ECS、剥离逐跳选项及可选 `StreamTarget` TCP 双字节帧头 |
-| `inspect(wire, expectedQuery?)` | 单遍校验报文并可选核对查询一致性，返回惰性 `DnsPacketView`（`.ok`、`.rcode`、`.ips`、`.ipStrings`、`.ech`、`.https()`、`.json()`、`.parse()`、`.edit()`） |
+| `inspect(wire, expectedQuery?)` | 单遍校验报文并可选核对查询一致性，返回惰性 `DnsPacketView`（`.ok`、`.rcode`、`.qname`、`.qtype`、`.qclass`、`.clientEcs`、`.minAnswerTtl`、`.ips` 含 `ttl`、`.ipStrings`、`.ech`、`.https()`、`.json()`、`.parse()`、`.edit()`） |
 | `reply(query, answersOrIps?, options?)` | 构建响应报文，附带 `reply.{ips, nodata, nxdomain, servfail, error}` 快捷构造器 |
-| `edit(input, options?)` | 创建 DNSSEC 安全的链式 `DnsEditor`（支持 `.a` / `.aaaa` / `.cname` / `.txt` / `.https` / `.svcb` / `.ech` / `.ttl` / `.rename` / `.rcode` / `.edns` / `.ecs` / `.ede` / `.pad` / `.bytes` / `.toResponseWire`） |
+| `edit(input, options?)` | 创建基于驻留 WASM `WasmPacket` 句柄的零 JSON DNSSEC 安全链式 `DnsEditor`（支持 `.id` / `.alignToQuery` / `.a` / `.aaaa` / `.cname` / `.txt` / `.https` / `.svcb` / `.ech` / `.flattenHttps` / `.httpsHints` / `.ttl` / `.clampTtl` / `.rename` / `.rcode` / `.edns` / `.ecs` / `.ede` / `.pad` / `.bytes` / `.toResponseWire` / `.dispose`） |
 | `parse(wire, { includeDisplay? })` | 解码完整 38 种原生 RR 结构；默认省略展示字符串 `data` 以节省开销 |
 | `encode(msg, options?)` | 单遍编码 `DnsMessage`（附带带尺寸上限与请求一致性核验的 `encode.response`） |
 | `pad(wire \| msg, blockSize?, udpSize?)` | 统一对线格式字节或 `DnsMessage` 执行 RFC 8467 块对齐填充（查询默认 `128B`，响应默认 `468B`） |
@@ -180,7 +180,7 @@ console.log(pkt.id, pkt.questionCount);
 - **`svcb`（RFC 9460 服务绑定参数）**：`svcb.{encodeParam, decodeParam, getParam, setParam, removeParam}`。
 - **`ip`（原生地址解析与扫描）**：`ip.parseBytes(addr)`、`ip.isPublic(addr)`、`ip.extract(wire, rtype?)`。
 - **`doh`（`@superdoh/dns/doh`）**：`serveDoh`（`doh.serve`）、`sanitizeDohResponseWire`（`doh.sanitizeResponse`）、`createDohRequest`（支持 `POST` / `GET` / `HEAD`）、`parseDohRequest`（支持 `GET` / `HEAD` 及全参数 `dns-json`：`name` / `type` 含 `TYPE<N>` / `cd` / `do` / `edns_client_subnet` / `ct` / `random_padding`）、`readDohResponse`、`cancelDohBody`、`createDohResponse`（支持 `isHead`）、`finalizeResponse`、`encodeDnsBase64Url`、`decodeDnsBase64Url`、`DohHttpError`。
-- **`ech`（`@superdoh/dns/ech`）**：`parseEchConfigList`、`inspectHttps`（`ech.inspect`）、`rewriteHttpsEch`（`ech.rewrite`）、`getHttpsEch`、`setHttpsEch`、`extractHttpsEch`、`applyHttpsEch`、`EchConfigError`。
+- **`ech`（`@superdoh/dns/ech`）**：`parseEchConfigList`、`filterEchConfigList`（`ech.filterConfigList`）、`inspectHttps`（`ech.inspect`）、`rewriteHttpsEch`（`ech.rewrite`）、`getHttpsEch`、`setHttpsEch`、`extractHttpsEch`、`applyHttpsEch`、`EchConfigError`。
 - **`tcp`（`@superdoh/dns/tcp`）**：`frameTcpMessage`（`tcp.frame`）、`unframeTcpMessage`（`tcp.unframe`）、`createTcpFramer`（`tcp.createFramer`）。
 
 ## 源码构建

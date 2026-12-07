@@ -4,24 +4,22 @@
  */
 
 import {
-  SVC_PARAMS,
   TYPES,
-  edns,
   edit,
-  parse,
+  inspect,
+  reply,
   sanitizeDohResponseWire,
-  svcb,
-  type DnsRecord,
+  type DnsEditor,
 } from '@superdoh/dns';
 import {
+  filterEchConfigList,
   inspectHttps,
   parseEchConfigList,
   rewriteHttpsEch,
-  setHttpsEch,
 } from '@superdoh/dns/ech';
 import { probeEch, probeWithConnect } from '@superdoh/ech-probe';
 import { getOrLoadCached } from './cache.js';
-import { buildIpResponseWire, buildNoEcsQuery } from './edns.js';
+import { buildNoEcsQuery } from './edns.js';
 import type { CachedEchConfig, Env, WorkerConfig } from './types.js';
 import { queryPrimaryFallback } from './upstream.js';
 
@@ -37,10 +35,6 @@ const META_ECH_FRESH_TTL_MS = 3_600_000; // 1h
 const ECH_STALE_TTL_MS = 43_200_000; // 12h
 const CF_ALPN: readonly string[] = ['h3', 'h2'];
 const META_ALPN: readonly string[] = ['h2'];
-
-function normalizePublicName(name: string): string {
-  return name.trim().toLowerCase().replace(/\.+$/, '');
-}
 
 function clampSeconds(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -68,102 +62,22 @@ function deserializeCachedEchConfig(raw: unknown): CachedEchConfig | null {
 }
 
 function extractCfEchTtlSeconds(responseWire: Uint8Array, queryWire: Uint8Array): number {
-  let minTtl = Number.POSITIVE_INFINITY;
+  let ttl: number | null = null;
   try {
-    const parsed = parse(responseWire);
-    for (let i = 0; i < parsed.answers.length; i++) {
-      const rr = parsed.answers[i]!;
-      if (rr.rtype !== TYPES.HTTPS || !('Https' in rr.rdata)) continue;
-      if (rr.rdata.Https.priority === 0) continue;
-      const echParam = svcb.getParam(rr, SVC_PARAMS.ECH);
-      if (typeof echParam === 'string' && echParam.length > 0 && rr.ttl < minTtl) {
-        minTtl = rr.ttl;
-      }
-    }
+    ttl = inspect(responseWire).minAnswerTtl;
   } catch {
     // Fall back to sanitizeDohResponseWire below.
   }
 
-  if (!Number.isFinite(minTtl)) {
+  if (ttl === null) {
     try {
-      const sanitized = sanitizeDohResponseWire(responseWire, queryWire);
-      if (sanitized.cacheTtl !== null) {
-        minTtl = sanitized.cacheTtl;
-      }
+      ttl = sanitizeDohResponseWire(responseWire, queryWire).cacheTtl;
     } catch {
       // Fall back to minimum clamped TTL.
     }
   }
 
-  return clampSeconds(
-    Number.isFinite(minTtl) ? minTtl : CF_ECH_MIN_TTL_S,
-    CF_ECH_MIN_TTL_S,
-    CF_ECH_MAX_TTL_S,
-  );
-}
-
-/**
- * Strictly parse an RFC 9849 `ECHConfigList` and retain ONLY entries whose `publicName`
- * matches `allowedPublicName` (case-insensitive, trailing dots ignored).
- * Returns canonical Base64, or `null` if parsing fails or 0 entries match.
- */
-export function filterEchConfigListStrict(
-  base64OrBytes: string | Uint8Array,
-  allowedPublicName: string,
-): string | null {
-  const wanted = normalizePublicName(allowedPublicName);
-  if (wanted.length === 0) return null;
-
-  let parsed;
-  try {
-    parsed = parseEchConfigList(base64OrBytes);
-  } catch {
-    return null;
-  }
-
-  const matchedSlices: Uint8Array[] = [];
-  let totalMatchedBytes = 0;
-  let offset = 2;
-
-  for (let i = 0; i < parsed.configs.length; i++) {
-    if (offset + 4 > parsed.bytes.byteLength) {
-      return null;
-    }
-    const entryLen = (parsed.bytes[offset + 2]! << 8) | parsed.bytes[offset + 3]!;
-    const nextOffset = offset + 4 + entryLen;
-    if (nextOffset > parsed.bytes.byteLength) {
-      return null;
-    }
-
-    const cfg = parsed.configs[i]!;
-    if (cfg.known && normalizePublicName(cfg.publicName) === wanted) {
-      const slice = parsed.bytes.subarray(offset, nextOffset);
-      matchedSlices.push(slice);
-      totalMatchedBytes += slice.byteLength;
-    }
-
-    offset = nextOffset;
-  }
-
-  if (matchedSlices.length === 0) {
-    return null;
-  }
-
-  const filteredBytes = new Uint8Array(2 + totalMatchedBytes);
-  filteredBytes[0] = (totalMatchedBytes >>> 8) & 0xff;
-  filteredBytes[1] = totalMatchedBytes & 0xff;
-  let writeOffset = 2;
-  for (let i = 0; i < matchedSlices.length; i++) {
-    const slice = matchedSlices[i]!;
-    filteredBytes.set(slice, writeOffset);
-    writeOffset += slice.byteLength;
-  }
-
-  try {
-    return parseEchConfigList(filteredBytes).base64;
-  } catch {
-    return null;
-  }
+  return clampSeconds(ttl ?? CF_ECH_MIN_TTL_S, CF_ECH_MIN_TTL_S, CF_ECH_MAX_TTL_S);
 }
 
 async function loadCfEchConfig(
@@ -261,13 +175,13 @@ async function loadMetaEchConfig(
         ? await probeWithConnect(connectFn, options)
         : await probeEch(options);
 
-      const filteredBase64 = filterEchConfigListStrict(
+      const filtered = filterEchConfigList(
         probeResult.bytes,
         ECH_META_PUBLIC_NAME,
       );
-      if (filteredBase64 !== null) {
+      if (filtered.configs.length > 0) {
         return {
-          value: { base64: filteredBase64, alpn: META_ALPN },
+          value: { base64: filtered.base64, alpn: META_ALPN },
           freshTtlMs: META_ECH_FRESH_TTL_MS,
         };
       }
@@ -319,24 +233,6 @@ export async function syncColdEch(
   await getEchConfig(group, config, env, execCtx);
 }
 
-function isServiceModeHttps(record: DnsRecord): record is DnsRecord & {
-  rdata: { Https: { priority: number; target: string; params: Array<{ key: number; data: number[] | Uint8Array }> } };
-} {
-  return record.rtype === TYPES.HTTPS && 'Https' in record.rdata && record.rdata.Https.priority > 0;
-}
-
-function pruneMandatoryKey(record: DnsRecord, keyToRemove: number): void {
-  const mandatory = svcb.getParam(record, SVC_PARAMS.MANDATORY);
-  if (!Array.isArray(mandatory)) return;
-  const filtered = mandatory.filter((k) => k !== keyToRemove);
-  if (filtered.length === mandatory.length) return;
-  if (filtered.length === 0) {
-    svcb.removeParam(record, SVC_PARAMS.MANDATORY);
-  } else {
-    svcb.setParam(record, SVC_PARAMS.MANDATORY, filtered);
-  }
-}
-
 /**
  * Inject ECH config, optionally force `echConfig.alpn` (`forceAlpn = true`, or when upstream/synthetic
  * record lacks a non-empty `ALPN`), and flatten CNAMEs to `qname` on an `HTTPS(65)` response.
@@ -350,12 +246,12 @@ export function applyEchToHttpsResponse(
   forceAlpn = false,
 ): { wire: Uint8Array; changed: boolean } {
   const resolvedTtl = ttl ?? 300;
-  const alpn = echConfig.alpn.length > 0 ? echConfig.alpn : META_ALPN;
+  const fallbackAlpn = echConfig.alpn.length > 0 ? echConfig.alpn : META_ALPN;
 
   if (responseWire === null) {
-    const emptyWire = buildIpResponseWire(clientWire, TYPES.HTTPS, [], resolvedTtl, 0);
+    const emptyWire = reply.nodata(clientWire, { ttl: resolvedTtl });
     const res = rewriteHttpsEch(emptyWire, clientWire, echConfig.base64, {
-      alpn,
+      alpn: fallbackAlpn,
       stripCname: true,
       overrideAlpn: true,
       ttl: resolvedTtl,
@@ -363,20 +259,15 @@ export function applyEchToHttpsResponse(
     return { wire: res.wire, changed: res.changed };
   }
 
+  let editor: DnsEditor | undefined;
   try {
-    const clientMsg = parse(clientWire);
-    const editor = edit(responseWire);
-
-    if (edns.getRcode(editor.message) !== 0) {
+    const summary = inspectHttps(responseWire);
+    if (summary.rcode !== 0) {
       return { wire: responseWire, changed: false };
     }
-
-    const qname = clientMsg.questions[0]?.name ?? editor.message.questions[0]?.name ?? '.';
-    const hasServiceMode = editor.message.answers.some((rr) => isServiceModeHttps(rr));
-
-    if (!hasServiceMode) {
+    if (summary.serviceModeCount === 0) {
       const res = rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
-        alpn,
+        alpn: fallbackAlpn,
         stripCname: true,
         overrideAlpn: true,
         ttl: resolvedTtl,
@@ -384,34 +275,14 @@ export function applyEchToHttpsResponse(
       return { wire: res.wire, changed: res.changed };
     }
 
-    editor.message.id = clientMsg.id;
-    editor.remove({ section: 'answers', rtype: TYPES.CNAME });
-    editor.remove({
-      section: 'answers',
-      rtype: TYPES.HTTPS,
-      predicate: (rr) => 'Https' in rr.rdata && rr.rdata.Https.priority === 0,
-    });
-    editor.rename(qname, { section: 'answers', rtype: TYPES.HTTPS });
+    const effectiveAlpn =
+      forceAlpn || summary.alpn.length === 0 ? fallbackAlpn : summary.alpn;
 
-    editor.mutate((msg) => {
-      const invalidated = [];
-      for (let i = 0; i < msg.answers.length; i++) {
-        const rr = msg.answers[i]!;
-        if (!isServiceModeHttps(rr)) continue;
-        if (rr.rdata.Https.target !== '.') {
-          rr.rdata.Https.target = '.';
-        }
-        const existingAlpn = svcb.getParam(rr, SVC_PARAMS.ALPN);
-        if (forceAlpn || !Array.isArray(existingAlpn) || existingAlpn.length === 0) {
-          svcb.setParam(rr, SVC_PARAMS.ALPN, alpn);
-        }
-        svcb.removeParam(rr, SVC_PARAMS.NO_DEFAULT_ALPN);
-        pruneMandatoryKey(rr, SVC_PARAMS.NO_DEFAULT_ALPN);
-        setHttpsEch(rr, echConfig.base64);
-        invalidated.push({ name: rr.name, rtype: rr.rtype, class: rr.class });
-      }
-      return invalidated;
-    });
+    editor = edit(responseWire);
+    editor
+      .alignToQuery(clientWire)
+      .flattenHttps()
+      .ech(echConfig.base64, { alpn: effectiveAlpn, overrideAlpn: true });
 
     const encoded = editor.toResponseWire(clientWire);
     if (encoded !== null) {
@@ -419,10 +290,12 @@ export function applyEchToHttpsResponse(
     }
   } catch {
     // Fall back to WASM single-pass synthesis below if editing failed.
+  } finally {
+    editor?.dispose();
   }
 
   const fallback = rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
-    alpn,
+    alpn: fallbackAlpn,
     stripCname: true,
     overrideAlpn: forceAlpn,
     ttl: resolvedTtl,

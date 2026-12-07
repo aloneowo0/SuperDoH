@@ -11,13 +11,14 @@ import {
   ip,
   normalizeDomainName,
   reply,
+  type DnsEditor,
   type ExtractedIp,
 } from '@superdoh/dns';
 import { inspectHttps } from '@superdoh/dns/ech';
 import { readCached, writeCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
 import { CF_CIDRS, CFT_CIDRS, CN_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
-import { applyEchToHttpsResponse, getEchConfig, syncColdEch } from './ech.js';
+import { getEchConfig, syncColdEch } from './ech.js';
 import {
   buildExplicitEcsQuery,
   buildIpResponseWire,
@@ -31,6 +32,7 @@ import {
   buildH3Ipv6HttpsWire,
   extractValidRecordTtl,
   resolveAddressSet,
+  type HttpsEchOverride,
 } from './optimize.js';
 import type {
   DnsFlowResult,
@@ -244,7 +246,8 @@ function hintsToExtractedIps(
         name: qname,
         rtype: TYPES.A,
         address: `${b[0]!}.${b[1]!}.${b[2]!}.${b[3]!}`,
-        bytes: Array.from(b),
+        bytes: b,
+        ttl: 300,
       });
     }
   }
@@ -259,7 +262,8 @@ function hintsToExtractedIps(
         name: qname,
         rtype: TYPES.AAAA,
         address: groups.join(':'),
-        bytes: Array.from(b),
+        bytes: b,
+        ttl: 300,
       });
     }
   }
@@ -282,7 +286,6 @@ function buildUpstreamFailureResult(
   const edeText = filtered ? 'Filtered' : 'No reachable upstream';
   return {
     wire: buildServfailWire(
-      clientReq.query,
       clientReq.wire,
       edeCode,
       edeText,
@@ -389,15 +392,18 @@ function alignPassthroughWire(
   clientReq: ParsedBinaryDohRequest,
   rcode: number,
 ): Uint8Array {
+  let editor: DnsEditor | undefined;
   try {
-    const editor = edit(responseWire);
-    editor.message.id = clientReq.query.id;
+    editor = edit(responseWire);
+    editor.id(clientReq.id);
     const aligned = editor.toResponseWire(clientReq.wire);
     if (aligned !== null) {
       return aligned;
     }
   } catch {
     // Fall back to empty rcode wire below if alignment fails.
+  } finally {
+    editor?.dispose();
   }
   return buildIpResponseWire(clientReq.wire, clientReq.qtype, [], 300, rcode);
 }
@@ -464,7 +470,7 @@ async function resolveYoutubeGgcFlow(
   for (let i = 0; i < res.ips.length; i++) {
     const item = res.ips[i]!;
     if (item.rtype !== TYPES.AAAA || item.bytes.length !== 16) continue;
-    const bytes = Uint8Array.from(item.bytes);
+    const bytes = item.bytes;
     if (matchCompiledBytes(bytes, config.blockedCidrs)) continue;
     const key = bytesToHex(bytes);
     if (!seen6.has(key)) {
@@ -474,10 +480,11 @@ async function resolveYoutubeGgcFlow(
   }
 
   const ttl =
-    extractValidRecordTtl(res.wire, aaaaQueryWire, TYPES.AAAA, null, config.blockedCidrs) ?? 300;
+    extractValidRecordTtl(res.wire, aaaaQueryWire, TYPES.AAAA, null, config.blockedCidrs, res.ips) ??
+    300;
 
   if (clientReq.qtype === TYPES.AAAA) {
-    const wire = buildIpResponseWire(clientReq.query, TYPES.AAAA, v6Bytes, ttl, 0);
+    const wire = buildIpResponseWire(clientReq.wire, TYPES.AAAA, v6Bytes, ttl, 0);
     return {
       wire,
       rcode: 0,
@@ -827,7 +834,8 @@ export async function resolveDohFlow(
     }
   }
 
-  // Step 2: ECH Enrichment (for cf / meta)
+  // Step 2: ECH Discovery & Synchronization (for cf / meta; HTTPS injection fuses into Step 3 single-pass editor)
+  let echOverride: HttpsEchOverride | null = null;
   if (group === 'cf' || group === 'meta') {
     if (qtype === TYPES.A || (qtype === TYPES.AAAA && !v4Only)) {
       await syncColdEch(group, config, env, execCtx);
@@ -837,7 +845,6 @@ export async function resolveDohFlow(
         if (!config.allowPlaintextFallback) {
           return {
             wire: buildServfailWire(
-              clientReq.query,
               clientReq.wire,
               22,
               'ECH config unavailable',
@@ -856,13 +863,7 @@ export async function resolveDohFlow(
         const effectiveEchConfig =
           effectiveAlpn !== undefined ? { ...echConfig, alpn: effectiveAlpn } : echConfig;
         const forceAlpn = group === 'meta' || effectiveAlpn !== undefined;
-        workingWire = applyEchToHttpsResponse(
-          workingWire,
-          clientReq.wire,
-          effectiveEchConfig,
-          undefined,
-          forceAlpn,
-        ).wire;
+        echOverride = { config: effectiveEchConfig, forceAlpn };
       }
     }
   }
@@ -897,7 +898,6 @@ export async function resolveDohFlow(
     if (addressSet === null) {
       return {
         wire: buildServfailWire(
-          clientReq.query,
           clientReq.wire,
           22,
           'No optimized upstream address',
@@ -944,6 +944,7 @@ export async function resolveDohFlow(
       addressSet,
       preserveGoogleAaaa,
       h3Ipv6OnlyHint,
+      echOverride,
     );
     const answerCount =
       qtype === TYPES.A

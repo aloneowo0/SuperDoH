@@ -600,7 +600,144 @@ pub fn build_ip_response_wire(
     Ok(out)
 }
 
-/// Single-pass RFC 8467 EDNS(0) block padding directly on wire bytes without JSON roundtrips.
+/// Zero-JSON single-pass query builder supporting EDNS(0), DO, explicit/auto ECS,
+/// RFC 8467 block padding, and optional RFC 1035 2-byte TCP framing.
+#[allow(clippy::too_many_arguments)]
+pub fn build_query_with_options_wire(
+    name_value: &str,
+    rtype: u16,
+    id: u16,
+    flags: u16,
+    class: u16,
+    include_edns: bool,
+    udp_payload_size: u16,
+    dnssec_ok: bool,
+    client_ip: Option<&str>,
+    v4_prefix: u8,
+    v6_prefix: u8,
+    ecs_addr: Option<&str>,
+    ecs_src_prefix: u8,
+    ecs_scope_prefix: u8,
+    pad_block_size: Option<u16>,
+    tcp_framed: bool,
+) -> Result<Vec<u8>, String> {
+    if v4_prefix > 32 || v6_prefix > 128 {
+        return Err("ECS prefix exceeds address width".into());
+    }
+    if pad_block_size == Some(0) {
+        return Err("blockSize must be in 1..65535".into());
+    }
+
+    let mut opt_bytes = Vec::new();
+    if let Some(addr_str) = ecs_addr {
+        let addr: IpAddr = addr_str
+            .parse()
+            .map_err(|_| "invalid ECS IP address")?;
+        let width = if addr.is_ipv4() { 32 } else { 128 };
+        if ecs_src_prefix > width || ecs_scope_prefix > width {
+            return Err("ECS prefix exceeds address width".into());
+        }
+        let ecs = ClientSubnet::new(ecs_src_prefix, ecs_scope_prefix, addr);
+        append_edns_option(&mut opt_bytes, OptionCode::CLIENT_SUBNET, &ecs);
+    } else if let Some(ip_str) = client_ip {
+        let trimmed = ip_str.trim();
+        if !trimmed.is_empty()
+            && let Ok(addr) = trimmed.parse::<IpAddr>()
+            && is_public_addr(addr)
+        {
+            let prefix = if addr.is_ipv4() { v4_prefix } else { v6_prefix };
+            let ecs = ClientSubnet::new(prefix, 0, addr);
+            append_edns_option(&mut opt_bytes, OptionCode::CLIENT_SUBNET, &ecs);
+        }
+    }
+
+    let need_opt = include_edns || !opt_bytes.is_empty() || pad_block_size.is_some();
+    let est_cap = (32 + name_value.len() + opt_bytes.len())
+        .max(usize::from(pad_block_size.unwrap_or(0)))
+        .min(65535);
+
+    let Ok(mut b) = MessageBuilder::from_target(StaticCompressor::new(Vec::with_capacity(est_cap)));
+    b.header_mut().set_id(id);
+    b.set_push_limit(65536);
+
+    let mut qb = b.question();
+    if name_value == "." {
+        qb.push((
+            Name::root_slice(),
+            Rtype::from_int(rtype),
+            Class::from_int(class),
+        ))
+        .map_err(|e| e.to_string())?;
+    } else {
+        let qname = crate::message::name(name_value)?;
+        qb.push((&qname, Rtype::from_int(rtype), Class::from_int(class)))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut out = if need_opt {
+        let mut add_b = qb.additional();
+        if let Some(block) = pad_block_size {
+            let base_len = add_b.as_slice().len() + 11 + opt_bytes.len() + 4;
+            let blk = usize::from(block);
+            let rem = base_len % blk;
+            let pad_len = if rem == 0 { 0 } else { blk - rem };
+            if base_len + pad_len > 65535 {
+                return Err("padded DNS message exceeds 65535 bytes".into());
+            }
+            opt_bytes.reserve(4 + pad_len);
+            opt_bytes.extend_from_slice(&12u16.to_be_bytes());
+            opt_bytes.extend_from_slice(&(pad_len as u16).to_be_bytes());
+            opt_bytes.resize(opt_bytes.len() + pad_len, 0);
+        }
+        let opt_ttl = if dnssec_ok { 0x0000_8000 } else { 0 };
+        let opt_data =
+            UnknownRecordData::from_octets(Rtype::OPT, opt_bytes).map_err(|e| e.to_string())?;
+        add_b
+            .push((
+                Name::root_slice(),
+                Class::from_int(udp_payload_size),
+                Ttl::from_secs(opt_ttl),
+                &opt_data,
+            ))
+            .map_err(|e| e.to_string())?;
+        add_b.finish().into_target()
+    } else {
+        qb.finish().into_target()
+    };
+
+    out[2..4].copy_from_slice(&flags.to_be_bytes());
+    if out.len() > 65535 {
+        return Err("DNS message exceeds 65535 bytes".into());
+    }
+    if tcp_framed {
+        let mut framed = Vec::with_capacity(out.len() + 2);
+        framed.extend_from_slice(&(out.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&out);
+        Ok(framed)
+    } else {
+        Ok(out)
+    }
+}
+
+fn validate_wire_rr(rr: &domain::base::Record<ParsedName<&[u8]>, AllRecordData<&[u8], ParsedName<&[u8]>>>) -> Result<(), String> {
+    if rr.rtype() == Rtype::TSIG {
+        return Err("cannot re-encode TSIG/SIG(0) without explicit removal".into());
+    }
+    if rr.rtype().to_int() == 24 {
+        let composed = crate::rdata::compose(rr.data())?;
+        if composed.starts_with(&[0, 0]) {
+            return Err("cannot re-encode TSIG/SIG(0) without explicit removal".into());
+        }
+    }
+    match rr.data() {
+        AllRecordData::Svcb(s) => svcb::validate_wire(s.priority(), s.params().as_slice())?,
+        AllRecordData::Https(h) => svcb::validate_wire(h.priority(), h.params().as_slice())?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Single-pass RFC 8467 EDNS(0) block padding directly on wire bytes without Packet AST or JSON.
 pub fn pad_message_wire(
     wire: &[u8],
     block_size: Option<u16>,
@@ -615,16 +752,131 @@ pub fn pad_message_wire(
     if block == 0 {
         return Err("blockSize must be in 1..65535".into());
     }
-    let packet = crate::message::parse(wire, false)?;
-    crate::message::encode(
-        packet,
-        crate::message::EncodeOptions {
-            strip_message_authentication: false,
-            invalidate_rrsets: Vec::new(),
-            pad_block_size: Some(block),
-            pad_udp_payload_size: udp_payload_size,
-        },
-    )
+
+    let msg = Message::from_slice(wire).map_err(|e| e.to_string())?;
+    let (q_sec, ans_sec, auth_sec, mut add_sec) = msg.sections().map_err(|e| e.to_string())?;
+    let est_cap = wire
+        .len()
+        .max(usize::from(block))
+        .saturating_add(32)
+        .min(65535);
+    let Ok(mut b) = MessageBuilder::from_target(StaticCompressor::new(Vec::with_capacity(est_cap)));
+    b.header_mut().set_id(msg.header().id());
+    b.set_push_limit(65536);
+
+    let mut qb = b.question();
+    for q in q_sec {
+        let q = q.map_err(|e| e.to_string())?;
+        qb.push((q.qname(), q.qtype(), q.qclass()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut ab = qb.answer();
+    for raw in ans_sec {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        if rr.rtype() == Rtype::OPT {
+            return Err("OPT only allowed in additional section".into());
+        }
+        validate_wire_rr(&rr)?;
+        ab.push((rr.owner(), rr.class(), rr.ttl(), rr.data()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut auth_b = ab.authority();
+    for raw in auth_sec {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        if rr.rtype() == Rtype::OPT {
+            return Err("OPT only allowed in additional section".into());
+        }
+        validate_wire_rr(&rr)?;
+        auth_b
+            .push((rr.owner(), rr.class(), rr.ttl(), rr.data()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut add_b = auth_b.additional();
+    let mut opt_count = 0usize;
+    let mut pending_opt: Option<(u16, u32, Vec<u8>)> = None;
+
+    for raw in add_sec.by_ref() {
+        let rr = raw
+            .map_err(|e| e.to_string())?
+            .into_any_record::<AllRecordData<_, ParsedName<_>>>()
+            .map_err(|e| e.to_string())?;
+        if rr.rtype() == Rtype::OPT {
+            opt_count += 1;
+            if opt_count > 1 {
+                return Err("multiple OPT records".into());
+            }
+            if !rr.owner().is_root() {
+                return Err("OPT owner must be root".into());
+            }
+            let mut kept_opts = Vec::new();
+            if let AllRecordData::Opt(opt) = rr.data() {
+                let slice_opt = opt.for_slice_ref();
+                edns::validate_options(&slice_opt)?;
+                for item in slice_opt.iter::<UnknownOptData<_>>() {
+                    let item = item.map_err(|e| e.to_string())?;
+                    let code = item.code().to_int();
+                    if code == 12 {
+                        continue;
+                    }
+                    kept_opts.extend_from_slice(&code.to_be_bytes());
+                    kept_opts.extend_from_slice(&item.compose_len().to_be_bytes());
+                    kept_opts.extend_from_slice(item.data());
+                }
+            }
+            let udp_size = udp_payload_size.unwrap_or(rr.class().to_int());
+            pending_opt = Some((udp_size, rr.ttl().as_secs(), kept_opts));
+            continue;
+        }
+        validate_wire_rr(&rr)?;
+        add_b
+            .push((rr.owner(), rr.class(), rr.ttl(), rr.data()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    if add_sec.pos() != wire.len() {
+        return Err("trailing bytes after DNS message".into());
+    }
+
+    let (udp_size, opt_ttl, mut opt_bytes) =
+        pending_opt.unwrap_or_else(|| (udp_payload_size.unwrap_or(1232), 0, Vec::new()));
+    let base_len = add_b.as_slice().len() + 11 + opt_bytes.len() + 4;
+    let blk = usize::from(block);
+    let rem = base_len % blk;
+    let pad_len = if rem == 0 { 0 } else { blk - rem };
+    if base_len + pad_len > 65535 {
+        return Err("padded DNS message exceeds 65535 bytes".into());
+    }
+    opt_bytes.reserve(4 + pad_len);
+    opt_bytes.extend_from_slice(&12u16.to_be_bytes());
+    opt_bytes.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    opt_bytes.resize(opt_bytes.len() + pad_len, 0);
+
+    let opt_data =
+        UnknownRecordData::from_octets(Rtype::OPT, opt_bytes).map_err(|e| e.to_string())?;
+    add_b
+        .push((
+            Name::root_slice(),
+            Class::from_int(udp_size),
+            Ttl::from_secs(opt_ttl),
+            &opt_data,
+        ))
+        .map_err(|e| e.to_string())?;
+
+    let mut out = add_b.finish().into_target();
+    out[2..4].copy_from_slice(&flags.to_be_bytes());
+    if out.len() > 65535 {
+        return Err("DNS message exceeds 65535 bytes".into());
+    }
+    Ok(out)
 }
 
 pub struct SanitizedDohResponse {

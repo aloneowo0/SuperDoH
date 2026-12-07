@@ -1857,3 +1857,78 @@ fn ech_rewrite_preserves_alias_skips_third_party_targets_and_cleans_no_default_a
     let tp_keys: Vec<u64> = tp_params.iter().map(|p| p["key"].as_u64().unwrap()).collect();
     assert_eq!(tp_keys, vec![1, 4]);
 }
+
+#[test]
+fn svcb_remove_param_prunes_mandatory_and_ech_filter_reassembles() {
+    let mut params = vec![
+        svcb::Param { key: 0, data: vec![0, 4, 0, 6] },
+        svcb::Param { key: 1, data: vec![2, b'h', b'2'] },
+        svcb::Param { key: 4, data: vec![1, 1, 1, 1] },
+        svcb::Param { key: 6, data: vec![0; 16] },
+    ];
+    assert!(svcb::remove_param(&mut params, 4));
+    assert_eq!(params[0].key, 0);
+    assert_eq!(params[0].data, vec![0, 6]);
+    assert!(svcb::remove_param(&mut params, 6));
+    assert_eq!(params.iter().map(|p| p.key).collect::<Vec<_>>(), vec![1]);
+
+    let make_entry = |id: u8, name: &[u8]| -> Vec<u8> {
+        let mut contents = vec![id, 0x00, 0x20, 0x00, 32];
+        contents.extend_from_slice(&[id; 32]);
+        contents.extend_from_slice(&[0x00, 0x04, 0x00, 0x01, 0x00, 0x01, 64, name.len() as u8]);
+        contents.extend_from_slice(name);
+        contents.extend_from_slice(&[0x00, 0x00]);
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&0xfe0du16.to_be_bytes());
+        entry.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        entry.extend_from_slice(&contents);
+        entry
+    };
+    let e1 = make_entry(1, b"alpha.example");
+    let e2 = make_entry(2, b"beta.example");
+    let mut list = Vec::new();
+    list.extend_from_slice(&((e1.len() + e2.len()) as u16).to_be_bytes());
+    list.extend_from_slice(&e1);
+    list.extend_from_slice(&e2);
+
+    let filtered = crate::ech::filter_ech_config_list_bytes(&list, Some("BETA.EXAMPLE.")).unwrap();
+    let reparsed = crate::ech::parse_ech_config_list_bytes(&filtered.bytes).unwrap();
+    assert_eq!(reparsed.configs.len(), 1);
+    assert!(matches!(&reparsed.configs[0], crate::ech::ParsedEchConfigDto::Known { config_id: 2, public_name, .. } if public_name == "beta.example"));
+}
+
+#[test]
+fn build_query_with_options_and_pad_message_wire_are_zero_json() {
+    use crate::wire_ops;
+
+    let q_wire = wire_ops::build_query_with_options_wire(
+        "fast.example",
+        65,
+        0x1337,
+        0x0100,
+        1,
+        true,
+        4096,
+        true,
+        Some("203.0.114.99"),
+        24,
+        56,
+        None,
+        0,
+        0,
+        Some(128),
+        false,
+    )
+    .unwrap();
+    assert_eq!(q_wire.len() % 128, 0);
+    let bin = validation::inspect_wire_bin(&q_wire, None).unwrap();
+    assert_eq!(u16::from_be_bytes([bin[0], bin[1]]), 0x1337);
+    assert_ne!(bin[14] & 2, 0); // has_edns
+    assert_ne!(bin[14] & 4, 0); // DO=1
+    assert_ne!(bin[14] & 8, 0); // client_ecs
+
+    let padded = wire_ops::pad_message_wire(&q_wire, Some(256), Some(1400)).unwrap();
+    assert_eq!(padded.len() % 256, 0);
+    let parsed = message::parse(&padded, false).unwrap();
+    assert_eq!(parsed.additional[0].class, 1400);
+}

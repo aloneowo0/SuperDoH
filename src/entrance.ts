@@ -3,15 +3,7 @@
  * local reserved/private domain matching, and egress wire hygiene.
  */
 
-import {
-  TYPES,
-  edns,
-  normalizeDomainName,
-  parse,
-  type DecodedEcs,
-  type Edns,
-  type ParsedMessage,
-} from '@superdoh/dns';
+import { inspect, normalizeDomainName, type DnsPacketView } from '@superdoh/dns';
 import {
   DNS_MEDIA_TYPE,
   createDohResponse,
@@ -257,65 +249,45 @@ export async function parseBinaryDohRequest(
     return null;
   }
 
-  let queryMsg: ParsedMessage;
+  let pkt: DnsPacketView;
   try {
-    queryMsg = parse(wire);
+    pkt = inspect(wire);
   } catch {
     return null;
   }
 
-  if (queryMsg.isResponse || queryMsg.questions.length === 0) {
+  if (
+    pkt.isResponse ||
+    pkt.qdcount === 0 ||
+    pkt.qname === null ||
+    pkt.qtype === null ||
+    pkt.qclass === null
+  ) {
     return null;
   }
 
-  const q0 = queryMsg.questions[0]!;
-  const qname = normalizeDomainName(q0.name);
-  const qtype = q0.rtype;
-  const qclass = q0.class;
-  const opcode = queryMsg.opcode;
-
-  let ednsInfo: Edns | null = null;
-  let ecsInfo: DecodedEcs | null = null;
-  let ednsMalformed = false;
-
-  for (let i = 0; i < queryMsg.additional.length; i++) {
-    const rr = queryMsg.additional[i]!;
-    if (rr.rtype === TYPES.OPT && normalizeDomainName(rr.name) !== '.') {
-      ednsMalformed = true;
-      break;
-    }
-  }
-
-  if (!ednsMalformed) {
-    try {
-      ednsInfo = edns.get(queryMsg);
-      ecsInfo = ednsInfo !== null ? edns.ecs.get(queryMsg) : null;
-    } catch {
-      ednsMalformed = true;
-    }
-  }
-
-  const clientHadOpt =
-    ednsInfo !== null || queryMsg.additional.some((rr) => rr.rtype === TYPES.OPT);
-  const ednsVersion = ednsInfo !== null ? ednsInfo.version : null;
+  const qname = normalizeDomainName(pkt.qname);
+  const qtype = pkt.qtype;
+  const qclass = pkt.qclass;
+  const opcode = pkt.opcode;
+  const clientHadOpt = pkt.hasEdns;
+  const ednsVersion = pkt.ednsVersion;
+  const ecsInfo = pkt.clientEcs;
   const hasClientEcs = ecsInfo !== null;
   const clientEcsOptOut = ecsInfo !== null && ecsInfo.sourcePrefix === 0;
 
   let protocolErrorRcode: number | null = null;
-  if (ednsMalformed) {
-    protocolErrorRcode = 1;
-  } else if (ednsVersion !== null && ednsVersion > 0) {
+  if (ednsVersion !== null && ednsVersion > 0) {
     protocolErrorRcode = 16;
   } else if (opcode !== 0) {
     protocolErrorRcode = 4;
   } else if (
-    queryMsg.questions.length > 1 ||
-    queryMsg.answers.length > 0 ||
-    queryMsg.authority.length > 0 ||
-    queryMsg.truncated ||
-    queryMsg.rcode !== 0 ||
-    (ednsInfo !== null && ednsInfo.extendedRcode !== 0) ||
-    queryMsg.additional.some((rr) => rr.rtype !== TYPES.OPT) ||
+    pkt.qdcount > 1 ||
+    pkt.ancount > 0 ||
+    pkt.nscount > 0 ||
+    pkt.truncated ||
+    pkt.rcode !== 0 ||
+    pkt.arcount > (pkt.hasEdns ? 1 : 0) ||
     (ecsInfo !== null && ecsInfo.scopePrefix !== 0)
   ) {
     protocolErrorRcode = 1;
@@ -325,7 +297,7 @@ export async function parseBinaryDohRequest(
 
   return {
     wire,
-    query: queryMsg,
+    id: pkt.id,
     qname,
     qtype,
     qclass,

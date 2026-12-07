@@ -192,19 +192,25 @@ fn validate_option_ref(code: u16, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn validate_options(opt: &Opt<&[u8]>) -> Result<(), String> {
-    let mut seen_ecs = false;
+    let _ = validate_options_with_ecs(opt)?;
+    Ok(())
+}
+
+pub fn validate_options_with_ecs(opt: &Opt<&[u8]>) -> Result<Option<Ecs>, String> {
+    let mut ecs_out: Option<Ecs> = None;
     for item in opt.iter::<UnknownOptData<_>>() {
         let item = item.map_err(|e| e.to_string())?;
         let code = item.code().to_int();
         if code == 8 {
-            if seen_ecs {
+            if ecs_out.is_some() {
                 return Err("duplicate ECS option in OPT record".into());
             }
-            seen_ecs = true;
+            ecs_out = Some(decode_ecs(item.data())?);
+            continue;
         }
         validate_option_ref(code, item.data())?;
     }
-    Ok(())
+    Ok(ecs_out)
 }
 
 pub fn decode_options(opt: &Opt<&[u8]>) -> Result<Vec<EdnsOption>, String> {

@@ -219,17 +219,34 @@ export interface ErrorReplyOptions {
 export interface Validation {
   valid: true;
   id: number;
+  flags: number;
+  opcode: number;
   isResponse: boolean;
+  truncated: boolean;
   rcode: number;
   questionCount: number;
   answerCount: number;
+  qdcount: number;
+  ancount: number;
+  nscount: number;
+  arcount: number;
+  qname: string | null;
+  qtype: number | null;
+  qclass: number | null;
+  hasEdns: boolean;
+  ednsVersion: number | null;
+  ednsUdpPayload: number | null;
+  ednsDnssecOk: boolean;
+  clientEcs: DecodedEcs | null;
+  minAnswerTtl: number | null;
 }
 
 export interface ExtractedIp {
   name: string;
   rtype: number;
   address: string;
-  bytes: number[];
+  bytes: Uint8Array;
+  ttl: number;
 }
 
 export interface HttpsSummary {

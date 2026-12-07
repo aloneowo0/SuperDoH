@@ -4,18 +4,16 @@
  */
 
 import {
-  SVC_PARAMS,
   TYPES,
-  edns,
   edit,
   ip,
   normalizeDomainName,
-  parse,
+  reply,
   sanitizeDohResponseWire,
-  svcb,
-  type DnsRecord,
+  type DnsEditor,
   type ExtractedIp,
 } from '@superdoh/dns';
+import { inspectHttps } from '@superdoh/dns/ech';
 import { getOrLoadCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
 import { CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
@@ -28,6 +26,7 @@ import {
 } from './edns.js';
 import type {
   AddressSet,
+  CachedEchConfig,
   CompiledCidrs,
   Env,
   ParsedBinaryDohRequest,
@@ -205,7 +204,7 @@ function filterValidIpBytes(
   for (let i = 0; i < ips.length; i++) {
     const item = ips[i]!;
     if (item.rtype !== expectedRtype || item.bytes.length !== expectedLen) continue;
-    const bytes = Uint8Array.from(item.bytes);
+    const bytes = item.bytes;
     if (matchCompiledBytes(bytes, blockedCidrs)) continue;
     if (groupCidrs !== null && !matchCompiledBytes(bytes, groupCidrs)) continue;
     const key = bytesKey(bytes);
@@ -222,26 +221,18 @@ export function extractValidRecordTtl(
   expectedRtype: number,
   groupCidrs: CompiledCidrs | null,
   blockedCidrs: CompiledCidrs,
+  ips?: readonly ExtractedIp[],
 ): number | null {
   let minTtl = Number.POSITIVE_INFINITY;
   try {
-    const parsed = parse(responseWire);
-    for (let i = 0; i < parsed.answers.length; i++) {
-      const rr = parsed.answers[i]!;
-      if (rr.rtype !== expectedRtype) continue;
-      let addrStr: string | undefined;
-      if (expectedRtype === TYPES.A && 'A' in rr.rdata) {
-        addrStr = rr.rdata.A.addr;
-      } else if (expectedRtype === TYPES.AAAA && 'Aaaa' in rr.rdata) {
-        addrStr = rr.rdata.Aaaa.addr;
-      }
-      if (!addrStr) continue;
-      const bytes = ip.parseBytes(addrStr);
-      if (!bytes) continue;
-      if (matchCompiledBytes(bytes, blockedCidrs)) continue;
-      if (groupCidrs !== null && !matchCompiledBytes(bytes, groupCidrs)) continue;
-      if (rr.ttl < minTtl) {
-        minTtl = rr.ttl;
+    const extracted = ips ?? ip.extract(responseWire, expectedRtype);
+    for (let i = 0; i < extracted.length; i++) {
+      const item = extracted[i]!;
+      if (item.rtype !== expectedRtype) continue;
+      if (matchCompiledBytes(item.bytes, blockedCidrs)) continue;
+      if (groupCidrs !== null && !matchCompiledBytes(item.bytes, groupCidrs)) continue;
+      if (item.ttl < minTtl) {
+        minTtl = item.ttl;
       }
     }
   } catch {
@@ -358,6 +349,7 @@ async function resolvePreferredDomain(
             TYPES.A,
             groupCidrs,
             config.blockedCidrs,
+            res4.ips,
           );
           if (ttl4 !== null && ttl4 < minTtl) {
             minTtl = ttl4;
@@ -374,6 +366,7 @@ async function resolvePreferredDomain(
             TYPES.AAAA,
             groupCidrs,
             config.blockedCidrs,
+            res6.ips,
           );
           if (ttl6 !== null && ttl6 < minTtl) {
             minTtl = ttl6;
@@ -825,28 +818,20 @@ export async function resolveAddressSet(
   );
 }
 
-function isServiceModeHttps(record: DnsRecord): record is DnsRecord & {
-  rdata: { Https: { priority: number; target: string; params: Array<{ key: number; data: number[] | Uint8Array }> } };
-} {
-  return record.rtype === TYPES.HTTPS && 'Https' in record.rdata && record.rdata.Https.priority > 0;
+export interface HttpsEchOverride {
+  readonly config: CachedEchConfig;
+  readonly forceAlpn: boolean;
 }
 
-function pruneMandatoryHints(record: DnsRecord, keepV4Hint: boolean, keepV6Hint: boolean): void {
-  const mandatory = svcb.getParam(record, SVC_PARAMS.MANDATORY);
-  if (!Array.isArray(mandatory)) return;
+const EMPTY_IP_BYTES = new Uint8Array(0);
 
-  const filtered = mandatory.filter((key) => {
-    if (key === SVC_PARAMS.IPV4HINT && !keepV4Hint) return false;
-    if (key === SVC_PARAMS.IPV6HINT && !keepV6Hint) return false;
-    return true;
-  });
-
-  if (filtered.length === mandatory.length) return;
-  if (filtered.length === 0) {
-    svcb.removeParam(record, SVC_PARAMS.MANDATORY);
-  } else {
-    svcb.setParam(record, SVC_PARAMS.MANDATORY, filtered);
+function concatIpBytes(list: readonly Uint8Array[], stride: 4 | 16): Uint8Array {
+  if (list.length === 0) return EMPTY_IP_BYTES;
+  const out = new Uint8Array(list.length * stride);
+  for (let i = 0; i < list.length; i++) {
+    out.set(list[i]!, i * stride);
   }
+  return out;
 }
 
 /**
@@ -859,32 +844,35 @@ export function buildH3Ipv6HttpsWire(
   v6Bytes: readonly Uint8Array[],
   ttl: number = 300,
 ): Uint8Array {
-  const emptyWire = buildIpResponseWire(clientWire, TYPES.HTTPS, [], ttl, 0);
+  const emptyWire = reply.nodata(clientWire, { ttl });
   if (v6Bytes.length === 0) {
     return emptyWire;
   }
-  const v6Strings = v6Bytes.map(formatIpv6);
+  let editor: DnsEditor | undefined;
   try {
-    const editor = edit(emptyWire);
+    editor = edit(emptyWire);
     editor.https(qname, {
       priority: 1,
       target: '.',
       ttl,
       alpn: ['h3', 'h2'],
-      ipv6Hint: v6Strings,
+      ipv6Hint: v6Bytes.map(formatIpv6),
     });
     return editor.toResponseWire(clientWire) ?? emptyWire;
   } catch {
     return emptyWire;
+  } finally {
+    editor?.dispose();
   }
 }
 
 /**
- * Synchronously apply an `AddressSet` across `A`, `AAAA`, and `HTTPS(65)` responses:
+ * Synchronously apply an `AddressSet` (and optional `HTTPS(65)` ECH config) across `A`, `AAAA`,
+ * and `HTTPS(65)` responses in a single zero-JSON `WasmPacket` pass:
  * - `A`: flat `A` response with `addressSet.v4`.
  * - `AAAA`: flat `AAAA` response with `addressSet.v6` (empty `NOERROR` when `v6` is empty).
- * - `HTTPS(65)`: updates `ipv4hint`/`ipv6hint` on ServiceMode records, flattens CNAMEs to `qname`,
- *   prunes `mandatory` keys 4/6 when absent, or strips CNAME/AliasMode to clean empty `NOERROR`.
+ * - `HTTPS(65)`: flattens CNAME/AliasMode to `qname`, injects optional ECH/ALPN, updates `ipv4hint`/`ipv6hint`
+ *   (automatically pruning `mandatory` keys 2/4/6 in WASM), or strips CNAME/AliasMode to clean empty `NOERROR`.
  *   When `h3Ipv6OnlyHint` is true, synthesizes `1 . alpn="h3,h2" ipv6hint=<v6>` (or empty `NOERROR` if `v6` is empty).
  */
 export function applyAddressSetToResponse(
@@ -893,88 +881,99 @@ export function applyAddressSetToResponse(
   addressSet: AddressSet,
   preserveEmptyV6 = false,
   h3Ipv6OnlyHint = false,
+  echOverride: HttpsEchOverride | null = null,
 ): Uint8Array {
   if (clientReq.qtype === TYPES.A) {
-    return buildIpResponseWire(clientReq.query, TYPES.A, addressSet.v4, addressSet.ttl, 0);
+    return buildIpResponseWire(clientReq.wire, TYPES.A, addressSet.v4, addressSet.ttl, 0);
   }
 
   if (clientReq.qtype === TYPES.AAAA) {
-    return buildIpResponseWire(clientReq.query, TYPES.AAAA, addressSet.v6, addressSet.ttl, 0);
+    return buildIpResponseWire(clientReq.wire, TYPES.AAAA, addressSet.v6, addressSet.ttl, 0);
   }
 
   if (clientReq.qtype !== TYPES.HTTPS) {
-    return responseWire ?? buildIpResponseWire(clientReq.wire, clientReq.qtype, [], addressSet.ttl, 0);
+    return responseWire ?? reply.nodata(clientReq.wire, { ttl: addressSet.ttl });
   }
 
   if (h3Ipv6OnlyHint) {
     return buildH3Ipv6HttpsWire(clientReq.wire, clientReq.qname, addressSet.v6, addressSet.ttl);
   }
 
+  const synthesizeWithEch = (): Uint8Array => {
+    const emptyWire = reply.nodata(clientReq.wire, { ttl: addressSet.ttl });
+    if (echOverride === null) {
+      return emptyWire;
+    }
+    const alpn = echOverride.config.alpn.length > 0 ? echOverride.config.alpn : ['h2'];
+    const v4Strings = addressSet.v4.length > 0 ? addressSet.v4.map(formatIpv4) : undefined;
+    const v6Strings = addressSet.v6.length > 0 ? addressSet.v6.map(formatIpv6) : undefined;
+    let synthEditor: DnsEditor | undefined;
+    try {
+      synthEditor = edit(emptyWire);
+      synthEditor.https(clientReq.qname, {
+        priority: 1,
+        target: '.',
+        ttl: addressSet.ttl,
+        alpn,
+        ech: echOverride.config.base64,
+        ...(v4Strings !== undefined ? { ipv4Hint: v4Strings } : {}),
+        ...(v6Strings !== undefined ? { ipv6Hint: v6Strings } : {}),
+      });
+      return synthEditor.toResponseWire(clientReq.wire) ?? emptyWire;
+    } catch {
+      return emptyWire;
+    } finally {
+      synthEditor?.dispose();
+    }
+  };
+
   if (responseWire === null) {
-    return buildIpResponseWire(clientReq.wire, TYPES.HTTPS, [], addressSet.ttl, 0);
+    return synthesizeWithEch();
   }
 
+  let editor: DnsEditor | undefined;
   try {
-    const editor = edit(responseWire);
-    if (edns.getRcode(editor.message) !== 0) {
+    const summary = inspectHttps(responseWire);
+    if (summary.rcode !== 0) {
       return responseWire;
     }
 
-    editor.message.id = clientReq.query.id;
-    const hasServiceMode = editor.message.answers.some((rr) => isServiceModeHttps(rr));
-
-    if (!hasServiceMode) {
-      editor.remove({ section: 'answers', rtype: TYPES.CNAME });
-      editor.remove({
-        section: 'answers',
-        rtype: TYPES.HTTPS,
-        predicate: (rr) => 'Https' in rr.rdata && rr.rdata.Https.priority === 0,
-      });
-      const cleanEmpty = editor.toResponseWire(clientReq.wire);
-      return cleanEmpty ?? buildIpResponseWire(clientReq.wire, TYPES.HTTPS, [], addressSet.ttl, 0);
+    if (summary.serviceModeCount === 0) {
+      if (echOverride !== null) {
+        return synthesizeWithEch();
+      }
+      editor = edit(responseWire);
+      editor.alignToQuery(clientReq.wire).flattenHttps(clientReq.qname);
+      return (
+        editor.toResponseWire(clientReq.wire) ??
+        reply.nodata(clientReq.wire, { ttl: addressSet.ttl })
+      );
     }
 
-    const v4Strings = addressSet.v4.map(formatIpv4);
-    const v6Strings = addressSet.v6.map(formatIpv6);
-    const hasV4 = v4Strings.length > 0;
-    const hasV6 = v6Strings.length > 0;
+    editor = edit(responseWire);
+    editor.alignToQuery(clientReq.wire).flattenHttps(clientReq.qname);
 
-    editor.remove({ section: 'answers', rtype: TYPES.CNAME });
-    editor.remove({
-      section: 'answers',
-      rtype: TYPES.HTTPS,
-      predicate: (rr) => 'Https' in rr.rdata && rr.rdata.Https.priority === 0,
-    });
-    editor.rename(clientReq.qname, { section: 'answers', rtype: TYPES.HTTPS });
+    if (echOverride !== null) {
+      const fallbackAlpn = echOverride.config.alpn.length > 0 ? echOverride.config.alpn : ['h2'];
+      const effectiveAlpn =
+        echOverride.forceAlpn || summary.alpn.length === 0 ? fallbackAlpn : summary.alpn;
+      editor.ech(echOverride.config.base64, {
+        alpn: effectiveAlpn,
+        overrideAlpn: true,
+      });
+    }
 
-    editor.mutate((msg) => {
-      const invalidated = [];
-      for (let i = 0; i < msg.answers.length; i++) {
-        const rr = msg.answers[i]!;
-        if (!isServiceModeHttps(rr)) continue;
-        if (rr.rdata.Https.target !== '.') {
-          rr.rdata.Https.target = '.';
-        }
-        if (hasV4) {
-          svcb.setParam(rr, SVC_PARAMS.IPV4HINT, v4Strings);
-        } else {
-          svcb.removeParam(rr, SVC_PARAMS.IPV4HINT);
-        }
-        const hadV6Hint = svcb.getParam(rr, SVC_PARAMS.IPV6HINT) !== undefined;
-        if (hasV6) {
-          svcb.setParam(rr, SVC_PARAMS.IPV6HINT, v6Strings);
-        } else if (!preserveEmptyV6) {
-          svcb.removeParam(rr, SVC_PARAMS.IPV6HINT);
-        }
-        pruneMandatoryHints(rr, hasV4, hasV6 || (preserveEmptyV6 && hadV6Hint));
-        invalidated.push({ name: rr.name, rtype: rr.rtype, class: rr.class });
-      }
-      return invalidated;
+    const v4Packed = concatIpBytes(addressSet.v4, 4);
+    const v6Packed = concatIpBytes(addressSet.v6, 16);
+    editor.httpsHints({
+      ipv4: v4Packed.byteLength > 0 ? v4Packed : null,
+      ipv6: v6Packed.byteLength > 0 ? v6Packed : preserveEmptyV6 ? undefined : null,
     });
 
-    const encoded = editor.toResponseWire(clientReq.wire);
-    return encoded ?? responseWire;
+    return editor.toResponseWire(clientReq.wire) ?? responseWire;
   } catch {
     return responseWire;
+  } finally {
+    editor?.dispose();
   }
 }

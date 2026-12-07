@@ -1,4 +1,4 @@
-import type { ExtractedIp, ParsedMessage } from '@superdoh/dns';
+import type { ExtractedIp } from '@superdoh/dns';
 import type { ConnectFn } from '@superdoh/ech-probe';
 
 export type Ipv6Interval = readonly [bigint, bigint];
@@ -78,7 +78,7 @@ export interface Env {
 
 export interface ParsedBinaryDohRequest {
   readonly wire: Uint8Array;
-  readonly query: ParsedMessage;
+  readonly id: number;
   readonly qname: string;
   readonly qtype: number;
   readonly qclass: number;
