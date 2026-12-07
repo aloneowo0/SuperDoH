@@ -562,10 +562,58 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       name: 'quad9',
       url: 'https://dns12.quad9.net/dns-query',
     });
+    assert.deepEqual(cfg.upstreams.meta, {
+      name: 'google-dot',
+      url: 'tls://8.8.8.8:853',
+    });
     assert.equal(cfg.upstreams.primaryGraceMs, 10);
     assert.ok(cfg.upstreams.hardTimeoutMs > 0);
     assert.match(cfg.upstreams.primary.url, /^(?:https|tls|dot|tcp):\/\//);
     assert.match(cfg.upstreams.fallback.url, /^(?:https|tls|dot|tcp):\/\//);
+    assert.match(cfg.upstreams.meta.url, /^(?:https|tls|dot|tcp):\/\//);
+
+    // resolveMetaUpstream & applyEnvUpstreams compatibility rules
+    assert.deepEqual(configMod.resolveMetaUpstream(cfg, {}), {
+      target: { name: 'google-dot', url: 'tls://8.8.8.8:853' },
+      allowPrimaryFallback: true,
+    });
+    assert.deepEqual(
+      configMod.resolveMetaUpstream(cfg, { META_UPSTREAM: 'tcp://8.8.8.8:53' }),
+      {
+        target: { name: 'meta-env', url: 'tcp://8.8.8.8:53' },
+        allowPrimaryFallback: false,
+      },
+    );
+    assert.deepEqual(
+      configMod.resolveMetaUpstream(cfg, { PRIMARY_UPSTREAM: 'https://custom-doh.test/dns-query' }),
+      {
+        target: { name: 'primary-env', url: 'https://custom-doh.test/dns-query' },
+        allowPrimaryFallback: false,
+      },
+    );
+    assert.deepEqual(
+      configMod.resolveMetaUpstream(cfg, { PRIMARY_UPSTREAM: 'tls://9.9.9.9:853' }),
+      {
+        target: { name: 'primary-env', url: 'tls://9.9.9.9:853' },
+        allowPrimaryFallback: false,
+      },
+    );
+    assert.deepEqual(
+      configMod.resolveMetaUpstream(cfg, {
+        PRIMARY_UPSTREAM: 'https://custom-doh.test/dns-query',
+        META_UPSTREAM: 'tls://8.8.4.4:853',
+      }),
+      {
+        target: { name: 'meta-env', url: 'tls://8.8.4.4:853' },
+        allowPrimaryFallback: false,
+      },
+    );
+    const appliedCfg = configMod.applyEnvUpstreams(cfg, {
+      PRIMARY_UPSTREAM: ' https://custom-doh.test/dns-query ',
+      META_UPSTREAM: ' tcp://127.0.0.1:5353 ',
+    });
+    assert.equal(appliedCfg.upstreams.primary.url, 'https://custom-doh.test/dns-query');
+    assert.equal(appliedCfg.upstreams.meta.url, 'tcp://127.0.0.1:5353');
 
     assert.equal(cfg.ecsPrefix4, 24);
     assert.equal(cfg.ecsPrefix6, 56);

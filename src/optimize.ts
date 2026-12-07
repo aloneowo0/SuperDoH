@@ -16,6 +16,7 @@ import {
 import { inspectHttps } from '@superdoh/dns/ech';
 import { getOrLoadCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
+import { resolveMetaUpstream } from './config.js';
 import { CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
 import { GOOGLE_PROXY_RULES } from './data/google-proxy.js';
 import {
@@ -29,11 +30,12 @@ import type {
   CachedEchConfig,
   CompiledCidrs,
   Env,
+  MetaEcsGroup,
   ParsedBinaryDohRequest,
   ServiceGroup,
   WorkerConfig,
 } from './types.js';
-import { queryPrimaryFallback, querySingleUpstream } from './upstream.js';
+import { queryBatchUpstream, queryPrimaryFallback } from './upstream.js';
 
 const OPT_CACHE_NAMESPACE = 'opt';
 
@@ -403,7 +405,8 @@ async function resolvePreferredDomain(
   return fallbackFromStage1(group, effectiveV4Only, stage1Ips, config);
 }
 
-const META_SHARD_CDNINSTAGRAM_RE = /^(scontent|video|external|z-p4-scontent)-[^.]+\.cdninstagram\.com$/;
+const META_SHARD_CDNINSTAGRAM_RE =
+  /^(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-[^.]+\.cdninstagram\.com$/;
 const META_SHARD_REGION_FBCDN_RE =
   /^(scontent|video|external|static|z-m-scontent|z-p\d+-scontent|z-m-static)-[^.]+\.(xx|xy|xz)\.fbcdn\.net$/;
 const META_SHARD_WHATSAPP_RE = /^media-[^.]+\.cdn\.whatsapp\.net$/;
@@ -437,6 +440,22 @@ function isMetaFnaDomain(normalizedQname: string): boolean {
   return normalizedQname === 'fna.fbcdn.net' || normalizedQname.endsWith('.fna.fbcdn.net');
 }
 
+function buildMetaEcsTasks(
+  groups: readonly MetaEcsGroup[],
+  v4Only: boolean,
+): Array<{ subnet: string; rtype: number }> {
+  const tasks: Array<{ subnet: string; rtype: number }> = [];
+  for (const ecsGroup of groups) {
+    if (ecsGroup.v4 !== false) {
+      tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
+    }
+    if (!v4Only && ecsGroup.v6 !== false) {
+      tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.AAAA });
+    }
+  }
+  return tasks;
+}
+
 async function resolveMetaMultiRegion(
   qname: string,
   v4Only: boolean,
@@ -447,7 +466,8 @@ async function resolveMetaMultiRegion(
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
   const lookupDomain = canonicalizeMetaLookupDomain(normalizedQname);
-  const groupCidrs = isMetaFnaDomain(normalizedQname) ? null : META_CIDRS;
+  const isFna = isMetaFnaDomain(lookupDomain);
+  const groupCidrs = isFna ? null : META_CIDRS;
   const ecsSig = config.metaEcsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
@@ -462,36 +482,43 @@ async function resolveMetaMultiRegion(
     serialize: serializeAddressSet,
     deserialize: deserializeAddressSet,
     loader: async () => {
-      const tasks: Array<{ subnet: string; rtype: number }> = [];
-      for (const ecsGroup of config.metaEcsGroups) {
-        if (ecsGroup.v4 !== false) {
-          tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
-        }
-        if (!v4Only && ecsGroup.v6 !== false) {
-          tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.AAAA });
-        }
-      }
+      const { target: metaTarget, allowPrimaryFallback } = resolveMetaUpstream(config, env);
+      const batchOpts = {
+        timeoutMs: config.preferredTimeoutMs,
+        blockedCidrs: config.blockedCidrs,
+        connectFn: env?.__DNS_CONNECT__,
+        maxConcurrent: META_MAX_CONCURRENT,
+      };
 
       const v4: Uint8Array[] = [];
       const v6: Uint8Array[] = [];
       const seen4 = new Set<string>();
       const seen6 = new Set<string>();
+      let socketFallbackActive = false;
 
-      for (let start = 0; start < tasks.length; start += META_MAX_CONCURRENT) {
-        const batch = tasks.slice(start, start + META_MAX_CONCURRENT);
-        const results = await Promise.all(
-          batch.map((task) => {
-            const queryWire = buildExplicitEcsQuery(lookupDomain, task.rtype, task.subnet, 24);
-            return querySingleUpstream(queryWire, config.upstreams.primary, {
-              timeoutMs: config.preferredTimeoutMs,
-              blockedCidrs: config.blockedCidrs,
-              connectFn: env?.__DNS_CONNECT__,
-            });
-          }),
+      const runGroupBatch = async (groups: readonly MetaEcsGroup[]): Promise<void> => {
+        const tasks = buildMetaEcsTasks(groups, v4Only);
+        if (tasks.length === 0) return;
+
+        const queryWires = tasks.map((task) =>
+          buildExplicitEcsQuery(lookupDomain, task.rtype, task.subnet, 24),
         );
 
-        for (let i = 0; i < batch.length; i++) {
-          const task = batch[i]!;
+        const activeTarget = socketFallbackActive ? config.upstreams.primary : metaTarget;
+        let results = await queryBatchUpstream(queryWires, activeTarget, batchOpts);
+
+        if (
+          !socketFallbackActive &&
+          allowPrimaryFallback &&
+          config.upstreams.primary.url !== metaTarget.url &&
+          results.every((r) => !r.ok && !r.filtered)
+        ) {
+          socketFallbackActive = true;
+          results = await queryBatchUpstream(queryWires, config.upstreams.primary, batchOpts);
+        }
+
+        for (let i = 0; i < tasks.length; i++) {
+          const task = tasks[i]!;
           const res = results[i]!;
           if (!res.ok || res.classification !== 'positive') continue;
           const isV4 = task.rtype === TYPES.A;
@@ -504,6 +531,15 @@ async function resolveMetaMultiRegion(
             isV4 ? v4 : v6,
           );
         }
+      };
+
+      const primaryGroups = isFna ? config.metaEcsGroups.slice(0, 1) : config.metaEcsGroups;
+      await runGroupBatch(primaryGroups);
+
+      // FNA hostnames encode physical ISP PoPs, so 1 region (A+AAAA) suffices in the common case;
+      // fall back to remaining regions only if the first region yields no usable IP at all.
+      if (isFna && v4.length === 0 && v6.length === 0 && config.metaEcsGroups.length > 1) {
+        await runGroupBatch(config.metaEcsGroups.slice(1));
       }
 
       const value: AddressSet = {

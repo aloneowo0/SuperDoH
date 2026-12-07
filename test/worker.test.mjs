@@ -362,6 +362,9 @@ let echProbeCalls = 0;
 let metaMode: 'normal' | 'fbcdn-only' | 'fail-first-then-normal' | 'fail-all' | 'alt' | 'slow-normal' = 'normal';
 let metaProbeDelayMs = 0;
 let dnsConnectCalls: Array<{ hostname: string; port: number; secureTransport: string }> = [];
+let metaPipelineWriteCalls = 0;
+let metaPipelineWrittenFrames: Array<{ id: number; name: string; rtype: number; ecs: string | null }> = [];
+let metaPipelineSocketClosed = false;
 const fetchAborts: Array<{ host: string; aborted: boolean }> = [];
 const pendingWaitUntils: Promise<unknown>[] = [];
 
@@ -432,6 +435,131 @@ function testEchConnect(target: { hostname: string; port: number }) {
     return makeEchSocket(rawMetaEch, 60, false);
   }
   return makeEchSocket(rawMetaEch, metaProbeDelayMs, false);
+}
+
+function makeOfflineDnsConnect() {
+  return (target: { hostname: string; port: number }, opts?: { secureTransport?: 'on' | 'off' }) => {
+    dnsConnectCalls.push({
+      hostname: target.hostname,
+      port: target.port,
+      secureTransport: opts?.secureTransport ?? 'off',
+    });
+    const opened = Promise.reject(new Error('offline mock dns socket'));
+    void opened.catch(() => {});
+    return {
+      opened,
+      closed: Promise.resolve(),
+      readable: new ReadableStream<Uint8Array>({ start(c) { c.close(); } }),
+      writable: new WritableStream<Uint8Array>({ write() {} }),
+      close: () => Promise.resolve(),
+    };
+  };
+}
+
+function makeMetaPipelineMockConnect() {
+  const v4BySubnet: Record<string, string> = {
+    '218.102.0.0': '57.144.188.34',
+    '168.126.63.0': '57.145.20.34',
+    '210.130.1.0': '57.144.248.34',
+    '208.67.222.0': '57.144.96.34',
+  };
+  const v6BySubnet: Record<string, string> = {
+    '218.102.0.0': '2a03:2880:f35e:22:face:b00c:0:4420',
+    '168.126.63.0': '2a03:2880:f37c:22:face:b00c:0:4420',
+    '210.130.1.0': '2a03:2880:f38c:22:face:b00c:0:4420',
+    '208.67.222.0': '2a03:2880:f38a:22:face:b00c:0:4420',
+  };
+
+  return (target: { hostname: string; port: number }, opts?: { secureTransport?: 'on' | 'off' }) => {
+    dnsConnectCalls.push({
+      hostname: target.hostname,
+      port: target.port,
+      secureTransport: opts?.secureTransport ?? 'off',
+    });
+    metaPipelineSocketClosed = false;
+    let rCtrl: ReadableStreamDefaultController<Uint8Array>;
+    const framer = createTcpFramer();
+    return {
+      opened: Promise.resolve(),
+      closed: Promise.resolve(),
+      readable: new ReadableStream<Uint8Array>({ start(c) { rCtrl = c; } }),
+      writable: new WritableStream<Uint8Array>({
+        write(chunk) {
+          metaPipelineWriteCalls++;
+          const frames = framer.push(chunk);
+          const respFrames: Uint8Array[] = [];
+          for (const unframed of frames) {
+            const qMsg = dns.parse(unframed);
+            const q = qMsg.questions[0]!;
+            const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? null;
+            metaPipelineWrittenFrames.push({
+              id: qMsg.id,
+              name: q.name,
+              rtype: q.rtype,
+              ecs: ecsAddr,
+            });
+            const isFna = q.name.endsWith('.fna.fbcdn.net');
+            if (q.rtype === dns.TYPES.A) {
+              const addr = isFna ? '219.76.57.17' : (v4BySubnet[ecsAddr ?? ''] ?? '57.144.44.1');
+              const ipBytes = Uint8Array.from(addr.split('.').map(Number));
+              respFrames.push(
+                frameTcpMessage(
+                  dns.reply.ips(qMsg, [ipBytes], { rtype: dns.TYPES.A, ttl: 300, rcode: 0 }),
+                ),
+              );
+            } else {
+              const addr = isFna ? '2400:8900::17' : (v6BySubnet[ecsAddr ?? ''] ?? '2a03:2880:f35e:22:face:b00c:0:4420');
+              const ipBytes = dns.ip.parseBytes(addr)!;
+              respFrames.push(
+                frameTcpMessage(
+                  dns.reply.ips(qMsg, [ipBytes], { rtype: dns.TYPES.AAAA, ttl: 300, rcode: 0 }),
+                ),
+              );
+            }
+          }
+
+          if (respFrames.length === 0) return;
+          const order =
+            respFrames.length === 8
+              ? [7, 2, 5, 0, 6, 1, 4, 3]
+              : respFrames.map((_, idx) => respFrames.length - 1 - idx);
+          const ordered = order.map((idx) => respFrames[idx]!);
+          const total = ordered.reduce((acc, b) => acc + b.byteLength, 0);
+          const combined = new Uint8Array(total);
+          let off = 0;
+          for (const b of ordered) {
+            combined.set(b, off);
+            off += b.byteLength;
+          }
+
+          // Split 1-byte TCP header, mid-frame, and coalesced multi-frame chunks, keeping stream open.
+          const c1 = combined.subarray(0, 1);
+          const c2 = combined.subarray(1, Math.min(25, combined.byteLength));
+          const mid = Math.min(combined.byteLength, Math.max(25, Math.floor(combined.byteLength / 2)));
+          const c3 = combined.subarray(Math.min(25, combined.byteLength), mid);
+          const c4 = combined.subarray(mid);
+          setTimeout(() => {
+            try { rCtrl.enqueue(c1); } catch {}
+            setTimeout(() => {
+              try {
+                if (c2.byteLength > 0) rCtrl.enqueue(c2);
+                if (c3.byteLength > 0) rCtrl.enqueue(c3);
+              } catch {}
+              setTimeout(() => {
+                try {
+                  if (c4.byteLength > 0) rCtrl.enqueue(c4);
+                } catch {}
+              }, 5);
+            }, 5);
+          }, 5);
+        },
+      }),
+      close: () => {
+        metaPipelineSocketClosed = true;
+        return Promise.resolve();
+      },
+    };
+  };
 }
 
 function makeDotMockConnect() {
@@ -550,6 +678,9 @@ export default {
         echProbeCalls,
         clockOffsetMs,
         dnsConnectCalls,
+        metaPipelineWriteCalls,
+        metaPipelineWrittenFrames,
+        metaPipelineSocketClosed,
         fetchAborts,
       });
     }
@@ -573,6 +704,9 @@ export default {
         workerInvocations = 0;
         echProbeCalls = 0;
         dnsConnectCalls = [];
+        metaPipelineWriteCalls = 0;
+        metaPipelineWrittenFrames = [];
+        metaPipelineSocketClosed = false;
         fetchAborts.length = 0;
       }
       return Response.json({ clockOffsetMs });
@@ -619,7 +753,13 @@ export default {
     const effectiveEnv = {
       ...env,
       ...(env.__TEST_USE_ECH_MOCK__ ? { __ECH_CONNECT__: testEchConnect } : {}),
-      ...(env.__TEST_CONFIG_MODE__ === 'dot' ? { __DNS_CONNECT__: makeDotMockConnect() } : {}),
+      ...(env.__TEST_CONFIG_MODE__ === 'dot'
+        ? { __DNS_CONNECT__: makeDotMockConnect() }
+        : env.__TEST_CONFIG_MODE__ === 'meta-pipeline'
+          ? { __DNS_CONNECT__: makeMetaPipelineMockConnect() }
+          : env.__TEST_OFFLINE_DNS_SOCKET__
+            ? { __DNS_CONNECT__: makeOfflineDnsConnect() }
+            : {}),
     };
 
     const handler = getHandlerForEnv(effectiveEnv);
@@ -695,6 +835,13 @@ async function withSpyMiniflare(opts, fn) {
     ENTRANCE: opts.entrance ?? ENTRANCE,
     ...(opts.useEchMock !== false ? { __TEST_USE_ECH_MOCK__: true } : {}),
     ...(opts.configMode ? { __TEST_CONFIG_MODE__: opts.configMode } : {}),
+    ...(opts.useOfflineDnsFallback !== false &&
+    opts.configMode !== 'tcp' &&
+    opts.configMode !== 'dot' &&
+    opts.configMode !== 'meta-pipeline' &&
+    !opts.useRealDnsSocket
+      ? { __TEST_OFFLINE_DNS_SOCKET__: true }
+      : {}),
     ...(opts.extraBindings ?? {}),
   };
 
@@ -3520,7 +3667,8 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         ['external.xx.fbcdn.net', { v4: '57.144.44.22', v6: '2a03:2880:f327:22:face:b00c:0:1' }],
         ['z-m-scontent.xx.fbcdn.net', { v4: '57.144.44.23', v6: '2a03:2880:f327:23:face:b00c:0:1' }],
         ['mmx-ds.cdn.whatsapp.net', { v4: '57.144.44.31', v6: '2a03:2880:f327:31:face:b00c:0:1' }],
-        ['z-p3-scontent-nrt1-1.cdninstagram.com', { v4: '57.144.44.41', v6: '2a03:2880:f327:41:face:b00c:0:1' }],
+        ['z-p3-scontent.cdninstagram.com', { v4: '57.144.44.41', v6: '2a03:2880:f327:41:face:b00c:0:1' }],
+        ['graph-nrt1-1.cdninstagram.com', { v4: '57.144.44.42', v6: '2a03:2880:f327:42:face:b00c:0:1' }],
       ]);
 
       ctrl.setOutbound(async (req) => {
@@ -3913,8 +4061,9 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         [Array.from(dns.ip.parseBytes('2400:8900::17'))],
       );
       assert.equal(
-        upstreamQueries.some((q) => q.startsWith('scontent.fhkg4-1.fna.fbcdn.net:')),
-        true,
+        upstreamQueries.filter((q) => q.startsWith('scontent.fhkg4-1.fna.fbcdn.net:')).length,
+        2,
+        '*.fna.fbcdn.net must query only the first region (A + AAAA = 2 queries) when it returns valid IPs',
       );
 
       const bogonFnaA = await postDohWire(
@@ -3985,6 +4134,27 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           v6: '2a03:2880:f327:31:face:b00c:0:1',
           expectUpstreamQueries: 8,
         },
+        {
+          shard: 'z-p3-scontent-nrt1-1.cdninstagram.com',
+          canonical: 'z-p3-scontent.cdninstagram.com',
+          v4: '57.144.44.41',
+          v6: '2a03:2880:f327:41:face:b00c:0:1',
+          expectUpstreamQueries: 8,
+        },
+        {
+          shard: 'z-p3-scontent-hkg4-1.cdninstagram.com',
+          canonical: 'z-p3-scontent.cdninstagram.com',
+          v4: '57.144.44.41',
+          v6: '2a03:2880:f327:41:face:b00c:0:1',
+          expectUpstreamQueries: 8, // cached by z-p3-scontent-nrt1-1.cdninstagram.com above
+        },
+        {
+          shard: 'static-lax3-1.cdninstagram.com',
+          canonical: 'static.cdninstagram.com',
+          v4: '57.144.44.77',
+          v6: '2a03:2880:f327:77:face:b00c:0:1',
+          expectUpstreamQueries: 8, // cached by step 3 static.cdninstagram.com lookup
+        },
       ];
 
       let nextQueryId = 0x7010;
@@ -4043,10 +4213,10 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         );
       }
 
-      // 6. Unsupported shard prefix (z-p3-scontent-nrt1-1.cdninstagram.com) must NOT be rewritten
+      // 6. Unsupported shard prefix (graph-nrt1-1.cdninstagram.com) must NOT be rewritten
       const unsupportedIgA = await postDohWire(
         mf,
-        dns.query('z-p3-scontent-nrt1-1.cdninstagram.com', 'A', { id: nextQueryId++ }),
+        dns.query('graph-nrt1-1.cdninstagram.com', 'A', { id: nextQueryId++ }),
         { headers: cnHeaders, cf: { country: 'CN' } },
       );
       assert.deepEqual(
@@ -4054,17 +4224,330 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
           name: a.name,
           addr: a.rdata.A.addr,
         })),
-        [{ name: 'z-p3-scontent-nrt1-1.cdninstagram.com', addr: '57.144.44.41' }],
+        [{ name: 'graph-nrt1-1.cdninstagram.com', addr: '57.144.44.42' }],
       );
       assert.equal(
-        upstreamQueries.some((q) => q.startsWith('z-p3-scontent-nrt1-1.cdninstagram.com:')),
+        upstreamQueries.some((q) => q.startsWith('graph-nrt1-1.cdninstagram.com:')),
         true,
-        'unsupported z-p3-scontent-nrt1-1.cdninstagram.com must be queried verbatim upstream',
+        'unsupported graph-nrt1-1.cdninstagram.com must be queried verbatim upstream',
       );
       assert.equal(
-        upstreamQueries.some((q) => q.startsWith('z-p3-scontent.cdninstagram.com:')),
+        upstreamQueries.some((q) => q.startsWith('graph.cdninstagram.com:')),
         false,
       );
+    });
+  });
+
+  it('pipelines 8 Meta ECS queries over a single RFC 7766 DoT/TCP socket (1 write, out-of-order + fragmented responses, persistent socket)', async () => {
+    // 1. Default metaUpstream (tls://8.8.8.8:853) over mocked __DNS_CONNECT__
+    await withSpyMiniflare({ configMode: 'meta-pipeline' }, async (mf) => {
+      const cnHeaders = { 'CF-Connecting-IP': '123.153.84.60' };
+      const igA = await postDohWire(mf, dns.query('www.instagram.com', 'A', { id: 0x8001 }), {
+        headers: cnHeaders,
+        cf: { country: 'CN' },
+      });
+      assert.equal(igA.status, 200);
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await igA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['57.144.188.34', '57.145.20.34', '57.144.248.34', '57.144.96.34'],
+      );
+
+      const igAaaa = await postDohWire(mf, dns.query('www.instagram.com', 'AAAA', { id: 0x8002 }), {
+        headers: cnHeaders,
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await igAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+        [
+          '2a03:2880:f35e:22:face:b00c:0:4420',
+          '2a03:2880:f37c:22:face:b00c:0:4420',
+          '2a03:2880:f38c:22:face:b00c:0:4420',
+          '2a03:2880:f38a:22:face:b00c:0:4420',
+        ],
+      );
+
+      const stats = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.deepEqual(stats.dnsConnectCalls, [
+        { hostname: '8.8.8.8', port: 853, secureTransport: 'on' },
+      ]);
+      assert.equal(stats.metaPipelineWriteCalls, 1, 'All 8 queries must be written in 1 single write() call');
+      assert.equal(stats.metaPipelineWrittenFrames.length, 8);
+      assert.deepEqual(
+        stats.metaPipelineWrittenFrames.map((f) => f.id),
+        [0, 1, 2, 3, 4, 5, 6, 7],
+      );
+      assert.equal(
+        stats.metaPipelineSocketClosed,
+        true,
+        'Socket must be closed immediately once all 8 frames arrive without waiting for server EOF',
+      );
+
+      // FNA over single-socket pipeline sends only 2 frames (HK A + AAAA)
+      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
+        method: 'POST',
+        body: JSON.stringify({ resetStats: true }),
+      });
+      const fnaRes = await postDohWire(
+        mf,
+        dns.query('instagram.fhkg4-1.fna.fbcdn.net', 'A', { id: 0x8003 }),
+        { headers: cnHeaders, cf: { country: 'CN' } },
+      );
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await fnaRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['219.76.57.17'],
+      );
+      const fnaStats = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.equal(fnaStats.dnsConnectCalls.length, 1);
+      assert.equal(fnaStats.metaPipelineWriteCalls, 1);
+      assert.equal(fnaStats.metaPipelineWrittenFrames.length, 2);
+    });
+
+    // 2. Real workerd cloudflare:sockets TCP pipeline against local node:net server
+    //    returning out-of-order + fragmented chunks without closing socket
+    let serverConnections = 0;
+    let ecsConnections = 0;
+    let serverDataEvents = 0;
+    const serverQueries = [];
+    const v4BySubnet = {
+      '218.102.0.0': '57.144.188.34',
+      '168.126.63.0': '57.145.20.34',
+      '210.130.1.0': '57.144.248.34',
+      '208.67.222.0': '57.144.96.34',
+    };
+    const v6BySubnet = {
+      '218.102.0.0': '2a03:2880:f35e:22:face:b00c:0:4420',
+      '168.126.63.0': '2a03:2880:f37c:22:face:b00c:0:4420',
+      '210.130.1.0': '2a03:2880:f38c:22:face:b00c:0:4420',
+      '208.67.222.0': '2a03:2880:f38a:22:face:b00c:0:4420',
+    };
+
+    const tcpServerClean = net.createServer((sock) => {
+      serverConnections++;
+      let countedEcsConn = false;
+      const framer = tcp.createTcpFramer();
+      const collected = [];
+      sock.on('data', (chunk) => {
+        serverDataEvents++;
+        const frames = framer.push(new Uint8Array(chunk));
+        for (const qWire of frames) {
+          const qMsg = dns.parse(qWire);
+          const q = qMsg.questions[0];
+          if (q.name === 'www.meta.com') {
+            sock.write(
+              tcp.frameTcpMessage(
+                makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'], 300)),
+              ),
+            );
+            continue;
+          }
+          if (!countedEcsConn) {
+            countedEcsConn = true;
+            ecsConnections++;
+          }
+          const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? '';
+          serverQueries.push({ id: qMsg.id, name: q.name, rtype: q.rtype, ecsAddr });
+          if (q.rtype === dns.TYPES.A) {
+            collected.push(
+              tcp.frameTcpMessage(
+                makeDnsAnswerWire(qMsg, makeARecords(q.name, [v4BySubnet[ecsAddr]], 300)),
+              ),
+            );
+          } else {
+            collected.push(
+              tcp.frameTcpMessage(
+                makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, [v6BySubnet[ecsAddr]], 300)),
+              ),
+            );
+          }
+        }
+        if (collected.length === 8) {
+          const batch = collected.splice(0);
+          const order = [6, 1, 7, 0, 5, 2, 4, 3];
+          const combined = Buffer.concat(order.map((idx) => Buffer.from(batch[idx])));
+          sock.write(combined.subarray(0, 3));
+          setTimeout(() => {
+            sock.write(combined.subarray(3, 40));
+            setTimeout(() => {
+              sock.write(combined.subarray(40));
+            }, 5);
+          }, 5);
+        }
+      });
+      sock.on('error', () => {});
+    });
+
+    await new Promise((r) => tcpServerClean.listen(0, '127.0.0.1', r));
+    try {
+      const port = tcpServerClean.address().port;
+      await withSpyMiniflare(
+        {
+          useRealDnsSocket: true,
+          extraBindings: {
+            META_UPSTREAM: `tcp://127.0.0.1:${port}`,
+          },
+        },
+        async (mf) => {
+          const fbA = await postDohWire(mf, dns.query('www.facebook.com', 'A', { id: 0x8010 }), {
+            headers: { 'CF-Connecting-IP': '123.153.84.60' },
+            cf: { country: 'CN' },
+          });
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await fbA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+            ['57.144.188.34', '57.145.20.34', '57.144.248.34', '57.144.96.34'],
+          );
+          const fbAaaa = await postDohWire(mf, dns.query('www.facebook.com', 'AAAA', { id: 0x8011 }), {
+            headers: { 'CF-Connecting-IP': '123.153.84.60' },
+            cf: { country: 'CN' },
+          });
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await fbAaaa.arrayBuffer())).answers.map((a) => a.rdata.Aaaa.addr),
+            [
+              '2a03:2880:f35e:22:face:b00c:0:4420',
+              '2a03:2880:f37c:22:face:b00c:0:4420',
+              '2a03:2880:f38c:22:face:b00c:0:4420',
+              '2a03:2880:f38a:22:face:b00c:0:4420',
+            ],
+          );
+          assert.equal(serverConnections, 1);
+          assert.equal(ecsConnections, 1);
+          assert.equal(serverQueries.length, 8);
+          assert.ok(serverDataEvents >= 1);
+        },
+      );
+
+      // 3. PRIMARY_UPSTREAM=tcp://... (without META_UPSTREAM) follows PRIMARY_UPSTREAM socket pipeline
+      serverConnections = 0;
+      ecsConnections = 0;
+      serverQueries.length = 0;
+      await withSpyMiniflare(
+        {
+          useRealDnsSocket: true,
+          extraBindings: {
+            PRIMARY_UPSTREAM: `tcp://127.0.0.1:${port}`,
+          },
+        },
+        async (mf) => {
+          const igViaPrimaryTcp = await postDohWire(
+            mf,
+            dns.query('www.instagram.com', 'A', { id: 0x8012 }),
+            { headers: { 'CF-Connecting-IP': '123.153.84.60' }, cf: { country: 'CN' } },
+          );
+          assert.deepEqual(
+            dns.parse(new Uint8Array(await igViaPrimaryTcp.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+            ['57.144.188.34', '57.145.20.34', '57.144.248.34', '57.144.96.34'],
+          );
+          assert.equal(ecsConnections, 1);
+          assert.equal(serverQueries.length, 8);
+        },
+      );
+    } finally {
+      tcpServerClean.close();
+    }
+  });
+
+  it('respects custom HTTPS PRIMARY_UPSTREAM without bypassing it and falls back on empty first FNA region', async () => {
+    // 1. Custom HTTPS PRIMARY_UPSTREAM (without META_UPSTREAM) must NOT touch 8.8.8.8:853
+    await withSpyMiniflare(
+      {
+        extraBindings: {
+          PRIMARY_UPSTREAM: 'https://custom-primary.test/dns-query',
+        },
+      },
+      async (mf, ctrl) => {
+        const seenMetaUrls = [];
+        ctrl.setOutbound(async (req) => {
+          const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+          const q = qMsg.questions[0];
+          if (q.name === 'www.meta.com') {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'], 300)));
+          }
+          seenMetaUrls.push(req.url);
+          const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? '';
+          if (q.name === 'www.instagram.com') {
+            if (q.rtype === dns.TYPES.A) {
+              const last = ecsAddr.split('.')[0] || '1';
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, [`57.144.44.${last}`], 300)));
+            }
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+          return new MfResponse(`unexpected ${q.name}`, { status: 500 });
+        });
+
+        const res = await postDohWire(mf, dns.query('www.instagram.com', 'A', { id: 0x8020 }), {
+          headers: { 'CF-Connecting-IP': '123.153.84.60' },
+          cf: { country: 'CN' },
+        });
+        assert.deepEqual(
+          dns.parse(new Uint8Array(await res.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+          ['57.144.44.218', '57.144.44.168', '57.144.44.210', '57.144.44.208'],
+        );
+        assert.equal(seenMetaUrls.length, 8);
+        assert.ok(seenMetaUrls.every((u) => u === 'https://custom-primary.test/dns-query'));
+        const stats = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+        assert.deepEqual(stats.dnsConnectCalls, [], 'Must not attempt socket connect when PRIMARY_UPSTREAM is custom HTTPS');
+      },
+    );
+
+    // 2. *.fna.fbcdn.net falls back to remaining regions only when first region returns no usable IPs
+    await withSpyMiniflare({}, async (mf, ctrl) => {
+      const fnaQueries = [];
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+        if (q.name === 'www.meta.com') {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'], 300)));
+        }
+        const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? '';
+        fnaQueries.push(`${q.name}:${q.rtype}:${ecsAddr}`);
+
+        if (q.name === 'instagram.fhkg4-1.fna.fbcdn.net') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['219.76.57.18'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2400:8900::18'], 300)));
+        }
+
+        if (q.name === 'empty-first.fna.fbcdn.net') {
+          if (ecsAddr === '218.102.0.0') {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+          if (q.rtype === dns.TYPES.A && ecsAddr === '168.126.63.0') {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['203.0.113.55'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+
+        return new MfResponse(`unexpected ${q.name}`, { status: 500 });
+      });
+
+      const fnaHitRes = await postDohWire(
+        mf,
+        dns.query('instagram.fhkg4-1.fna.fbcdn.net', 'A', { id: 0x8021 }),
+        { headers: { 'CF-Connecting-IP': '123.153.84.60' }, cf: { country: 'CN' } },
+      );
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await fnaHitRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['219.76.57.18'],
+      );
+      assert.deepEqual(
+        new Set(fnaQueries),
+        new Set([
+          `instagram.fhkg4-1.fna.fbcdn.net:${dns.TYPES.A}:218.102.0.0`,
+          `instagram.fhkg4-1.fna.fbcdn.net:${dns.TYPES.AAAA}:218.102.0.0`,
+        ]),
+      );
+
+      fnaQueries.length = 0;
+      const fnaFallbackRes = await postDohWire(
+        mf,
+        dns.query('empty-first.fna.fbcdn.net', 'A', { id: 0x8022 }),
+        { headers: { 'CF-Connecting-IP': '123.153.84.60' }, cf: { country: 'CN' } },
+      );
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await fnaFallbackRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['203.0.113.55'],
+      );
+      assert.equal(fnaQueries.length, 8, 'Empty first FNA region must fall back to remaining 3 regions (2 + 6 = 8)');
     });
   });
 });

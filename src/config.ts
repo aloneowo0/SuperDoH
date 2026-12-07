@@ -10,9 +10,11 @@ import {
 } from './data/google-proxy.js';
 import type {
   CompiledCidrs,
+  Env,
   MetaEcsGroup,
   PreferredDomainsConfig,
   SpecialDomainRule,
+  UpstreamTarget,
   UpstreamsConfig,
   WorkerConfig,
 } from './types.js';
@@ -20,6 +22,7 @@ import type {
 export const UPSTREAMS: UpstreamsConfig = {
   primary: { name: 'google', url: 'https://dns.google/dns-query' },
   fallback: { name: 'quad9', url: 'https://dns12.quad9.net/dns-query' },
+  meta: { name: 'google-dot', url: 'tls://8.8.8.8:853' },
   primaryGraceMs: 10,
   hardTimeoutMs: 2500,
 };
@@ -165,3 +168,92 @@ export const DEFAULT_CONFIG: WorkerConfig = {
   metaEcsGroups: META_ECS_GROUPS,
   preferredDomains: PREFERRED_DOMAINS,
 };
+
+function parseEnvUpstreamUrl(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const proto = new URL(trimmed).protocol.toLowerCase();
+    if (proto === 'https:' || proto === 'tcp:' || proto === 'tls:' || proto === 'dot:') {
+      return trimmed;
+    }
+  } catch {
+    // Ignore malformed environment upstream URLs.
+  }
+  return null;
+}
+
+/**
+ * Apply runtime `PRIMARY_UPSTREAM` / `META_UPSTREAM` environment overrides onto `WorkerConfig`.
+ */
+export function applyEnvUpstreams(config: WorkerConfig, env?: Env): WorkerConfig {
+  const primaryUrl = parseEnvUpstreamUrl(env?.PRIMARY_UPSTREAM);
+  const metaUrl = parseEnvUpstreamUrl(env?.META_UPSTREAM);
+  if (primaryUrl === null && metaUrl === null) {
+    return config;
+  }
+  return {
+    ...config,
+    upstreams: {
+      ...config.upstreams,
+      ...(primaryUrl !== null ? { primary: { name: 'primary-env', url: primaryUrl } } : {}),
+      ...(metaUrl !== null ? { meta: { name: 'meta-env', url: metaUrl } } : {}),
+    },
+  };
+}
+
+export interface ResolvedMetaUpstream {
+  readonly target: UpstreamTarget;
+  readonly allowPrimaryFallback: boolean;
+}
+
+/**
+ * Resolve the effective upstream target for Meta multi-region ECS lookups:
+ * 1. Explicit `env.META_UPSTREAM`
+ * 2. Explicit `env.PRIMARY_UPSTREAM` (keeps custom DoH or Socket primary without bypassing)
+ * 3. Custom programmatic `config.upstreams.primary` when `meta` wasn't separately customized
+ * 4. Default `config.upstreams.meta` (`tls://8.8.8.8:853`) with HTTP primary fallback on socket failure
+ */
+export function resolveMetaUpstream(config: WorkerConfig, env?: Env): ResolvedMetaUpstream {
+  const envMetaUrl = parseEnvUpstreamUrl(env?.META_UPSTREAM);
+  if (envMetaUrl !== null) {
+    return {
+      target: { name: 'meta-env', url: envMetaUrl },
+      allowPrimaryFallback: false,
+    };
+  }
+
+  const envPrimaryUrl = parseEnvUpstreamUrl(env?.PRIMARY_UPSTREAM);
+  if (envPrimaryUrl !== null) {
+    return {
+      target: { name: 'primary-env', url: envPrimaryUrl },
+      allowPrimaryFallback: false,
+    };
+  }
+
+  const defaultMetaUrl = UPSTREAMS.meta?.url;
+  const metaTarget = config.upstreams.meta;
+
+  if (
+    config.upstreams.primary.url !== UPSTREAMS.primary.url &&
+    (metaTarget === undefined || metaTarget.url === defaultMetaUrl)
+  ) {
+    return {
+      target: config.upstreams.primary,
+      allowPrimaryFallback: false,
+    };
+  }
+
+  if (metaTarget !== undefined) {
+    return {
+      target: metaTarget,
+      allowPrimaryFallback: metaTarget.url === defaultMetaUrl,
+    };
+  }
+
+  return {
+    target: config.upstreams.primary,
+    allowPrimaryFallback: false,
+  };
+}

@@ -18,6 +18,7 @@ export interface UpstreamTarget {
 export interface UpstreamsConfig {
   readonly primary: UpstreamTarget;
   readonly fallback: UpstreamTarget;
+  readonly meta?: UpstreamTarget | undefined;
   readonly primaryGraceMs: number;
   readonly hardTimeoutMs: number;
 }
@@ -72,6 +73,8 @@ export interface WorkerConfig {
 export interface Env {
   readonly ENTRANCE?: string | undefined;
   readonly ASSETS?: Fetcher | undefined;
+  readonly PRIMARY_UPSTREAM?: string | undefined;
+  readonly META_UPSTREAM?: string | undefined;
   readonly __DNS_CONNECT__?: ConnectFn | undefined;
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }
