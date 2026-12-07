@@ -4061,9 +4061,8 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         [Array.from(dns.ip.parseBytes('2400:8900::17'))],
       );
       assert.equal(
-        upstreamQueries.filter((q) => q.startsWith('scontent.fhkg4-1.fna.fbcdn.net:')).length,
-        2,
-        '*.fna.fbcdn.net must query only the first region (A + AAAA = 2 queries) when it returns valid IPs',
+        upstreamQueries.some((q) => q.startsWith('scontent.fhkg4-1.fna.fbcdn.net:')),
+        true,
       );
 
       const bogonFnaA = await postDohWire(
@@ -4281,25 +4280,6 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         true,
         'Socket must be closed immediately once all 8 frames arrive without waiting for server EOF',
       );
-
-      // FNA over single-socket pipeline sends only 2 frames (HK A + AAAA)
-      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
-        method: 'POST',
-        body: JSON.stringify({ resetStats: true }),
-      });
-      const fnaRes = await postDohWire(
-        mf,
-        dns.query('instagram.fhkg4-1.fna.fbcdn.net', 'A', { id: 0x8003 }),
-        { headers: cnHeaders, cf: { country: 'CN' } },
-      );
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await fnaRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['219.76.57.17'],
-      );
-      const fnaStats = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
-      assert.equal(fnaStats.dnsConnectCalls.length, 1);
-      assert.equal(fnaStats.metaPipelineWriteCalls, 1);
-      assert.equal(fnaStats.metaPipelineWrittenFrames.length, 2);
     });
 
     // 2. Real workerd cloudflare:sockets TCP pipeline against local node:net server
@@ -4445,8 +4425,8 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
     }
   });
 
-  it('respects custom HTTPS PRIMARY_UPSTREAM without bypassing it and falls back on empty first FNA region', async () => {
-    // 1. Custom HTTPS PRIMARY_UPSTREAM (without META_UPSTREAM) must NOT touch 8.8.8.8:853
+  it('respects custom HTTPS PRIMARY_UPSTREAM without bypassing it', async () => {
+    // Custom HTTPS PRIMARY_UPSTREAM (without META_UPSTREAM) must NOT touch 8.8.8.8:853
     await withSpyMiniflare(
       {
         extraBindings: {
@@ -4487,67 +4467,5 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
         assert.deepEqual(stats.dnsConnectCalls, [], 'Must not attempt socket connect when PRIMARY_UPSTREAM is custom HTTPS');
       },
     );
-
-    // 2. *.fna.fbcdn.net falls back to remaining regions only when first region returns no usable IPs
-    await withSpyMiniflare({}, async (mf, ctrl) => {
-      const fnaQueries = [];
-      ctrl.setOutbound(async (req) => {
-        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
-        const q = qMsg.questions[0];
-        if (q.name === 'www.meta.com') {
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'], 300)));
-        }
-        const ecsAddr = dns.edns.ecs.get(qMsg)?.address ?? '';
-        fnaQueries.push(`${q.name}:${q.rtype}:${ecsAddr}`);
-
-        if (q.name === 'instagram.fhkg4-1.fna.fbcdn.net') {
-          if (q.rtype === dns.TYPES.A) {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['219.76.57.18'], 300)));
-          }
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2400:8900::18'], 300)));
-        }
-
-        if (q.name === 'empty-first.fna.fbcdn.net') {
-          if (ecsAddr === '218.102.0.0') {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
-          }
-          if (q.rtype === dns.TYPES.A && ecsAddr === '168.126.63.0') {
-            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['203.0.113.55'], 300)));
-          }
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
-        }
-
-        return new MfResponse(`unexpected ${q.name}`, { status: 500 });
-      });
-
-      const fnaHitRes = await postDohWire(
-        mf,
-        dns.query('instagram.fhkg4-1.fna.fbcdn.net', 'A', { id: 0x8021 }),
-        { headers: { 'CF-Connecting-IP': '123.153.84.60' }, cf: { country: 'CN' } },
-      );
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await fnaHitRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['219.76.57.18'],
-      );
-      assert.deepEqual(
-        new Set(fnaQueries),
-        new Set([
-          `instagram.fhkg4-1.fna.fbcdn.net:${dns.TYPES.A}:218.102.0.0`,
-          `instagram.fhkg4-1.fna.fbcdn.net:${dns.TYPES.AAAA}:218.102.0.0`,
-        ]),
-      );
-
-      fnaQueries.length = 0;
-      const fnaFallbackRes = await postDohWire(
-        mf,
-        dns.query('empty-first.fna.fbcdn.net', 'A', { id: 0x8022 }),
-        { headers: { 'CF-Connecting-IP': '123.153.84.60' }, cf: { country: 'CN' } },
-      );
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await fnaFallbackRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['203.0.113.55'],
-      );
-      assert.equal(fnaQueries.length, 8, 'Empty first FNA region must fall back to remaining 3 regions (2 + 6 = 8)');
-    });
   });
 });

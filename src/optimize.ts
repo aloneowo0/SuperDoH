@@ -30,7 +30,6 @@ import type {
   CachedEchConfig,
   CompiledCidrs,
   Env,
-  MetaEcsGroup,
   ParsedBinaryDohRequest,
   ServiceGroup,
   WorkerConfig,
@@ -440,22 +439,6 @@ function isMetaFnaDomain(normalizedQname: string): boolean {
   return normalizedQname === 'fna.fbcdn.net' || normalizedQname.endsWith('.fna.fbcdn.net');
 }
 
-function buildMetaEcsTasks(
-  groups: readonly MetaEcsGroup[],
-  v4Only: boolean,
-): Array<{ subnet: string; rtype: number }> {
-  const tasks: Array<{ subnet: string; rtype: number }> = [];
-  for (const ecsGroup of groups) {
-    if (ecsGroup.v4 !== false) {
-      tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
-    }
-    if (!v4Only && ecsGroup.v6 !== false) {
-      tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.AAAA });
-    }
-  }
-  return tasks;
-}
-
 async function resolveMetaMultiRegion(
   qname: string,
   v4Only: boolean,
@@ -466,8 +449,7 @@ async function resolveMetaMultiRegion(
 ): Promise<AddressSet | null> {
   const normalizedQname = normalizeDomainName(qname);
   const lookupDomain = canonicalizeMetaLookupDomain(normalizedQname);
-  const isFna = isMetaFnaDomain(lookupDomain);
-  const groupCidrs = isFna ? null : META_CIDRS;
+  const groupCidrs = isMetaFnaDomain(normalizedQname) ? null : META_CIDRS;
   const ecsSig = config.metaEcsGroups
     .map((g) => `${g.subnet}:${g.v4 !== false ? '4' : ''}${g.v6 !== false ? '6' : ''}`)
     .join(',');
@@ -482,38 +464,39 @@ async function resolveMetaMultiRegion(
     serialize: serializeAddressSet,
     deserialize: deserializeAddressSet,
     loader: async () => {
-      const { target: metaTarget, allowPrimaryFallback } = resolveMetaUpstream(config, env);
-      const batchOpts = {
-        timeoutMs: config.preferredTimeoutMs,
-        blockedCidrs: config.blockedCidrs,
-        connectFn: env?.__DNS_CONNECT__,
-        maxConcurrent: META_MAX_CONCURRENT,
-      };
+      const tasks: Array<{ subnet: string; rtype: number }> = [];
+      for (const ecsGroup of config.metaEcsGroups) {
+        if (ecsGroup.v4 !== false) {
+          tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.A });
+        }
+        if (!v4Only && ecsGroup.v6 !== false) {
+          tasks.push({ subnet: ecsGroup.subnet, rtype: TYPES.AAAA });
+        }
+      }
 
       const v4: Uint8Array[] = [];
       const v6: Uint8Array[] = [];
       const seen4 = new Set<string>();
       const seen6 = new Set<string>();
-      let socketFallbackActive = false;
 
-      const runGroupBatch = async (groups: readonly MetaEcsGroup[]): Promise<void> => {
-        const tasks = buildMetaEcsTasks(groups, v4Only);
-        if (tasks.length === 0) return;
-
+      if (tasks.length > 0) {
+        const { target: metaTarget, allowPrimaryFallback } = resolveMetaUpstream(config, env);
+        const batchOpts = {
+          timeoutMs: config.preferredTimeoutMs,
+          blockedCidrs: config.blockedCidrs,
+          connectFn: env?.__DNS_CONNECT__,
+          maxConcurrent: META_MAX_CONCURRENT,
+        };
         const queryWires = tasks.map((task) =>
           buildExplicitEcsQuery(lookupDomain, task.rtype, task.subnet, 24),
         );
 
-        const activeTarget = socketFallbackActive ? config.upstreams.primary : metaTarget;
-        let results = await queryBatchUpstream(queryWires, activeTarget, batchOpts);
-
+        let results = await queryBatchUpstream(queryWires, metaTarget, batchOpts);
         if (
-          !socketFallbackActive &&
           allowPrimaryFallback &&
           config.upstreams.primary.url !== metaTarget.url &&
           results.every((r) => !r.ok && !r.filtered)
         ) {
-          socketFallbackActive = true;
           results = await queryBatchUpstream(queryWires, config.upstreams.primary, batchOpts);
         }
 
@@ -531,15 +514,6 @@ async function resolveMetaMultiRegion(
             isV4 ? v4 : v6,
           );
         }
-      };
-
-      const primaryGroups = isFna ? config.metaEcsGroups.slice(0, 1) : config.metaEcsGroups;
-      await runGroupBatch(primaryGroups);
-
-      // FNA hostnames encode physical ISP PoPs, so 1 region (A+AAAA) suffices in the common case;
-      // fall back to remaining regions only if the first region yields no usable IP at all.
-      if (isFna && v4.length === 0 && v6.length === 0 && config.metaEcsGroups.length > 1) {
-        await runGroupBatch(config.metaEcsGroups.slice(1));
       }
 
       const value: AddressSet = {
