@@ -282,8 +282,40 @@ function fallbackFromStage1(
   return isValidAddressSet(candidate, v4Only) ? candidate : null;
 }
 
+async function resolveStage1FallbackWithLazyA(
+  group: Exclude<ServiceGroup, 'none' | 'google'>,
+  qname: string,
+  v4Only: boolean,
+  clientIP: string | null | undefined,
+  clientEcsOptOut: boolean,
+  stage1Ips: readonly ExtractedIp[] | undefined,
+  config: WorkerConfig,
+  env?: Env,
+  normalizedQname?: string,
+): Promise<AddressSet | null> {
+  let fallbackIps = stage1Ips;
+  if (!fallbackIps || fallbackIps.length === 0) {
+    const targetName = normalizedQname ?? normalizeDomainName(qname);
+    if (targetName.length > 0 && targetName !== '.') {
+      const aQueryWire = buildClientEcsQuery(targetName, TYPES.A, clientIP, clientEcsOptOut, config);
+      const aRes = await queryPrimaryFallback(aQueryWire, config.upstreams, {
+        timeoutMs: config.upstreams.hardTimeoutMs,
+        primaryGraceMs: config.upstreams.primaryGraceMs,
+        blockedCidrs: config.blockedCidrs,
+        connectFn: env?.__DNS_CONNECT__,
+      });
+      if (aRes.ok && aRes.rcode === 0 && aRes.ips.length > 0) {
+        fallbackIps = aRes.ips;
+      }
+    }
+  }
+
+  return fallbackFromStage1(group, v4Only, fallbackIps, config, normalizedQname);
+}
+
 async function resolvePreferredDomain(
   group: Exclude<ServiceGroup, 'none' | 'google'>,
+  qname: string,
   preferredDomain: string,
   v4Only: boolean,
   clientIP: string | null | undefined,
@@ -404,7 +436,16 @@ async function resolvePreferredDomain(
     return cached.value;
   }
 
-  return fallbackFromStage1(group, effectiveV4Only, stage1Ips, config);
+  return resolveStage1FallbackWithLazyA(
+    group,
+    qname,
+    effectiveV4Only,
+    clientIP,
+    clientEcsOptOut,
+    stage1Ips,
+    config,
+    env,
+  );
 }
 
 const META_SHARD_WHATSAPP_RE = /^media-[^.]+\.cdn\.whatsapp\.net$/;
@@ -514,6 +555,8 @@ function planMetaResolution(normalizedQname: string, config: WorkerConfig): Meta
 async function resolveMetaMultiRegion(
   qname: string,
   v4Only: boolean,
+  clientIP: string | null | undefined,
+  clientEcsOptOut: boolean,
   stage1Ips: readonly ExtractedIp[] | undefined,
   config: WorkerConfig,
   env?: Env,
@@ -611,7 +654,17 @@ async function resolveMetaMultiRegion(
     return null;
   }
 
-  return fallbackFromStage1('meta', v4Only, stage1Ips, config, normalizedQname);
+  return resolveStage1FallbackWithLazyA(
+    'meta',
+    qname,
+    v4Only,
+    clientIP,
+    clientEcsOptOut,
+    stage1Ips,
+    config,
+    env,
+    normalizedQname,
+  );
 }
 
 function matchesRulePattern(normalizedQname: string, rawPattern: string): boolean {
@@ -1040,6 +1093,7 @@ export async function resolveAddressSet(
     if (preferredFastly && preferredFastly.trim().length > 0) {
       return resolvePreferredDomain(
         'fastly',
+        qname,
         preferredFastly,
         v4Only,
         clientIP,
@@ -1061,6 +1115,7 @@ export async function resolveAddressSet(
     if (preferredMeta && preferredMeta.trim().length > 0) {
       return resolvePreferredDomain(
         'meta',
+        qname,
         preferredMeta,
         v4Only,
         clientIP,
@@ -1071,7 +1126,16 @@ export async function resolveAddressSet(
         execCtx,
       );
     }
-    return resolveMetaMultiRegion(qname, v4Only, stage1Ips, config, env, execCtx);
+    return resolveMetaMultiRegion(
+      qname,
+      v4Only,
+      clientIP,
+      clientEcsOptOut,
+      stage1Ips,
+      config,
+      env,
+      execCtx,
+    );
   }
 
   const preferredDomain =
@@ -1080,6 +1144,7 @@ export async function resolveAddressSet(
       : config.preferredDomains[group];
   return resolvePreferredDomain(
     group,
+    qname,
     preferredDomain,
     v4Only,
     clientIP,

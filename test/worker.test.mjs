@@ -4982,4 +4982,203 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       assert.deepEqual(ech.extractHttpsEch(new Uint8Array(await xHttps.arrayBuffer())), [CF_ECH_BASE64]);
     });
   });
+
+  it('classifies cold-start HTTPS(65) directly from ech publicName (0 fallback A queries), falls back lazily if preferredDomain fails, and keeps CF_ALPN=[h3,h2]', async () => {
+    const metaPublicEchBase64 = ech.filterEchConfigList(RAW_META_ECH, 'ech-public.atmeta.com').base64;
+
+    await withSpyMiniflare({}, async (mf, ctrl) => {
+      const targetAQueries = new Map();
+      const incTargetA = (name) => targetAQueries.set(name, (targetAQueries.get(name) ?? 0) + 1);
+
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+        }
+        if (q.name === 'www.meta.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'])));
+        }
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.22'])));
+        }
+        if (q.name === 'cloudflare.182682.xyz') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700::33'], 300)));
+        }
+        if (q.name === 'icook.tw') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeAaaaRecords(q.name, ['2606:4700:10::ac42:9e73'], 300)));
+        }
+        if (q.name === 'worker.vercel.182682.xyz') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.99'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, []));
+        }
+        if (q.name === 'star-mini.c10r.facebook.com') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.44.1'], 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, []));
+        }
+
+        if (q.name === 'cdn.grok.com') {
+          if (q.rtype === dns.TYPES.A) {
+            incTargetA(q.name);
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.10.20'], 120)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const target = 'cdn.grok.com.cdn.cloudflare.net';
+            const rec = makeServiceHttpsRecord(target, {
+              alpn: ['h2'],
+              ech: ALT_CF_ECH_BASE64,
+              ttl: 120,
+            });
+            return dnsWireResponse(
+              makeDnsAnswerWire(qMsg, [
+                { name: q.name, rtype: dns.TYPES.CNAME, class: 1, ttl: 120, rdata: { Cname: { cname: target } } },
+                rec,
+              ]),
+            );
+          }
+        }
+
+        if (q.name === 'ech-vrc.example') {
+          if (q.rtype === dns.TYPES.A) {
+            incTargetA(q.name);
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'], 120)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              alpn: ['h2'],
+              ech: ALT_VRC_ECH_BASE64,
+              ttl: 120,
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        if (q.name === 'ech-meta.example') {
+          if (q.rtype === dns.TYPES.A) {
+            incTargetA(q.name);
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.44.9'], 120)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              alpn: ['h2'],
+              ech: metaPublicEchBase64,
+              ttl: 120,
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      // 1. Cold-start cdn.grok.com HTTPS(65) with CNAME + alpn=['h2'] + cloudflare-ech.com ECH and NO IP hints
+      const grokHttps = await postDohWire(mf, dns.query('cdn.grok.com', 'HTTPS', { id: 0xb101 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(grokHttps.status, 200);
+      const grokWire = new Uint8Array(await grokHttps.arrayBuffer());
+      const grokMsg = dns.parse(grokWire);
+      const grokSummary = ech.inspectHttps(grokWire);
+      assert.equal(targetAQueries.get('cdn.grok.com') ?? 0, 0, 'cdn.grok.com must issue 0 fallback A queries');
+      assert.equal(grokMsg.answers.some((r) => r.rtype === dns.TYPES.CNAME), false, 'CNAME must be flattened');
+      assert.equal(grokMsg.answers[0].name, 'cdn.grok.com');
+      assert.deepEqual(grokSummary.echConfigs, [CF_ECH_BASE64]);
+      assert.deepEqual(grokSummary.alpn, ['h2']);
+      assert.deepEqual(
+        grokSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+        ['104.18.33.47'],
+      );
+
+      // 2. Cold-start vercel-ech.com & ech-public.atmeta.com HTTPS(65) without IP hints -> 0 target A queries
+      const vrcHttps = await postDohWire(mf, dns.query('ech-vrc.example', 'HTTPS', { id: 0xb102 }), {
+        cf: { country: 'CN' },
+      });
+      const vrcSummary = ech.inspectHttps(new Uint8Array(await vrcHttps.arrayBuffer()));
+      assert.equal(targetAQueries.get('ech-vrc.example') ?? 0, 0, 'ech-vrc.example must issue 0 fallback A queries');
+      assert.deepEqual(vrcSummary.echConfigs, [VRC_ECH_BASE64]);
+      assert.deepEqual(vrcSummary.alpn, ['h2']);
+      assert.deepEqual(
+        vrcSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+        ['76.76.21.99'],
+      );
+
+      const metaHttps = await postDohWire(mf, dns.query('ech-meta.example', 'HTTPS', { id: 0xb103 }), {
+        cf: { country: 'CN' },
+      });
+      const metaSummary = ech.inspectHttps(new Uint8Array(await metaHttps.arrayBuffer()));
+      assert.equal(targetAQueries.get('ech-meta.example') ?? 0, 0, 'ech-meta.example must issue 0 fallback A queries');
+      assert.deepEqual(metaSummary.echConfigs, [metaPublicEchBase64]);
+      assert.deepEqual(metaSummary.alpn, ['h2']);
+      assert.deepEqual(
+        metaSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+        ['57.144.44.1'],
+      );
+      assert.deepEqual(metaSummary.ipv6Hints, []);
+
+      // 3. Confirm CF_ALPN remains ['h3', 'h2'] on synthetic x.com HTTPS(65)
+      const xHttps = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0xb104 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(ech.inspectHttps(new Uint8Array(await xHttps.arrayBuffer())).alpn, ['h3', 'h2']);
+    });
+
+    // 4. Preferred domain outage (cloudflare.182682.xyz returns 503): 0-RTT echConfigs path lazily fetches target A
+    //    and falls back to Stage-1 CF IP instead of returning SERVFAIL.
+    await withSpyMiniflare({}, async (mf, ctrl) => {
+      let lazyFallbackAHits = 0;
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+        }
+        if (q.name === 'cloudflare.182682.xyz') {
+          return new MfResponse('preferred down', { status: 503 });
+        }
+        if (q.name === 'cdn-fallback.grok.com') {
+          if (q.rtype === dns.TYPES.A) {
+            lazyFallbackAHits++;
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.10.20'], 120)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              alpn: ['h2'],
+              ech: ALT_CF_ECH_BASE64,
+              ttl: 120,
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      const fbRes = await postDohWire(mf, dns.query('cdn-fallback.grok.com', 'HTTPS', { id: 0xb105 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(fbRes.status, 200);
+      const fbWire = new Uint8Array(await fbRes.arrayBuffer());
+      const fbMsg = dns.parse(fbWire);
+      const fbSummary = ech.inspectHttps(fbWire);
+      assert.equal(fbMsg.rcode, 0, 'preferredDomain outage must fall back lazily to Stage-1 IP without SERVFAIL');
+      assert.ok(lazyFallbackAHits >= 1, 'must lazily query target A when preferredDomain fails with empty stage1Ips');
+      assert.deepEqual(fbSummary.echConfigs, [CF_ECH_BASE64]);
+      assert.deepEqual(fbSummary.alpn, ['h2']);
+      assert.deepEqual(
+        fbSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+        ['104.18.10.20'],
+      );
+    });
+  });
 });

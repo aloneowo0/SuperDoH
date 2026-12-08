@@ -25,13 +25,13 @@ import { buildNoEcsQuery } from './edns.js';
 import type { CachedEchConfig, CompiledCidrs, Env, WorkerConfig } from './types.js';
 import { queryPrimaryFallback } from './upstream.js';
 
+export const ECH_CF_PUBLIC_NAME = 'cloudflare-ech.com';
 export const ECH_META_PUBLIC_NAME = 'ech-public.atmeta.com';
 export const ECH_VRC_PUBLIC_NAME = 'vercel-ech.com';
 
 export type EchGroup = 'cf' | 'meta' | 'vrc';
 
 const ECH_CACHE_NAMESPACE = 'ech';
-const CF_ECH_DOMAIN = 'cloudflare-ech.com';
 const META_PROBE_HOST = 'www.meta.com';
 const VRC_PROBE_HOST = 'vercel-ech.com';
 
@@ -90,7 +90,7 @@ async function loadCfEchConfig(
   config: WorkerConfig,
   env?: Env,
 ): Promise<{ value: CachedEchConfig; freshTtlMs: number } | null> {
-  const queryWire = buildNoEcsQuery(CF_ECH_DOMAIN, TYPES.HTTPS);
+  const queryWire = buildNoEcsQuery(ECH_CF_PUBLIC_NAME, TYPES.HTTPS);
   const res = await queryPrimaryFallback(queryWire, config.upstreams, {
     timeoutMs: config.upstreams.hardTimeoutMs,
     primaryGraceMs: config.upstreams.primaryGraceMs,

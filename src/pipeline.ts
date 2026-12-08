@@ -14,11 +14,17 @@ import {
   type DnsEditor,
   type ExtractedIp,
 } from '@superdoh/dns';
-import { inspectHttps } from '@superdoh/dns/ech';
+import { inspectHttps, parseEchConfigList } from '@superdoh/dns/ech';
 import { readCached, writeCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
 import { CF_CIDRS, CFT_CIDRS, CN_CIDRS, FASTLY_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
-import { getEchConfig, syncColdEch } from './ech.js';
+import {
+  ECH_CF_PUBLIC_NAME,
+  ECH_META_PUBLIC_NAME,
+  ECH_VRC_PUBLIC_NAME,
+  getEchConfig,
+  syncColdEch,
+} from './ech.js';
 import {
   buildExplicitEcsQuery,
   buildIpResponseWire,
@@ -273,6 +279,26 @@ function classifyStage1(
   if (googleMode === 'relay') return 'google-relay';
   if (googleMode === 'direct') return 'google-direct';
   return classifyIpBytes(bytesList);
+}
+
+function classifyHttpsEchPublicName(echConfigs: readonly string[]): 'cf' | 'meta' | 'vrc' | 'none' {
+  for (let i = 0; i < echConfigs.length; i++) {
+    const rawBase64 = echConfigs[i]!;
+    try {
+      const parsed = parseEchConfigList(rawBase64);
+      for (let j = 0; j < parsed.configs.length; j++) {
+        const entry = parsed.configs[j]!;
+        if (!entry.known) continue;
+        const publicName = normalizeDomainName(entry.publicName).replace(/^\.+/, '');
+        if (publicName === ECH_CF_PUBLIC_NAME) return 'cf';
+        if (publicName === ECH_META_PUBLIC_NAME) return 'meta';
+        if (publicName === ECH_VRC_PUBLIC_NAME) return 'vrc';
+      }
+    } catch {
+      // Ignore malformed ECH config entries.
+    }
+  }
+  return 'none';
 }
 
 async function cacheDetectedKindIfAbsent(
@@ -847,10 +873,12 @@ export async function resolveDohFlow(
 
     let ipv4Hints: Uint8Array[] = [];
     let ipv6Hints: Uint8Array[] = [];
+    let echConfigs: string[] = [];
     try {
       const summary = inspectHttps(res.wire);
       ipv4Hints = summary.ipv4Hints;
       ipv6Hints = summary.ipv6Hints;
+      echConfigs = summary.echConfigs;
     } catch {
       // Treat uninspectable HTTPS response as lacking hints.
     }
@@ -867,40 +895,46 @@ export async function resolveDohFlow(
         stage1Ips = hintsToExtractedIps(qname, ipv4Hints, ipv6Hints);
       }
     } else {
-      let cached = await readCached<ClassifiedKind>({
-        namespace: CLASSIFY_CACHE_NAMESPACE,
-        key: classifyKey,
-        staleTtlMs: CLASSIFY_TTL_MS,
-      });
-      if (cached === null) {
-        await Promise.resolve();
-        cached = await readCached<ClassifiedKind>({
+      const echKind = googleMode === null ? classifyHttpsEchPublicName(echConfigs) : 'none';
+      if (echKind !== 'none') {
+        await cacheDetectedKindIfAbsent(classifyKey, echKind, execCtx);
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(echKind));
+      } else {
+        let cached = await readCached<ClassifiedKind>({
           namespace: CLASSIFY_CACHE_NAMESPACE,
           key: classifyKey,
           staleTtlMs: CLASSIFY_TTL_MS,
         });
-      }
+        if (cached === null) {
+          await Promise.resolve();
+          cached = await readCached<ClassifiedKind>({
+            namespace: CLASSIFY_CACHE_NAMESPACE,
+            key: classifyKey,
+            staleTtlMs: CLASSIFY_TTL_MS,
+          });
+        }
 
-      if (cached !== null) {
-        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(cached.value));
-      } else {
-        const pending = classificationInFlight.get(classifyKey);
-        if (pending !== undefined) {
-          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(await pending));
+        if (cached !== null) {
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(cached.value));
         } else {
-          const fallbackA = await runFallbackAClassification(
-            qname,
-            classifyKey,
-            googleMode,
-            clientReq,
-            clientIP,
-            config,
-            env,
-            execCtx,
-          );
-          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(fallbackA.kind));
-          if (fallbackA.ips.length > 0) {
-            stage1Ips = fallbackA.ips;
+          const pending = classificationInFlight.get(classifyKey);
+          if (pending !== undefined) {
+            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(await pending));
+          } else {
+            const fallbackA = await runFallbackAClassification(
+              qname,
+              classifyKey,
+              googleMode,
+              clientReq,
+              clientIP,
+              config,
+              env,
+              execCtx,
+            );
+            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(fallbackA.kind));
+            if (fallbackA.ips.length > 0) {
+              stage1Ips = fallbackA.ips;
+            }
           }
         }
       }
