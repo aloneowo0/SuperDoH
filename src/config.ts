@@ -3,6 +3,17 @@
  */
 
 import {
+  FORCED_CF_DOMAINS,
+  FORCED_CF_EXACT_DOMAINS,
+  FORCED_CF_SUFFIX_DOMAINS,
+  FORCED_ECH_RULES,
+  FORCED_VRC_DOMAINS,
+  PIXIV_DOMAINS,
+  TWITTER_MEDIA_DOMAINS,
+  VERCEL_DOMAINS,
+  X_DOMAINS,
+} from './data/forced-ech.js';
+import {
   GOOGLE_DIRECT_DOMAINS,
   GOOGLE_RELAY_DOMAINS,
   YOUTUBE_GGC_DOMAINS,
@@ -86,25 +97,21 @@ export const META_DOMAINS: readonly string[] = [
   'workplace.com',
 ];
 
-export const VERCEL_DOMAINS: readonly string[] = ['vercel.app', 'vercel.com', 'vercel-dns.com'];
+export {
+  FORCED_CF_DOMAINS,
+  FORCED_CF_EXACT_DOMAINS,
+  FORCED_CF_SUFFIX_DOMAINS,
+  FORCED_ECH_RULES,
+  FORCED_VRC_DOMAINS,
+  PIXIV_DOMAINS,
+  TWITTER_MEDIA_DOMAINS,
+  VERCEL_DOMAINS,
+  X_DOMAINS,
+};
 
 export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
-  {
-    domains: ['x.com'],
-    group: 'cf',
-    v4Only: true,
-    preferredDomain: 'icook.tw',
-  },
-  {
-    domains: ['twimg.com', 't.co', 'twitter.com'],
-    group: 'cf',
-    v4Only: true,
-    preferredDomain: 'cloudflare.182682.xyz',
-    alpn: ['h2'],
-  },
-  { domains: ['pixiv.net'], group: 'cf', v4Only: true, preferredDomain: 'icook.tw' },
+  ...FORCED_ECH_RULES,
   { domains: META_DOMAINS, group: 'meta', v4Only: true },
-  { domains: VERCEL_DOMAINS, group: 'vrc', v4Only: true, alpn: ['h2'] },
   ...(YOUTUBE_GGC_DOMAINS.length > 0
     ? [
         {

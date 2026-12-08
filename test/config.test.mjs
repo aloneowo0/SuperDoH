@@ -34,13 +34,16 @@ function withTempDir(fn) {
   };
 }
 
-async function bundleAndImportTs(relPath) {
+async function bundleAndImportTs(relPath, opts = {}) {
   const result = await esbuild.build({
     entryPoints: [path.join(REPO_ROOT, relPath)],
     bundle: true,
     format: 'esm',
-    platform: 'neutral',
-    mainFields: ['module', 'main'],
+    platform: opts.platform ?? 'neutral',
+    mainFields: opts.mainFields ?? ['module', 'main'],
+    ...(opts.conditions ? { conditions: opts.conditions } : {}),
+    ...(opts.external ? { external: opts.external } : {}),
+    ...(opts.plugins ? { plugins: opts.plugins } : {}),
     write: false,
   });
   const code = result.outputFiles[0].text;
@@ -747,6 +750,280 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       'GOOGLE_MATCH_DOMAINS must be deduplicated',
     );
     assert.deepEqual(new Set(googleMod.GOOGLE_MATCH_DOMAINS), allRuleDomains);
+  });
+
+  it('forced-ech ruleset has zero duplicates, valid patterns, O(1) matcher equivalence, and zero companion/blacklist leaks', async () => {
+    const configMod = await bundleAndImportTs('src/config.ts');
+    const forcedMod = await bundleAndImportTs('src/data/forced-ech.ts');
+    const googleMod = await bundleAndImportTs('src/data/google-proxy.ts');
+    const pipelineMod = await bundleAndImportTs('src/pipeline.ts', {
+      platform: 'neutral',
+      conditions: ['browser'],
+      mainFields: ['browser', 'module', 'main'],
+      plugins: [
+        {
+          name: 'stub-network-deps',
+          setup(build) {
+            build.onResolve({ filter: /^(cloudflare:sockets|@superdoh\/ech-probe)$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub-net',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'stub-net' }, () => ({
+              contents: 'export function probeEch() {} export function probeWithConnect() {} export function connect() {}',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+
+    const cfg = configMod.DEFAULT_CONFIG;
+
+    // 1. Validate forced-ech arrays: non-empty, trimmed, lowercase, deduplicated, valid host patterns
+    const allForcedPatterns = [
+      ...forcedMod.X_DOMAINS,
+      ...forcedMod.TWITTER_MEDIA_DOMAINS,
+      ...forcedMod.PIXIV_DOMAINS,
+      ...forcedMod.FORCED_CF_DOMAINS,
+      ...forcedMod.VERCEL_DOMAINS,
+      ...forcedMod.FORCED_VRC_DOMAINS,
+    ];
+    assert.ok(allForcedPatterns.length > 80);
+    const seenPatterns = new Set();
+    const metaAndGoogleSet = new Set([...configMod.META_DOMAINS, ...googleMod.GOOGLE_MATCH_DOMAINS]);
+    for (const pat of allForcedPatterns) {
+      assert.equal(typeof pat, 'string');
+      assert.equal(pat.trim(), pat, `Pattern must be trimmed: ${pat}`);
+      assert.equal(pat.toLowerCase(), pat, `Pattern must be lowercase: ${pat}`);
+      assert.ok(pat.length > 0 && !pat.includes(' '), `Invalid pattern: ${pat}`);
+      const host = pat.startsWith('=') ? pat.slice(1) : pat;
+      assert.ok(/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host), `Malformed host in pattern: ${pat}`);
+      assert.equal(seenPatterns.has(pat), false, `Duplicate forced-ECH pattern: ${pat}`);
+      seenPatterns.add(pat);
+      assert.equal(metaAndGoogleSet.has(pat), false, `Pattern conflicts with Meta/Google rules: ${pat}`);
+    }
+    assert.deepEqual(
+      forcedMod.FORCED_CF_DOMAINS,
+      [...forcedMod.FORCED_CF_SUFFIX_DOMAINS, ...forcedMod.FORCED_CF_EXACT_DOMAINS],
+    );
+
+    // 2. Positive hits: must match expected forced group & options
+    const expectedCfHits = [
+      'x.com',
+      'pbs.twimg.com',
+      'www.pixiv.net',
+      'i.pximg.net',
+      's.pximg.net',
+      'downloads.fanbox.cc',
+      's2.booth.pm',
+      'www.notion.so',
+      'api.notion.com',
+      'img.notionusercontent.com',
+      'notion-status.com',
+      'ollama.com',
+      'registry.gitlab.com',
+      'jupyter.org',
+      'blog.jupyter.org',
+      'update.greasyfork.org',
+      'api.greasyfork.org',
+      'update.sleazyfork.org',
+      'hello.vrchat.com',
+      'ask.vrchat.com',
+      'upld.e-hentai.org',
+      'api.e-hentai.org',
+      'repo.e-hentai.org',
+      's.exhentai.org',
+      'www.yahoo.com',
+      'login.yahoo.com',
+      'mail.yahoo.com',
+      'finance.yahoo.com',
+      'sports.yahoo.com',
+      'okx.com',
+      'www.okx.com',
+      'app.okx.com',
+      'web3.okx.com',
+      'tr.okx.com',
+      'www.gate.com',
+      'www.hostloc.com',
+      'eyny.com',
+      'www.eyny.com',
+      'www.voanews.com',
+      'gdb.voanews.com',
+      'ctinews.com',
+      'www.ctinews.com',
+      'unwire.hk',
+      'cdn.unwire.hk',
+      'pixnet.net',
+      'www.pixnet.net',
+      'www.reddit.com',
+      'preview.redd.it',
+      'v.redd.it',
+      'overcast.fm',
+      'term.ptt.cc',
+    ];
+    for (const host of expectedCfHits) {
+      const m = pipelineMod.matchSpecialDomain(host, cfg.specialDomains);
+      assert.ok(m !== null && m.group === 'cf' && m.v4Only === true, `Expected cf hit for ${host}, got ${JSON.stringify(m)}`);
+    }
+
+    for (const vrcHost of ['app.vercel.app', 'vercel.com', 'ns1.vercel-dns.com', 'ddex.io', 'www.ddex.io', 'kards.com']) {
+      const m = pipelineMod.matchSpecialDomain(vrcHost, cfg.specialDomains);
+      assert.ok(
+        m !== null && m.group === 'vrc' && m.v4Only === true,
+        `Expected vrc hit for ${vrcHost}, got ${JSON.stringify(m)}`,
+      );
+      assert.deepEqual(m.alpn, ['h2']);
+    }
+
+    // 3. Anti-collateral & blacklist negative checks: MUST return null (never captured!)
+    const mustNotMatch = [
+      // Non-CF companions & Flexible-SSL looping siblings
+      'www.pixiv.co.jp',
+      'pixiv.me',
+      'files.vrchat.cloud',
+      'assets.vrchat.com',
+      'ehgt.org',
+      'ehtracker.org',
+      'exhentai.org',
+      'yahoo.com',
+      's.yimg.com',
+      's1.yimg.com',
+      'guce.yahoo.com',
+      'consent.yahoo.com',
+      'hk.yahoo.com',
+      'static.okx.com',
+      'static.coinall.ltd',
+      'api.upbit.com',
+      'static.upbit.com',
+      'www.redditstatic.com',
+      'i.redd.it',
+      'old.reddit.com',
+      'oauth.reddit.com',
+      'emkt.pixnet.net',
+      'goris.pixnet.net',
+      'lifeservice.pixnet.net',
+      'luna777.pixnet.net',
+      'notionusercontent.com',
+      'attachment.notionusercontent.com',
+      'www.notion-status.com',
+      'www.overcast.fm',
+      'ptt.cc',
+      // Loop / geo-lock / edge-error / Stage-1 redundant blacklists
+      'hex.pm',
+      'www.hex.pm',
+      'hexdocs.pm',
+      'repo.hex.pm',
+      'sstm.moe',
+      't66y.com',
+      'yande.re',
+      'www.yande.re',
+      'gdaily.org',
+      'mate-desktop.org',
+      'monocloud.me',
+      'nat.moe',
+      'reabble.com',
+      'www.clashyun.com',
+      'www.coolaler.com',
+      'www.itemfix.com',
+      'www.mariadb.org',
+      'cmoney.tw',
+      'claude.ai',
+      'clau.de',
+      'www.claude.new',
+      'docs.anthropic.com',
+      'app.uniswap.org',
+      'uniswap.org',
+      'kucoin.com',
+      'www.dmm.com',
+      'hembed.com',
+      'www.paste.ee',
+      'singtao.com',
+      'mexc.co',
+      'momoshop.com.tw',
+      'hideman.net',
+      'www.kards.com',
+      'www.taptap.io',
+      'docs.jupyter.org',
+      'www.ollama.com',
+      'evilnotion.com',
+      'notx.com',
+    ];
+    for (const host of mustNotMatch) {
+      const m = pipelineMod.matchSpecialDomain(host, cfg.specialDomains);
+      assert.equal(m, null, `Forbidden/excluded domain must NOT match specialDomains: ${host}, got ${JSON.stringify(m)}`);
+    }
+
+    // 4. O(1) matcher equivalence with brute-force order semantics (Google & custom overlapping rules)
+    function bruteForceMatch(normalizedQname, rules) {
+      for (const rule of rules) {
+        for (const raw of rule.domains) {
+          const t = raw.trim();
+          if (t.startsWith('=')) {
+            const exact = t.slice(1).toLowerCase().replace(/^\.+|\.+$/g, '');
+            if (exact && normalizedQname === exact) {
+              return {
+                group: rule.group,
+                v4Only: rule.v4Only,
+                googleMode: rule.googleMode,
+                preferredDomain: rule.preferredDomain,
+                alpn: rule.alpn,
+              };
+            }
+          } else {
+            const clean = t.toLowerCase().replace(/^\.+|\.+$/g, '');
+            if (clean && (normalizedQname === clean || normalizedQname.endsWith(`.${clean}`))) {
+              return {
+                group: rule.group,
+                v4Only: rule.v4Only,
+                googleMode: rule.googleMode,
+                preferredDomain: rule.preferredDomain,
+                alpn: rule.alpn,
+              };
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    const precedenceProbes = [
+      'google.com',
+      'www.google.com',
+      'sub.www.google.com',
+      'mail.google.com',
+      'maps.google.com',
+      'google.com.hk',
+      'scholar.google.com.hk',
+      'youtube.com',
+      'www.youtube.com',
+      'r1---sn-abc.googlevideo.com',
+      'downloads.fanbox.cc',
+      'fanbox.cc',
+      'www.notion.com',
+      'evil.example',
+      '',
+      '.',
+    ];
+    for (const probe of precedenceProbes) {
+      assert.deepEqual(
+        pipelineMod.matchSpecialDomain(probe, cfg.specialDomains),
+        bruteForceMatch(probe, cfg.specialDomains),
+        `Mismatch vs brute-force for ${probe}`,
+      );
+    }
+
+    // Custom rule-order test: earlier suffix rule beats later exact rule, and earlier exact beats later suffix
+    const customRules = [
+      { domains: ['example.org', '=sub.example.net'], group: 'cf', v4Only: true },
+      { domains: ['=sub.example.org', 'example.net'], group: 'vrc', v4Only: false, alpn: ['h2'] },
+    ];
+    for (const probe of ['sub.example.org', 'example.org', 'sub.example.net', 'other.example.net']) {
+      assert.deepEqual(
+        pipelineMod.matchSpecialDomain(probe, customRules),
+        bruteForceMatch(probe, customRules),
+        `Custom rule precedence mismatch for ${probe}`,
+      );
+    }
   });
 });
 

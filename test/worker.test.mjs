@@ -4594,4 +4594,139 @@ describe('Slice 4: Unified {v4, v6} IP Optimizers & Synchronous 3-Record Replace
       },
     );
   });
+
+  it('routes newly added forced CF/VRC domains with 0 Stage-1 queries & ECH while never capturing companion/blacklisted domains', async () => {
+    await withSpyMiniflare({}, async (mf, ctrl) => {
+      const stage1Seen = [];
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+        }
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.132.229'])));
+        }
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.22'])));
+        }
+        if (q.name === 'icook.tw') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'])));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, []));
+        }
+        if (q.name === 'cloudflare.182682.xyz') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'])));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, []));
+        }
+        if (q.name === 'worker.vercel.182682.xyz') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.61'])));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, []));
+        }
+
+        stage1Seen.push(`${q.name}:${q.rtype}`);
+        if (q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['203.0.113.77'], 123)));
+        }
+        if (q.rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+        return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+      });
+
+      const forcedCfHosts = [
+        'i.pximg.net',
+        'downloads.fanbox.cc',
+        's2.booth.pm',
+        'www.notion.so',
+        'api.notion.com',
+        'ollama.com',
+        'registry.gitlab.com',
+        'update.greasyfork.org',
+        'hello.vrchat.com',
+        'upld.e-hentai.org',
+        'www.yahoo.com',
+        'www.okx.com',
+      ];
+      for (const host of forcedCfHosts) {
+        const expectedIp =
+          host === 'i.pximg.net' || host === 'downloads.fanbox.cc' || host === 's2.booth.pm'
+            ? '104.20.28.74'
+            : '104.18.33.47';
+        const aRes = await postDohWire(mf, dns.query(host, 'A', { id: 0x9101 }), { cf: { country: 'CN' } });
+        const aMsg = dns.parse(new Uint8Array(await aRes.arrayBuffer()));
+        assert.deepEqual(
+          aMsg.answers.map((a) => a.rdata.A.addr),
+          [expectedIp],
+          `${host} A must return forced CF IP`,
+        );
+        const aaaaRes = await postDohWire(mf, dns.query(host, 'AAAA', { id: 0x9102 }), { cf: { country: 'CN' } });
+        assert.equal(dns.parse(new Uint8Array(await aaaaRes.arrayBuffer())).answers.length, 0);
+
+        const httpsRes = await postDohWire(mf, dns.query(host, 'HTTPS', { id: 0x9103 }), { cf: { country: 'CN' } });
+        const httpsSummary = ech.inspectHttps(new Uint8Array(await httpsRes.arrayBuffer()));
+        assert.deepEqual(httpsSummary.echConfigs, [CF_ECH_BASE64]);
+        assert.deepEqual(
+          httpsSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+          [expectedIp],
+        );
+      }
+
+      // Forced Vercel domain ddex.io
+      const ddexA = await postDohWire(mf, dns.query('ddex.io', 'A', { id: 0x9201 }), { cf: { country: 'CN' } });
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await ddexA.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['76.76.21.61'],
+      );
+      const ddexHttps = await postDohWire(mf, dns.query('ddex.io', 'HTTPS', { id: 0x9202 }), { cf: { country: 'CN' } });
+      const ddexSummary = ech.inspectHttps(new Uint8Array(await ddexHttps.arrayBuffer()));
+      assert.deepEqual(ddexSummary.alpn, ['h2']);
+      assert.deepEqual(ddexSummary.echConfigs, [VRC_ECH_BASE64]);
+      assert.deepEqual(
+        ddexSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+        ['76.76.21.61'],
+      );
+
+      assert.deepEqual(stage1Seen, [], 'All forced CF & VRC domains must make 0 Stage-1 upstream queries');
+
+      // Companion / blacklist domains MUST pass through Stage-1 unmodified (never forced to CF/VRC)
+      const untouchedHosts = [
+        'www.pixiv.co.jp',
+        'files.vrchat.cloud',
+        'ehgt.org',
+        's.yimg.com',
+        'guce.yahoo.com',
+        'static.okx.com',
+        'static.coinall.ltd',
+        'hex.pm',
+        'hexdocs.pm',
+        'repo.hex.pm',
+        'sstm.moe',
+        't66y.com',
+        'yande.re',
+        'www.yande.re',
+        'claude.ai',
+        'app.uniswap.org',
+      ];
+      for (const host of untouchedHosts) {
+        const res = await postDohWire(mf, dns.query(host, 'A', { id: 0x9301 }), { cf: { country: 'CN' } });
+        const msg = dns.parse(new Uint8Array(await res.arrayBuffer()));
+        assert.deepEqual(
+          msg.answers.map((a) => a.rdata.A.addr),
+          ['203.0.113.77'],
+          `${host} must pass through Stage-1 unmodified without forced CF/VRC routing`,
+        );
+      }
+      assert.deepEqual(
+        new Set(stage1Seen),
+        new Set(untouchedHosts.map((h) => `${h}:${dns.TYPES.A}`)),
+      );
+    });
+  });
 });
