@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
 
 import {
+  FASTLY_SOURCE_CIDRS,
   GOOGLE_RELAY_SUPPLEMENT_IPS,
   VERCEL_CIDRS,
   YOUTUBE_GGC_DOMAINS,
@@ -176,12 +177,13 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.deepEqual(fullRange.v6Pairs, [[0n, (1n << 128n) - 1n]]);
   });
 
-  it('generateCidrsTs emits valid TypeScript with CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, and CN_CIDRS', async () => {
+  it('generateCidrsTs emits valid TypeScript with CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, FASTLY_CIDRS, and CN_CIDRS', async () => {
     const ts = generateCidrsTs({
       CF: ['1.1.1.0/24', '2606:4700::/32'],
       CFT: ['13.32.0.0/15'],
       META: ['57.144.44.0/24'],
       VRC: ['76.76.21.0/24'],
+      FASTLY: ['146.75.0.0/16', '151.101.0.0/16', '199.232.0.0/16', '2a04:4e42::/32'],
       CN: ['180.163.150.0/23', '240e:983::/32'],
     });
 
@@ -190,15 +192,19 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.match(ts, /export const CFT_CIDRS: CompiledCidrs =/);
     assert.match(ts, /export const META_CIDRS: CompiledCidrs =/);
     assert.match(ts, /export const VRC_CIDRS: CompiledCidrs =/);
+    assert.match(ts, /export const FASTLY_CIDRS: CompiledCidrs =/);
     assert.match(ts, /export const CN_CIDRS: CompiledCidrs =/);
     assert.match(ts, /0x1010100, 0x10101ff/);
     assert.match(ts, /0x26064700000000000000000000000000n/);
+    assert.match(ts, /0x2a044e42000000000000000000000000n/);
 
     const transformed = esbuild.transformSync(ts, { loader: 'ts', format: 'esm' });
     assert.match(transformed.code, /CF_CIDRS/);
+    assert.match(transformed.code, /FASTLY_CIDRS/);
     assert.match(transformed.code, /CN_CIDRS/);
 
     const minimalTs = generateCidrsTs({ CF: ['1.1.1.0/24'] });
+    assert.match(minimalTs, /export const FASTLY_CIDRS: CompiledCidrs =/);
     assert.match(minimalTs, /export const CN_CIDRS: CompiledCidrs =/);
     const minimalTransformed = esbuild.transformSync(minimalTs, { loader: 'ts', format: 'esm' });
     const minimalMod = await import(
@@ -207,6 +213,9 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     assert.ok(minimalMod.CN_CIDRS.v4 instanceof Uint32Array);
     assert.equal(minimalMod.CN_CIDRS.v4.length, 0);
     assert.deepEqual(minimalMod.CN_CIDRS.v6, []);
+    assert.ok(minimalMod.FASTLY_CIDRS.v4 instanceof Uint32Array);
+    assert.equal(minimalMod.FASTLY_CIDRS.v4.length, 6);
+    assert.equal(minimalMod.FASTLY_CIDRS.v6.length, 1);
   });
 
   it('extractCealingGoogleRules separates YouTube hybrid H3 rule (top), SNI-blocked relay rules (v4Only=true), and SNI-unblocked GFE direct rules (v4Only=false) while excluding GGC domains', () => {
@@ -334,9 +343,11 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
         assert.equal(res.counts.CFT, 1);
         assert.equal(res.counts.META, 1);
         assert.equal(res.counts.VRC, VERCEL_CIDRS.length);
+        assert.equal(res.counts.FASTLY, FASTLY_SOURCE_CIDRS.length);
         assert.equal(res.counts.CN, 2);
         assert.equal(res.counts.googleRules, 1);
         assert.ok(fs.existsSync(path.join(tmpDir, 'cidrs.ts')));
+        assert.match(fs.readFileSync(path.join(tmpDir, 'cidrs.ts'), 'utf8'), /export const FASTLY_CIDRS: CompiledCidrs =/);
         assert.ok(fs.existsSync(path.join(tmpDir, 'google-proxy.ts')));
 
         const skipDir = path.join(tmpDir, 'skip-cealing');
@@ -463,7 +474,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
 });
 
 describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () => {
-  it('CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, CN_CIDRS, and BLOCKED_CIDRS satisfy sorted disjoint interval invariants', async () => {
+  it('CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, FASTLY_CIDRS, CN_CIDRS, and BLOCKED_CIDRS satisfy sorted disjoint interval invariants', async () => {
     const cidrsMod = await bundleAndImportTs('src/data/cidrs.ts');
     const configMod = await bundleAndImportTs('src/config.ts');
     const cidrUtil = await bundleAndImportTs('src/cidr.ts');
@@ -473,6 +484,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       ['CFT_CIDRS', cidrsMod.CFT_CIDRS],
       ['META_CIDRS', cidrsMod.META_CIDRS],
       ['VRC_CIDRS', cidrsMod.VRC_CIDRS],
+      ['FASTLY_CIDRS', cidrsMod.FASTLY_CIDRS],
       ['CN_CIDRS', cidrsMod.CN_CIDRS],
       ['BLOCKED_CIDRS', configMod.BLOCKED_CIDRS],
     ]) {
@@ -482,6 +494,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
 
     assert.ok(cidrsMod.CF_CIDRS.v6.length > 0, 'CF_CIDRS.v6 must be non-empty');
     assert.ok(cidrsMod.META_CIDRS.v6.length > 0, 'META_CIDRS.v6 must be non-empty');
+    assert.ok(cidrsMod.FASTLY_CIDRS.v6.length > 0, 'FASTLY_CIDRS.v6 must be non-empty');
     assert.ok(cidrsMod.CN_CIDRS.v6.length > 0, 'CN_CIDRS.v6 must be non-empty');
     assert.ok(configMod.BLOCKED_CIDRS.v6.length > 0, 'BLOCKED_CIDRS.v6 must be non-empty');
 
@@ -490,6 +503,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       cidrsMod.CFT_CIDRS,
       cidrsMod.META_CIDRS,
       cidrsMod.VRC_CIDRS,
+      cidrsMod.FASTLY_CIDRS,
       cidrsMod.CN_CIDRS,
       configMod.BLOCKED_CIDRS,
     ]) {
@@ -513,6 +527,14 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.META_CIDRS), false);
     assert.equal(cidrUtil.matchCompiledIp('76.76.21.21', cidrsMod.VRC_CIDRS), true);
     assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.VRC_CIDRS), false);
+
+    assert.equal(cidrUtil.matchCompiledIp('146.75.33.140', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(cidrUtil.matchCompiledIp('151.101.64.223', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(cidrUtil.matchCompiledIp('199.232.0.223', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(cidrUtil.matchCompiledIp('2a04:4e42::223', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(cidrUtil.matchCompiledIp('185.199.108.153', cidrsMod.FASTLY_CIDRS), false);
+    assert.equal(cidrUtil.matchCompiledIp('167.82.0.223', cidrsMod.FASTLY_CIDRS), false);
+    assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.FASTLY_CIDRS), false);
 
     for (const domesticIp of [
       '180.163.150.34',
@@ -552,6 +574,58 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
     assert.equal(cidrUtil.matchCompiledIp('203.0.114.99', custom), true);
     assert.equal(cidrUtil.matchCompiledIp('203.0.115.1', custom), false);
     assert.equal(cidrUtil.matchCompiledIp('2001:db8::1', custom), true);
+  });
+
+  it('translateFastlyIpv4Slots preserves 10-bit /22 slots, validates bases, filters blocked CIDRs, and appends non-Fastly public IPv4s', async () => {
+    const cidrUtil = await bundleAndImportTs('src/cidr.ts');
+    const optMod = await bundleAndImportTs('src/optimize.ts', {
+      platform: 'neutral',
+      conditions: ['browser'],
+      mainFields: ['browser', 'module', 'main'],
+      plugins: [
+        {
+          name: 'stub-network-deps',
+          setup(build) {
+            build.onResolve({ filter: /^(cloudflare:sockets|@superdoh\/ech-probe)$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub-net',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'stub-net' }, () => ({
+              contents: 'export function probeEch() {} export function probeWithConnect() {} export function connect() {}',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+
+    const fmt = (list) => list.map((b) => Array.from(b).join('.'));
+    assert.deepEqual(
+      fmt(optMod.translateFastlyIpv4Slots([[151, 101, 64, 223], [199, 232, 0, 223]])),
+      ['167.82.0.223', '167.82.48.223', '167.82.80.223'],
+    );
+    assert.deepEqual(
+      fmt(optMod.translateFastlyIpv4Slots([[151, 101, 194, 137], [146, 75, 33, 140], [203, 0, 113, 5], [127, 0, 0, 1]], undefined, optMod.extractValidRecordTtl ? cidrUtil.compileCidrs(['127.0.0.0/8']) : undefined)),
+      [
+        '167.82.2.137',
+        '167.82.50.137',
+        '167.82.82.137',
+        '167.82.1.140',
+        '167.82.49.140',
+        '167.82.81.140',
+        '203.0.113.5',
+      ],
+    );
+    assert.deepEqual(
+      fmt(
+        optMod.translateFastlyIpv4Slots(
+          [[151, 101, 1, 91]],
+          [-4, 1, 48, 48, 252, 256, 1.5],
+          cidrUtil.compileCidrs(['167.82.252.0/22']),
+        ),
+      ),
+      ['167.82.49.91'],
+    );
   });
 
   it('DEFAULT_CONFIG, specialDomains, metaEcsGroups, preferredDomains, and GOOGLE_PROXY_RULES are statically valid', async () => {
@@ -736,6 +810,8 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       cft: 'worker.cloudfront.182682.xyz',
       vrc: 'worker.vercel.182682.xyz',
     });
+    assert.deepEqual(configMod.DEFAULT_FASTLY_POP_BASES, [0, 48, 80]);
+    assert.deepEqual(cfg.fastlyPopBases, [0, 48, 80]);
 
     assert.ok(Array.isArray(googleMod.GOOGLE_PROXY_RULES) && googleMod.GOOGLE_PROXY_RULES.length > 0);
     const allRuleDomains = new Set();

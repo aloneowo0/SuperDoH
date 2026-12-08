@@ -168,6 +168,8 @@ export const PREFERRED_DOMAINS: PreferredDomainsConfig = {
   vrc: 'worker.vercel.182682.xyz',
 };
 
+export const DEFAULT_FASTLY_POP_BASES: readonly number[] = [0, 48, 80];
+
 export const DEFAULT_CONFIG: WorkerConfig = {
   upstreams: UPSTREAMS,
   ecsPrefix4: ECS_PREFIX4,
@@ -178,6 +180,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
   blockedCidrs: BLOCKED_CIDRS,
   specialDomains: SPECIAL_DOMAINS,
   metaEcsGroups: META_ECS_GROUPS,
+  fastlyPopBases: DEFAULT_FASTLY_POP_BASES,
   preferredDomains: PREFERRED_DOMAINS,
 };
 

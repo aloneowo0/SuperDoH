@@ -23,7 +23,7 @@ export interface UpstreamsConfig {
   readonly hardTimeoutMs: number;
 }
 
-export type ServiceGroup = 'cf' | 'meta' | 'google' | 'cft' | 'vrc' | 'none';
+export type ServiceGroup = 'cf' | 'meta' | 'google' | 'cft' | 'vrc' | 'fastly' | 'none';
 
 export interface SpecialDomainRule {
   readonly domains: readonly string[];
@@ -54,6 +54,7 @@ export interface PreferredDomainsConfig {
   readonly cft: string;
   readonly vrc: string;
   readonly meta?: string | undefined;
+  readonly fastly?: string | undefined;
 }
 
 export interface WorkerConfig {
@@ -67,6 +68,7 @@ export interface WorkerConfig {
   readonly specialDomains: readonly SpecialDomainRule[];
   readonly metaEcsGroups: readonly MetaEcsGroup[];
   readonly metaProbeIps?: readonly string[] | undefined;
+  readonly fastlyPopBases?: readonly number[] | undefined;
   readonly preferredDomains: PreferredDomainsConfig;
 }
 

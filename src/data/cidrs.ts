@@ -418,6 +418,15 @@ export const VRC_CIDRS: CompiledCidrs = {
   v6: [],
 };
 
+export const FASTLY_CIDRS: CompiledCidrs = {
+  v4: new Uint32Array([
+    0x924b0000, 0x924bffff, 0x97650000, 0x9765ffff, 0xc7e80000, 0xc7e8ffff,
+  ]),
+  v6: [
+    [0x2a044e42000000000000000000000000n, 0x2a044e42ffffffffffffffffffffffffn],
+  ],
+};
+
 export const CN_CIDRS: CompiledCidrs = {
   v4: new Uint32Array([
     0x1010800, 0x10108ff, 0x1020400, 0x10204ff, 0x1080100, 0x10801ff, 0x1080800, 0x10808ff,

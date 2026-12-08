@@ -16,8 +16,8 @@ import {
 import { inspectHttps } from '@superdoh/dns/ech';
 import { getOrLoadCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
-import { resolveMetaUpstream } from './config.js';
-import { CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
+import { DEFAULT_FASTLY_POP_BASES, resolveMetaUpstream } from './config.js';
+import { CF_CIDRS, CFT_CIDRS, FASTLY_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
 import { GOOGLE_PROXY_RULES } from './data/google-proxy.js';
 import {
   buildExplicitEcsQuery,
@@ -184,6 +184,8 @@ function cidrsForGroup(group: Exclude<ServiceGroup, 'none' | 'google'>): Compile
       return VRC_CIDRS;
     case 'meta':
       return META_CIDRS;
+    case 'fastly':
+      return FASTLY_CIDRS;
   }
 }
 
@@ -844,6 +846,173 @@ async function resolveGoogleProxy(
 }
 
 /**
+ * Translate Fastly Anycast IPv4 addresses (`146.75.0.0/16`, `151.101.0.0/16`, `199.232.0.0/16`)
+ * onto domestic POP prefixes (`167.82.<base + s>.<y>`) while preserving each address's
+ * 10-bit `/22` certificate slot `(s = c & 3, y = d)`.
+ */
+export function translateFastlyIpv4Slots(
+  ipBytesList: readonly (readonly number[] | Uint8Array)[],
+  popBases: readonly number[] = DEFAULT_FASTLY_POP_BASES,
+  blockedCidrs?: CompiledCidrs,
+): Uint8Array[] {
+  const validBases: number[] = [];
+  for (let i = 0; i < popBases.length; i++) {
+    const base = popBases[i]!;
+    if (Number.isInteger(base) && base >= 0 && base <= 252 && (base & 3) === 0) {
+      validBases.push(base);
+    }
+  }
+
+  const slots: Array<{ s: number; y: number }> = [];
+  const seenSlots = new Set<number>();
+  const otherV4: Uint8Array[] = [];
+
+  for (let i = 0; i < ipBytesList.length; i++) {
+    const raw = ipBytesList[i]!;
+    if (raw.length !== 4) continue;
+    if (matchCompiledBytes(raw, FASTLY_CIDRS)) {
+      const s = raw[2]! & 3;
+      const y = raw[3]!;
+      const slotKey = (s << 8) | y;
+      if (!seenSlots.has(slotKey)) {
+        seenSlots.add(slotKey);
+        slots.push({ s, y });
+      }
+    } else if (blockedCidrs === undefined || !matchCompiledBytes(raw, blockedCidrs)) {
+      otherV4.push(raw instanceof Uint8Array ? raw : Uint8Array.from(raw));
+    }
+  }
+
+  const out: Uint8Array[] = [];
+  const seenIps = new Set<string>();
+
+  for (let i = 0; i < slots.length; i++) {
+    const { s, y } = slots[i]!;
+    for (let j = 0; j < validBases.length; j++) {
+      const base = validBases[j]!;
+      const candidate = new Uint8Array([167, 82, base + s, y]);
+      if (blockedCidrs !== undefined && matchCompiledBytes(candidate, blockedCidrs)) {
+        continue;
+      }
+      const key = bytesKey(candidate);
+      if (!seenIps.has(key)) {
+        seenIps.add(key);
+        out.push(candidate);
+      }
+    }
+  }
+
+  for (let i = 0; i < otherV4.length; i++) {
+    const bytes = otherV4[i]!;
+    const key = bytesKey(bytes);
+    if (!seenIps.has(key)) {
+      seenIps.add(key);
+      out.push(bytes);
+    }
+  }
+
+  return out;
+}
+
+function extractMinIpv4Ttl(
+  ips: readonly ExtractedIp[] | undefined,
+  groupCidrs: CompiledCidrs | null,
+  blockedCidrs: CompiledCidrs,
+): number | null {
+  if (!ips || ips.length === 0) return null;
+  let minTtl = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < ips.length; i++) {
+    const item = ips[i]!;
+    if (item.rtype !== TYPES.A || item.bytes.length !== 4) continue;
+    if (matchCompiledBytes(item.bytes, blockedCidrs)) continue;
+    if (groupCidrs !== null && !matchCompiledBytes(item.bytes, groupCidrs)) continue;
+    if (item.ttl < minTtl) {
+      minTtl = item.ttl;
+    }
+  }
+  return Number.isFinite(minTtl) ? minTtl : null;
+}
+
+async function resolveFastlySlots(
+  qname: string,
+  clientIP: string | null | undefined,
+  clientEcsOptOut: boolean,
+  stage1Ips: readonly ExtractedIp[] | undefined,
+  config: WorkerConfig,
+  env?: Env,
+): Promise<AddressSet | null> {
+  const popBases = config.fastlyPopBases ?? DEFAULT_FASTLY_POP_BASES;
+  const stage1V4Bytes: Uint8Array[] = [];
+  let hasFastlyStage1V4 = false;
+
+  if (stage1Ips && stage1Ips.length > 0) {
+    for (let i = 0; i < stage1Ips.length; i++) {
+      const item = stage1Ips[i]!;
+      if (item.rtype !== TYPES.A || item.bytes.length !== 4) continue;
+      stage1V4Bytes.push(item.bytes);
+      if (matchCompiledBytes(item.bytes, FASTLY_CIDRS)) {
+        hasFastlyStage1V4 = true;
+      }
+    }
+  }
+
+  if (hasFastlyStage1V4) {
+    const v4 = translateFastlyIpv4Slots(stage1V4Bytes, popBases, config.blockedCidrs);
+    if (v4.length > 0) {
+      const ttl =
+        extractMinIpv4Ttl(stage1Ips, FASTLY_CIDRS, config.blockedCidrs) ??
+        extractMinIpv4Ttl(stage1Ips, null, config.blockedCidrs) ??
+        300;
+      return { v4, v6: [], ttl };
+    }
+  }
+
+  const normalizedQname = normalizeDomainName(qname);
+  const q4Wire = buildClientEcsQuery(normalizedQname, TYPES.A, clientIP, clientEcsOptOut, config);
+  const res4 = await queryPrimaryFallback(q4Wire, config.upstreams, {
+    timeoutMs: config.upstreams.hardTimeoutMs,
+    primaryGraceMs: config.upstreams.primaryGraceMs,
+    blockedCidrs: config.blockedCidrs,
+    connectFn: env?.__DNS_CONNECT__,
+  });
+
+  if (res4.ok && res4.classification === 'positive') {
+    const fetchedV4Bytes: Uint8Array[] = [];
+    for (let i = 0; i < res4.ips.length; i++) {
+      const item = res4.ips[i]!;
+      if (item.rtype === TYPES.A && item.bytes.length === 4) {
+        fetchedV4Bytes.push(item.bytes);
+      }
+    }
+    const v4 = translateFastlyIpv4Slots(fetchedV4Bytes, popBases, config.blockedCidrs);
+    if (v4.length > 0) {
+      const ttl =
+        extractValidRecordTtl(
+          res4.wire,
+          q4Wire,
+          TYPES.A,
+          FASTLY_CIDRS,
+          config.blockedCidrs,
+          res4.ips,
+        ) ??
+        extractValidRecordTtl(res4.wire, q4Wire, TYPES.A, null, config.blockedCidrs, res4.ips) ??
+        300;
+      return { v4, v6: [], ttl };
+    }
+  }
+
+  if (stage1V4Bytes.length > 0) {
+    const v4 = translateFastlyIpv4Slots(stage1V4Bytes, popBases, config.blockedCidrs);
+    if (v4.length > 0) {
+      const ttl = extractMinIpv4Ttl(stage1Ips, null, config.blockedCidrs) ?? 300;
+      return { v4, v6: [], ttl };
+    }
+  }
+
+  return null;
+}
+
+/**
  * Resolve unified `{ v4, v6, ttl }` optimized addresses for a classified `CN` service group.
  * Never caches empty address sets; returns `null` when optimization fails without fallback.
  */
@@ -861,6 +1030,27 @@ export async function resolveAddressSet(
 ): Promise<AddressSet | null> {
   if (group === 'google') {
     return resolveGoogleProxy(qname, v4Only, clientIP, clientEcsOptOut, config, env, execCtx);
+  }
+
+  if (group === 'fastly') {
+    const preferredFastly =
+      preferredDomainOverride && preferredDomainOverride.trim().length > 0
+        ? preferredDomainOverride
+        : config.preferredDomains.fastly;
+    if (preferredFastly && preferredFastly.trim().length > 0) {
+      return resolvePreferredDomain(
+        'fastly',
+        preferredFastly,
+        v4Only,
+        clientIP,
+        clientEcsOptOut,
+        stage1Ips,
+        config,
+        env,
+        execCtx,
+      );
+    }
+    return resolveFastlySlots(qname, clientIP, clientEcsOptOut, stage1Ips, config, env);
   }
 
   if (group === 'meta') {

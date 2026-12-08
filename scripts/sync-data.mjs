@@ -50,6 +50,13 @@ export const VERCEL_CIDRS = Object.freeze([
   '76.76.21.0/24',
 ]);
 
+export const FASTLY_SOURCE_CIDRS = Object.freeze([
+  '146.75.0.0/16',
+  '151.101.0.0/16',
+  '199.232.0.0/16',
+  '2a04:4e42::/32',
+]);
+
 const MAX_IPV6 = (1n << 128n) - 1n;
 const MAX_REDIRECTS = 5;
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -258,7 +265,7 @@ function normalizeCompiledEntry(entry) {
 
 /**
  * Generate `src/data/cidrs.ts` source code from CIDR lists or precompiled intervals.
- * @param {{ CF?: readonly string[] | { v4Pairs: number[], v6Pairs: [bigint, bigint][] }, CFT?: any, META?: any, VRC?: any, CN?: any }} cidrsByKey
+ * @param {{ CF?: readonly string[] | { v4Pairs: number[], v6Pairs: [bigint, bigint][] }, CFT?: any, META?: any, VRC?: any, FASTLY?: any, CN?: any }} cidrsByKey
  * @returns {string}
  */
 export function generateCidrsTs(cidrsByKey) {
@@ -266,6 +273,7 @@ export function generateCidrsTs(cidrsByKey) {
   const cft = normalizeCompiledEntry(cidrsByKey.CFT);
   const meta = normalizeCompiledEntry(cidrsByKey.META);
   const vrc = normalizeCompiledEntry(cidrsByKey.VRC ?? VERCEL_CIDRS);
+  const fastly = normalizeCompiledEntry(cidrsByKey.FASTLY ?? FASTLY_SOURCE_CIDRS);
   const cn = normalizeCompiledEntry(cidrsByKey.CN);
 
   const sections = [
@@ -273,6 +281,7 @@ export function generateCidrsTs(cidrsByKey) {
     ['CFT_CIDRS', cft],
     ['META_CIDRS', meta],
     ['VRC_CIDRS', vrc],
+    ['FASTLY_CIDRS', fastly],
     ['CN_CIDRS', cn],
   ];
 
@@ -1022,6 +1031,7 @@ export async function syncData(options = {}) {
   const cidrsByKey = {
     ...Object.fromEntries(geoipEntries),
     VRC: VERCEL_CIDRS,
+    FASTLY: FASTLY_SOURCE_CIDRS,
   };
 
   const cidrsTs = generateCidrsTs(cidrsByKey);
@@ -1056,6 +1066,7 @@ export async function syncData(options = {}) {
       CFT: cidrsByKey.CFT.length,
       META: cidrsByKey.META.length,
       VRC: cidrsByKey.VRC.length,
+      FASTLY: cidrsByKey.FASTLY.length,
       CN: cidrsByKey.CN.length,
       googleRules: googleRules ? googleRules.length : 0,
     },
@@ -1095,7 +1106,7 @@ if (isMain) {
   syncData(cliOpts)
     .then((res) => {
       console.log(
-        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}`,
+        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, FASTLY=${res.counts.FASTLY}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}`,
       );
     })
     .catch((err) => {

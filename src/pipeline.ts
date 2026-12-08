@@ -17,7 +17,7 @@ import {
 import { inspectHttps } from '@superdoh/dns/ech';
 import { readCached, writeCached } from './cache.js';
 import { matchCompiledBytes } from './cidr.js';
-import { CF_CIDRS, CFT_CIDRS, CN_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
+import { CF_CIDRS, CFT_CIDRS, CN_CIDRS, FASTLY_CIDRS, META_CIDRS, VRC_CIDRS } from './data/cidrs.js';
 import { getEchConfig, syncColdEch } from './ech.js';
 import {
   buildExplicitEcsQuery,
@@ -54,6 +54,7 @@ type ClassifiedKind =
   | 'cf'
   | 'cft'
   | 'vrc'
+  | 'fastly'
   | 'meta'
   | 'google-ggc'
   | 'google-hybrid'
@@ -83,6 +84,8 @@ function decodeClassifiedKind(kind: ClassifiedKind): {
       return { group: 'google', v4Only: false, googleMode: 'direct' };
     case 'meta':
       return { group: 'meta', v4Only: true, googleMode: null };
+    case 'fastly':
+      return { group: 'fastly', v4Only: true, googleMode: null };
     case 'cf':
     case 'cft':
     case 'vrc':
@@ -244,6 +247,7 @@ function classifyIpBytes(
     if (matchCompiledBytes(b, META_CIDRS)) return 'meta';
     if (matchCompiledBytes(b, CFT_CIDRS)) return 'cft';
     if (matchCompiledBytes(b, VRC_CIDRS)) return 'vrc';
+    if (matchCompiledBytes(b, FASTLY_CIDRS)) return 'fastly';
   }
   return 'none';
 }
@@ -335,6 +339,15 @@ function safeHttpsAnswerCount(wire: Uint8Array): number {
     return inspectHttps(wire).answerCount;
   } catch {
     return 0;
+  }
+}
+
+function hasServiceModeHttpsRecord(wire: Uint8Array | null): boolean {
+  if (wire === null) return false;
+  try {
+    return inspectHttps(wire).serviceModeCount > 0;
+  } catch {
+    return false;
   }
 }
 
@@ -937,6 +950,27 @@ export async function resolveDohFlow(
         rcode: 0,
         answerCount: 0,
         syntheticTtl: 300,
+        stage: isSpecial ? 'special' : 'optimize',
+        group,
+        upstream: upstreamChoice,
+      };
+    }
+
+    if (qtype === TYPES.HTTPS && group === 'fastly' && !hasServiceModeHttpsRecord(workingWire)) {
+      const optimizedWire = applyAddressSetToResponse(
+        workingWire,
+        clientReq,
+        { v4: [], v6: [], ttl: 300 },
+        false,
+        false,
+        null,
+      );
+      const answerCount = safeHttpsAnswerCount(optimizedWire);
+      return {
+        wire: optimizedWire,
+        rcode: 0,
+        answerCount,
+        ...(answerCount === 0 ? { syntheticTtl: 300 } : {}),
         stage: isSpecial ? 'special' : 'optimize',
         group,
         upstream: upstreamChoice,
