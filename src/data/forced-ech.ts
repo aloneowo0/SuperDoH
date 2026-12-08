@@ -61,7 +61,8 @@ export const FORCED_CF_SUFFIX_DOMAINS: readonly string[] = [
  *   `uniswap.org` / `app.uniswap.org` (1034/530), `www.bitmex.com` (530), `mexc.co` (530).
  * - Anthropic / Claude: do NOT force geo-locked `claude.ai`, `clau.de`, `www.claude.new`, `docs.anthropic.com`,
  *   or 403-forbidden `api.anthropic.com`, `antspace.dev`, `claude.app`, `claudestudio.com`, `www.claudeusercontent.com`.
- * - Reddit: do NOT force `www.redditstatic.com`, `i.redd.it`, `old.reddit.com`, `oauth.reddit.com`, `gql.reddit.com` (Fastly).
+ * - Reddit: do NOT force `www.redditstatic.com`, `i.redd.it`, `old.reddit.com`, `oauth.reddit.com`, `gql.reddit.com` (Fastly),
+ *   or `reddit.com`, `www.reddit.com`, `preview.redd.it`, `v.redd.it` (CF edge only serves a legacy JS challenge shell; browser submit to origin `ue1-user.reddit.com` returns CF Error 520).
  * - Pixnet: do NOT force blog subdomains (`emkt`/`goris`/`lifeservice`/`luna777.pixnet.net`, HTTP downgrade loop).
  * - Overcast: do NOT force `www.overcast.fm` (HTTP downgrade loop).
  * - PTT: do NOT force `ptt.cc` (526).
@@ -146,12 +147,6 @@ export const FORCED_CF_EXACT_DOMAINS: readonly string[] = [
   '=www.getsafety.com',
   '=tweepml.org',
   '=www.tweepml.org',
-
-  // Reddit (SSR + media preview/video only)
-  '=reddit.com',
-  '=www.reddit.com',
-  '=preview.redd.it',
-  '=v.redd.it',
 
   // Communities / Forums / Media / Games / ACG
   '=hostloc.com',
