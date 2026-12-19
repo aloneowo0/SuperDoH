@@ -65,23 +65,46 @@ describe('worker-entrance: Static Camouflage, Entrance Fail-Closed, Local NXDOMA
     });
   });
 
-  it('fails closed to 404.html when ENTRANCE is missing, empty, root, or malformed, and normalizes valid ENTRANCE variants', async () => {
+  it('defaults to /dns-query when ENTRANCE is unset or blank, hides /dns-query on custom ENTRANCE, and fails closed to 404.html on invalid ENTRANCE', async () => {
     const expected404 = new Uint8Array(fs.readFileSync(path.join(PUBLIC_DIR, '404.html')));
-    const qWire = dns.query('failclosed.example', 'A', { id: 0x1001 });
+    const qWire = dns.query('entrance-check.example', 'A', { id: 0x1001 });
     let outboundCalls = 0;
+    const okAnswerOutbound = async (req) => {
+      outboundCalls++;
+      const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+      return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['93.184.216.34'])));
+    };
     const rejectOutbound = async () => {
       outboundCalls++;
       return new MfResponse('unexpected outbound', { status: 500 });
     };
 
-    for (const badEntrance of [undefined, '', '   ', '/', '../bad', 'a/../b', './x', 'a?x=1', 'a#b', 'a//b', 'bad path']) {
-      const bindings = badEntrance === undefined ? {} : { ENTRANCE: badEntrance };
-      await suite.withProdMiniflare(bindings, rejectOutbound, async (mf) => {
-        for (const probePath of ['/', '/dns-query', '/aloneowo', '/health', '/bad']) {
-          if (probePath === '/') {
-            // Static asset / still works; all non-asset routes hit Worker -> 404.html
-            continue;
-          }
+    // 1. Unset / empty / whitespace-only ENTRANCE defaults to /dns-query; other paths return 404.html
+    for (const defaultEntrance of [undefined, '', '   ']) {
+      const bindings = defaultEntrance === undefined ? {} : { ENTRANCE: defaultEntrance };
+      await suite.withProdMiniflare(bindings, okAnswerOutbound, async (mf) => {
+        const okRes = await postDohWire(mf, qWire, { entrance: '/dns-query' });
+        assert.equal(okRes.status, 200, `Expected 200 on /dns-query for ENTRANCE=${String(defaultEntrance)}`);
+        const ans = dns.parse(new Uint8Array(await okRes.arrayBuffer()));
+        assert.equal(ans.answers[0].rdata.A.addr, '93.184.216.34');
+
+        for (const otherPath of ['/aloneowo', '/health', '/bad']) {
+          const res = await mf.dispatchFetch(`https://superdoh.test${otherPath}`, {
+            method: 'POST',
+            headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
+            body: qWire,
+          });
+          assert.equal(res.status, 404, `Expected 404 for ${otherPath} with ENTRANCE=${String(defaultEntrance)}`);
+          assert.deepEqual(new Uint8Array(await res.arrayBuffer()), expected404);
+        }
+      });
+    }
+
+    // 2. Non-empty invalid ENTRANCE fails closed on ALL dynamic paths including /dns-query
+    const outboundBeforeBad = outboundCalls;
+    for (const badEntrance of ['/', '//foo', '../bad', '/../secret', '/secret/../doh', 'a/../b', '/./doh', './x', 'a?x=1', '/doh?x=1', 'a#b', 'a//b', 'bad path', '/bad path']) {
+      await suite.withProdMiniflare({ ENTRANCE: badEntrance }, rejectOutbound, async (mf) => {
+        for (const probePath of ['/dns-query', '/aloneowo', '/health', '/bad']) {
           const res = await mf.dispatchFetch(`https://superdoh.test${probePath}`, {
             method: 'POST',
             headers: { 'Content-Type': doh.DNS_MEDIA_TYPE },
@@ -92,27 +115,34 @@ describe('worker-entrance: Static Camouflage, Entrance Fail-Closed, Local NXDOMA
         }
       });
     }
-    assert.equal(outboundCalls, 0);
+    assert.equal(outboundCalls, outboundBeforeBad);
 
-    // Valid normalized variants ('s3cr3t' and '/s3cr3t/') mount at '/s3cr3t'
-    for (const validEntrance of ['s3cr3t', '/s3cr3t/']) {
-      await suite.withProdMiniflare(
-        { ENTRANCE: validEntrance },
-        async (req) => {
-          const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
-          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['93.184.216.34'])));
-        },
-        async (mf) => {
-          const okRes = await postDohWire(mf, qWire, { entrance: '/s3cr3t' });
-          assert.equal(okRes.status, 200);
-          const ans = dns.parse(new Uint8Array(await okRes.arrayBuffer()));
-          assert.equal(ans.answers[0].rdata.A.addr, '93.184.216.34');
+    // 3. Valid custom ENTRANCE variants serve DoH at normalized path and hide /dns-query with 404.html
+    for (const [rawEntrance, mountedPath] of [
+      ['/custom-secret', '/custom-secret'],
+      ['custom-path/v2', '/custom-path/v2'],
+      ['s3cr3t', '/s3cr3t'],
+      ['/s3cr3t/', '/s3cr3t'],
+    ]) {
+      await suite.withProdMiniflare({ ENTRANCE: rawEntrance }, okAnswerOutbound, async (mf) => {
+        const missingBytes = new Uint8Array(
+          await (await mf.dispatchFetch('https://superdoh.test/random-missing-xyz')).arrayBuffer(),
+        );
+        const okRes = await postDohWire(mf, qWire, { entrance: mountedPath });
+        assert.equal(okRes.status, 200);
+        const ans = dns.parse(new Uint8Array(await okRes.arrayBuffer()));
+        assert.equal(ans.answers[0].rdata.A.addr, '93.184.216.34');
 
-          const trailingRes = await postDohWire(mf, qWire, { entrance: '/s3cr3t/' });
+        const defaultHiddenRes = await postDohWire(mf, qWire, { entrance: '/dns-query' });
+        assert.equal(defaultHiddenRes.status, 404);
+        assert.deepEqual(new Uint8Array(await defaultHiddenRes.arrayBuffer()), missingBytes);
+
+        if (rawEntrance.endsWith('/')) {
+          const trailingRes = await postDohWire(mf, qWire, { entrance: rawEntrance });
           assert.equal(trailingRes.status, 404);
           assert.deepEqual(new Uint8Array(await trailingRes.arrayBuffer()), expected404);
-        },
-      );
+        }
+      });
     }
   });
 

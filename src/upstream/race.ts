@@ -7,8 +7,7 @@
 import type { ExtractedIp } from '@superdoh/dns';
 import type { ConnectFn } from '@superdoh/ech-probe';
 import pLimit from 'p-limit';
-import { BLOCKED_CIDRS, UPSTREAMS } from '../config.js';
-import { evaluateUpstreamResponse } from '../dns/edns.js';
+import { BLOCKED_CIDRS, evaluateUpstreamResponse } from '../dns/edns.js';
 import type {
   CompiledCidrs,
   EvaluatedUpstreamResponse,
@@ -17,10 +16,19 @@ import type {
 } from '../types.js';
 import { queryDohEndpoint } from './doh-transport.js';
 import {
+  DEFAULT_HARD_TIMEOUT_MS,
   querySocketBatch,
   querySocketEndpoint,
   type SocketUpstreamTarget,
 } from './socket-transport.js';
+
+export const UPSTREAMS: UpstreamsConfig = {
+  primary: { name: 'google', url: 'https://dns.google/dns-query' },
+  fallback: { name: 'quad9', url: 'https://dns12.quad9.net/dns-query' },
+  meta: { name: 'google-dot', url: 'tls://8.8.8.8:853' },
+  primaryGraceMs: 10,
+  hardTimeoutMs: DEFAULT_HARD_TIMEOUT_MS,
+};
 
 export type ParsedUpstreamTarget =
   | {

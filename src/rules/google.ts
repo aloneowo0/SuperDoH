@@ -1,5 +1,5 @@
 /**
- * Google Cealing-Host proxy optimization provider and YouTube GGC IPv6/H3 flow.
+ * Google Cealing-Host proxy optimization rule and YouTube GGC IPv6/H3 flow.
  */
 
 import { TYPES, ip, normalizeDomainName } from '@superdoh/dns';

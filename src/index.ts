@@ -3,7 +3,7 @@
  * RFC 8484 DoH entrance, CN/non-CN pipeline dispatch, and single-line structured logging.
  */
 
-import { DEFAULT_CONFIG, applyEnvUpstreams } from './config.js';
+import { DEFAULT_CONFIG, applyEnvConfig } from './config.js';
 import { buildServfailWire } from './dns/edns.js';
 import {
   createFinalDohResponse,
@@ -70,7 +70,7 @@ export function createWorkerHandler(
         const clientCountry = extractClientCountry(request);
         const clientIP = request.headers.get('CF-Connecting-IP');
 
-        const effectiveConfig = applyEnvUpstreams(config, env);
+        const effectiveConfig = applyEnvConfig(config, env);
         const flow = await resolveDohFlow(
           clientReq,
           clientIP,

@@ -24,6 +24,7 @@ export interface UpstreamsConfig {
 }
 
 export type ServiceGroup = 'cf' | 'meta' | 'google' | 'cft' | 'vrc' | 'fastly' | 'none';
+export type DisableableGroup = Exclude<ServiceGroup, 'none'> | 'forced';
 
 export interface SpecialDomainRule {
   readonly domains: readonly string[];
@@ -32,6 +33,7 @@ export interface SpecialDomainRule {
   readonly googleMode?: 'ggc' | 'hybrid' | 'relay' | 'direct' | undefined;
   readonly preferredDomain?: string | undefined;
   readonly alpn?: readonly string[] | undefined;
+  readonly forced?: boolean | undefined;
 }
 
 export interface GoogleProxyRule {
@@ -70,6 +72,7 @@ export interface WorkerConfig {
   readonly metaProbeIps?: readonly string[] | undefined;
   readonly fastlyPopBases?: readonly number[] | undefined;
   readonly preferredDomains: PreferredDomainsConfig;
+  readonly disabledGroups?: ReadonlySet<DisableableGroup> | undefined;
 }
 
 export interface Env {
@@ -77,6 +80,7 @@ export interface Env {
   readonly ASSETS?: Fetcher | undefined;
   readonly PRIMARY_UPSTREAM?: string | undefined;
   readonly META_UPSTREAM?: string | undefined;
+  readonly DISABLE_GROUPS?: string | undefined;
   readonly __DNS_CONNECT__?: ConnectFn | undefined;
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }

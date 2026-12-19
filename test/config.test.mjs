@@ -36,6 +36,28 @@ function withTempDir(fn) {
   };
 }
 
+const STUB_RUNTIME_OPTS = {
+  platform: 'neutral',
+  conditions: ['browser'],
+  mainFields: ['browser', 'module', 'main'],
+  plugins: [
+    {
+      name: 'stub-network-deps',
+      setup(build) {
+        build.onResolve({ filter: /^(cloudflare:sockets|@superdoh\/ech-probe)$/ }, (args) => ({
+          path: args.path,
+          namespace: 'stub-net',
+        }));
+        build.onLoad({ filter: /.*/, namespace: 'stub-net' }, () => ({
+          contents:
+            'export function probeEch() {} export function probeWithConnect() {} export function connect() {}',
+          loader: 'js',
+        }));
+      },
+    },
+  ],
+};
+
 async function bundleAndImportTs(relPath, opts = {}) {
   const result = await esbuild.build({
     entryPoints: [path.join(REPO_ROOT, relPath)],
@@ -477,7 +499,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
 describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants', () => {
   it('CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, FASTLY_CIDRS, CN_CIDRS, and BLOCKED_CIDRS satisfy sorted disjoint interval invariants', async () => {
     const cidrsMod = await bundleAndImportTs('src/data/cidrs.ts');
-    const configMod = await bundleAndImportTs('src/config.ts');
+    const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
     const cidrUtil = await bundleAndImportTs('src/infra/cidr.ts');
     const matchIp = (ipStr, compiled) => matchTestIp(ipStr, compiled, cidrUtil.matchCompiledBytes);
 
@@ -579,26 +601,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
   });
 
   it('translateFastlyIpv4Slots preserves 10-bit /22 slots, validates bases, filters blocked CIDRs, and appends non-Fastly public IPv4s', async () => {
-    const optMod = await bundleAndImportTs('src/providers/fastly.ts', {
-      platform: 'neutral',
-      conditions: ['browser'],
-      mainFields: ['browser', 'module', 'main'],
-      plugins: [
-        {
-          name: 'stub-network-deps',
-          setup(build) {
-            build.onResolve({ filter: /^(cloudflare:sockets|@superdoh\/ech-probe)$/ }, (args) => ({
-              path: args.path,
-              namespace: 'stub-net',
-            }));
-            build.onLoad({ filter: /.*/, namespace: 'stub-net' }, () => ({
-              contents: 'export function probeEch() {} export function probeWithConnect() {} export function connect() {}',
-              loader: 'js',
-            }));
-          },
-        },
-      ],
-    });
+    const optMod = await bundleAndImportTs('src/rules/fastly.ts', STUB_RUNTIME_OPTS);
 
     const fmt = (list) => list.map((b) => Array.from(b).join('.'));
     assert.deepEqual(
@@ -636,7 +639,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
   });
 
   it('DEFAULT_CONFIG, specialDomains, metaEcsGroups, preferredDomains, and GOOGLE_PROXY_RULES are statically valid', async () => {
-    const configMod = await bundleAndImportTs('src/config.ts');
+    const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
     const googleMod = await bundleAndImportTs('src/data/google-proxy.ts');
 
     const cfg = configMod.DEFAULT_CONFIG;
@@ -701,6 +704,58 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
     assert.equal(appliedCfg.upstreams.primary.url, 'https://custom-doh.test/dns-query');
     assert.equal(appliedCfg.upstreams.meta.url, 'tcp://127.0.0.1:5353');
 
+    // applyEnvConfig & parseDisabledGroups: aliases, delimiters, all/*, unknown ignored, merge & memoization
+    assert.equal(configMod.parseDisabledGroups(undefined), undefined);
+    assert.equal(configMod.parseDisabledGroups(''), undefined);
+    assert.equal(configMod.parseDisabledGroups('   ,  '), undefined);
+    assert.equal(configMod.parseDisabledGroups('unknown,bogus'), undefined);
+    assert.deepEqual(
+      [...configMod.parseDisabledGroups('META, cloudflare cloudfront\tVercel, google, fastly, unknown')].sort(),
+      ['cf', 'cft', 'fastly', 'google', 'meta', 'vrc'],
+    );
+    assert.deepEqual(
+      [...configMod.parseDisabledGroups('forced, forced-ech, manual, x, twitter, pixiv')].sort(),
+      ['forced'],
+    );
+    assert.deepEqual(
+      [...configMod.parseDisabledGroups('all')].sort(),
+      ['cf', 'cft', 'fastly', 'forced', 'google', 'meta', 'vrc'],
+    );
+    assert.deepEqual(
+      [...configMod.parseDisabledGroups('*')].sort(),
+      ['cf', 'cft', 'fastly', 'forced', 'google', 'meta', 'vrc'],
+    );
+    assert.equal(configMod.applyEnvConfig(cfg, {}), cfg);
+    assert.equal(configMod.applyEnvConfig(cfg, { DISABLE_GROUPS: '   ' }), cfg);
+    const memoDisabled1 = configMod.applyEnvConfig(cfg, { DISABLE_GROUPS: 'meta, google' });
+    const memoDisabled2 = configMod.applyEnvConfig(cfg, { DISABLE_GROUPS: 'meta, google' });
+    assert.equal(memoDisabled1, memoDisabled2, 'applyEnvConfig must memoize identical env overrides');
+    assert.deepEqual([...memoDisabled1.disabledGroups].sort(), ['google', 'meta']);
+    assert.equal(configMod.applyEnvUpstreams, configMod.applyEnvConfig);
+
+    // Union programmatic disabledGroups with env DISABLE_GROUPS
+    const baseWithDisabled = { ...cfg, disabledGroups: new Set(['cf']) };
+    const unionCfg = configMod.applyEnvConfig(baseWithDisabled, { DISABLE_GROUPS: 'meta' });
+    assert.deepEqual([...unionCfg.disabledGroups].sort(), ['cf', 'meta']);
+    assert.equal(configMod.applyEnvConfig(baseWithDisabled, { DISABLE_GROUPS: 'cf' }), baseWithDisabled);
+
+    // normalizeEntrance & DEFAULT_ENTRANCE unit checks
+    const entranceMod = await bundleAndImportTs('src/entrance.ts', {
+      platform: 'neutral',
+      conditions: ['browser'],
+      mainFields: ['browser', 'module', 'main'],
+    });
+    assert.equal(entranceMod.DEFAULT_ENTRANCE, '/dns-query');
+    assert.equal(entranceMod.normalizeEntrance(undefined), '/dns-query');
+    assert.equal(entranceMod.normalizeEntrance(''), '/dns-query');
+    assert.equal(entranceMod.normalizeEntrance('   '), '/dns-query');
+    assert.equal(entranceMod.normalizeEntrance('/my-doh'), '/my-doh');
+    assert.equal(entranceMod.normalizeEntrance('my-doh'), '/my-doh');
+    assert.equal(entranceMod.normalizeEntrance('/a/b/'), '/a/b');
+    for (const bad of ['/', '//x', '/../x', '/a/../b', '/./x', '/x?y=1', '/x#h', 'bad space']) {
+      assert.equal(entranceMod.normalizeEntrance(bad), null, `Expected null for bad ENTRANCE: ${bad}`);
+    }
+
     assert.equal(cfg.ecsPrefix4, 24);
     assert.equal(cfg.ecsPrefix6, 56);
     assert.ok(cfg.preferredTimeoutMs > 0);
@@ -716,6 +771,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
     const xRule = cfg.specialDomains.find((r) => r.domains.includes('x.com'));
     assert.ok(xRule && xRule.group === 'cf' && xRule.v4Only === true && xRule.preferredDomain === 'icook.tw');
     assert.deepEqual(xRule.domains, ['x.com']);
+    assert.equal(xRule.forced, true);
     assert.equal(xRule.alpn, undefined);
 
     const twitterMediaRule = cfg.specialDomains.find((r) => r.domains.includes('twimg.com'));
@@ -726,11 +782,21 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
         twitterMediaRule.preferredDomain === 'cloudflare.182682.xyz',
     );
     assert.deepEqual(twitterMediaRule.alpn, ['h2']);
+    assert.equal(twitterMediaRule.forced, true);
     assert.ok(twitterMediaRule.domains.includes('t.co'));
     assert.ok(twitterMediaRule.domains.includes('twitter.com'));
 
     const pixivRule = cfg.specialDomains.find((r) => r.domains.includes('pixiv.net'));
     assert.ok(pixivRule && pixivRule.group === 'cf' && pixivRule.v4Only === true && pixivRule.preferredDomain === 'icook.tw');
+    assert.equal(pixivRule.forced, true);
+
+    const forcedCfRule = cfg.specialDomains.find((r) => r.domains.includes('notion.so'));
+    assert.ok(forcedCfRule && forcedCfRule.group === 'cf');
+    assert.equal(forcedCfRule.forced, true);
+
+    const forcedVrcRule = cfg.specialDomains.find((r) => r.domains.includes('ddex.io'));
+    assert.ok(forcedVrcRule && forcedVrcRule.group === 'vrc');
+    assert.equal(forcedVrcRule.forced, true);
 
     const metaRule = cfg.specialDomains.find((r) => r.domains.includes('facebook.com'));
     assert.ok(metaRule && metaRule.group === 'meta' && metaRule.v4Only === true);
@@ -744,6 +810,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
     const vrcRule = cfg.specialDomains.find((r) => r.domains.includes('vercel.app'));
     assert.ok(vrcRule && vrcRule.group === 'vrc' && vrcRule.v4Only === true);
     assert.deepEqual(vrcRule.alpn, ['h2']);
+    assert.equal(vrcRule.forced, undefined, 'Official VERCEL_DOMAINS must not set forced=true');
     assert.deepEqual(configMod.VERCEL_DOMAINS, ['vercel.app', 'vercel.com', 'vercel-dns.com']);
     assert.deepEqual(vrcRule.domains, configMod.VERCEL_DOMAINS);
 
@@ -836,7 +903,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
   });
 
   it('forced-ech ruleset has zero duplicates, valid patterns, O(1) matcher equivalence, and zero companion/blacklist leaks', async () => {
-    const configMod = await bundleAndImportTs('src/config.ts');
+    const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
     const forcedMod = await bundleAndImportTs('src/rules/forced-ech.ts');
     const googleMod = await bundleAndImportTs('src/data/google-proxy.ts');
     const pipelineMod = await bundleAndImportTs('src/pipeline/matcher.ts', {
@@ -1036,6 +1103,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
                 googleMode: rule.googleMode,
                 preferredDomain: rule.preferredDomain,
                 alpn: rule.alpn,
+                forced: rule.forced,
               };
             }
           } else {
@@ -1047,6 +1115,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
                 googleMode: rule.googleMode,
                 preferredDomain: rule.preferredDomain,
                 alpn: rule.alpn,
+                forced: rule.forced,
               };
             }
           }
@@ -1118,6 +1187,7 @@ describe('repo cleanup, wrangler.jsonc, public/ camouflage & zero test backdoors
       'src/edns.ts',
       'src/optimize.ts',
       'src/pipeline.ts',
+      'src/providers',
       'src/upstream.ts',
     ];
     for (const rel of deletedPaths) {
@@ -1160,7 +1230,7 @@ describe('repo cleanup, wrangler.jsonc, public/ camouflage & zero test backdoors
       html_handling: 'auto-trailing-slash',
       not_found_handling: '404-page',
     });
-    assert.equal(wrangler.vars?.ENTRANCE, '/aloneowo');
+    assert.equal(wrangler.vars?.ENTRANCE, '/dns-query');
     assert.equal(wrangler.kv_namespaces, undefined);
     assert.equal(wrangler.d1_databases, undefined);
     assert.equal(wrangler.r2_buckets, undefined);

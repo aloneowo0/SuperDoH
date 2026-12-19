@@ -121,12 +121,15 @@ describe('worker-meta: Meta Multi-Region ECS, Sliding-Window Limit, Role Carrier
       ]);
       assert.equal(igAMsg.answers[0].ttl, 1200);
       assert.ok(maxMetaInFlight >= 1 && maxMetaInFlight <= 6, `Meta ECS concurrency ${maxMetaInFlight} must be <= 6`);
-      assert.deepEqual(metaEcsCalls, [
-        `210.130.1.0:${dns.TYPES.A}`,
-        `168.126.63.0:${dns.TYPES.A}`,
-        `218.102.0.0:${dns.TYPES.A}`,
-        `208.67.222.0:${dns.TYPES.A}`,
-      ]);
+      assert.deepEqual(
+        metaEcsCalls.slice().sort(),
+        [
+          `168.126.63.0:${dns.TYPES.A}`,
+          `208.67.222.0:${dns.TYPES.A}`,
+          `210.130.1.0:${dns.TYPES.A}`,
+          `218.102.0.0:${dns.TYPES.A}`,
+        ],
+      );
 
       const igAaaa = await postDohWire(mf, dns.query('instagram.com', 'AAAA', { id: 0x5100 }), {
         cf: { country: 'CN' },

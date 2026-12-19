@@ -232,6 +232,7 @@ export const FORCED_ECH_RULES: readonly SpecialDomainRule[] = [
     group: 'cf',
     v4Only: true,
     preferredDomain: 'icook.tw',
+    forced: true,
   },
   {
     domains: TWITTER_MEDIA_DOMAINS,
@@ -239,17 +240,20 @@ export const FORCED_ECH_RULES: readonly SpecialDomainRule[] = [
     v4Only: true,
     preferredDomain: 'cloudflare.182682.xyz',
     alpn: ['h2'],
+    forced: true,
   },
   {
     domains: PIXIV_DOMAINS,
     group: 'cf',
     v4Only: true,
     preferredDomain: 'icook.tw',
+    forced: true,
   },
   {
     domains: FORCED_CF_DOMAINS,
     group: 'cf',
     v4Only: true,
+    forced: true,
   },
   {
     domains: VERCEL_DOMAINS,
@@ -262,5 +266,6 @@ export const FORCED_ECH_RULES: readonly SpecialDomainRule[] = [
     group: 'vrc',
     v4Only: true,
     alpn: ['h2'],
+    forced: true,
   },
 ];

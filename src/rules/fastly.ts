@@ -1,9 +1,8 @@
 /**
- * Fastly Anycast IPv4 `/22` certificate-slot translation provider (with optional preferred-domain override).
+ * Fastly Anycast IPv4 `/22` certificate-slot translation rule (with optional preferred-domain override).
  */
 
 import { TYPES, normalizeDomainName, type ExtractedIp } from '@superdoh/dns';
-import { DEFAULT_FASTLY_POP_BASES } from '../config.js';
 import { FASTLY_CIDRS } from '../data/cidrs.js';
 import { bytesToHex } from '../dns/edns.js';
 import { matchCompiledBytes } from '../infra/cidr.js';
@@ -16,6 +15,8 @@ import {
   type ProviderContext,
   type ProviderResolver,
 } from './types.js';
+
+export const DEFAULT_FASTLY_POP_BASES: readonly number[] = [0, 48, 80];
 
 /**
  * Translate Fastly Anycast IPv4 addresses (`146.75.0.0/16`, `151.101.0.0/16`, `199.232.0.0/16`)

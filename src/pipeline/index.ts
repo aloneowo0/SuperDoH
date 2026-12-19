@@ -16,8 +16,8 @@ import {
   safeHttpsAnswerCount,
   type HttpsEchOverride,
 } from '../dns/rewrite.js';
-import { resolveYoutubeGgcFlow } from '../providers/google.js';
-import { resolveAddressSet } from '../providers/index.js';
+import { resolveYoutubeGgcFlow } from '../rules/google.js';
+import { ALL_OPTIMIZABLE_GROUPS, resolveAddressSet } from '../rules/index.js';
 import { isLocalReservedDomain } from '../rules/local-reserved.js';
 import type {
   DnsFlowResult,
@@ -41,10 +41,50 @@ import {
   runFallbackAClassification,
   runWithAClassificationLock,
   writeCachedClassification,
+  type ClassifiedKind,
 } from './classify.js';
 import { matchSpecialDomain, type GoogleMode, type MatchedSpecialDomain } from './matcher.js';
 
 export { matchSpecialDomain, type MatchedSpecialDomain };
+
+function isGroupDisabled(group: ServiceGroup, config: WorkerConfig): boolean {
+  return group !== 'none' && (config.disabledGroups?.has(group) ?? false);
+}
+
+function isSpecialHitDisabled(hit: MatchedSpecialDomain, config: WorkerConfig): boolean {
+  return (
+    isGroupDisabled(hit.group, config) ||
+    (hit.forced === true && (config.disabledGroups?.has('forced') ?? false))
+  );
+}
+
+function areAllGroupsDisabled(config: WorkerConfig): boolean {
+  const disabled = config.disabledGroups;
+  if (disabled === undefined || disabled.size < ALL_OPTIMIZABLE_GROUPS.length) {
+    return false;
+  }
+  for (let i = 0; i < ALL_OPTIMIZABLE_GROUPS.length; i++) {
+    if (!disabled.has(ALL_OPTIMIZABLE_GROUPS[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function decodeEffectiveKind(
+  kind: ClassifiedKind,
+  config: WorkerConfig,
+): {
+  group: ServiceGroup;
+  v4Only: boolean;
+  googleMode: GoogleMode | null;
+} {
+  const decoded = decodeClassifiedKind(kind);
+  if (isGroupDisabled(decoded.group, config)) {
+    return { group: 'none', v4Only: false, googleMode: null };
+  }
+  return decoded;
+}
 
 async function runStage1Query(
   clientReq: ParsedBinaryDohRequest,
@@ -105,7 +145,7 @@ export async function resolveDohFlow(
   }
 
   const isCn = clientCountry.trim().toUpperCase() === 'CN';
-  if (!isCn) {
+  if (!isCn || areAllGroupsDisabled(config)) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
     if (!res.ok) {
       return buildUpstreamFailureResult(clientReq, res.filtered);
@@ -124,7 +164,22 @@ export async function resolveDohFlow(
   const qname = clientReq.qname;
   const isOptimizableQtype =
     qtype === TYPES.A || qtype === TYPES.AAAA || qtype === TYPES.HTTPS;
-  const specialHit = matchSpecialDomain(qname, config.specialDomains);
+  const rawSpecialHit = matchSpecialDomain(qname, config.specialDomains);
+  if (rawSpecialHit !== null && isSpecialHitDisabled(rawSpecialHit, config)) {
+    const res = await runStage1Query(clientReq, clientIP, config, env);
+    if (!res.ok) {
+      return buildUpstreamFailureResult(clientReq, res.filtered);
+    }
+    return {
+      wire: res.wire,
+      rcode: res.rcode,
+      answerCount: res.answerCount,
+      stage: 'passthrough',
+      group: 'none',
+      upstream: res.upstream,
+    };
+  }
+  const specialHit = rawSpecialHit;
 
   if (!isOptimizableQtype) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
@@ -203,7 +258,7 @@ export async function resolveDohFlow(
                 googleMode,
               );
         setResolvedKind(resolvedKind);
-        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(resolvedKind));
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(resolvedKind, config));
         writeCachedClassification(classifyKey, resolvedKind, execCtx);
         return null;
       },
@@ -240,11 +295,11 @@ export async function resolveDohFlow(
         const detectedKind = classifyStage1(ipBytes, googleMode);
         if (detectedKind !== 'none') {
           await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
-          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(detectedKind));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(detectedKind, config));
         } else {
           const existing = await readCachedClassification(classifyKey);
           if (existing !== null) {
-            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(existing));
+            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(existing, config));
           }
         }
       }
@@ -256,11 +311,11 @@ export async function resolveDohFlow(
       }
 
       if (existing !== null) {
-        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(existing));
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(existing, config));
       } else {
         const pending = getPendingClassification(classifyKey);
         if (pending !== undefined) {
-          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(await pending));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(await pending, config));
         } else if (googleMode === 'direct' || googleMode === 'hybrid') {
           const fallbackA = await runFallbackAClassification(
             qname,
@@ -272,7 +327,7 @@ export async function resolveDohFlow(
             env,
             execCtx,
           );
-          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(fallbackA.kind));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(fallbackA.kind, config));
         } else if (googleMode === 'relay') {
           group = 'google';
           v4Only = true;
@@ -320,8 +375,8 @@ export async function resolveDohFlow(
       const detectedKind = classifyStage1([...ipv4Hints, ...ipv6Hints], googleMode);
       if (detectedKind !== 'none') {
         await cacheDetectedKindIfAbsent(classifyKey, detectedKind, execCtx);
-        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(detectedKind));
-        if (googleMode === null && ipv4Hints.length > 0 && ipv6Hints.length === 0) {
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(detectedKind, config));
+        if (group !== 'none' && googleMode === null && ipv4Hints.length > 0 && ipv6Hints.length === 0) {
           v4Only = true;
         }
         stage1Ips = hintsToExtractedIps(qname, ipv4Hints, ipv6Hints);
@@ -330,7 +385,7 @@ export async function resolveDohFlow(
       const echKind = googleMode === null ? classifyHttpsEchPublicName(echConfigs) : 'none';
       if (echKind !== 'none') {
         await cacheDetectedKindIfAbsent(classifyKey, echKind, execCtx);
-        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(echKind));
+        ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(echKind, config));
       } else {
         let cached = await readCachedClassification(classifyKey);
         if (cached === null) {
@@ -339,11 +394,11 @@ export async function resolveDohFlow(
         }
 
         if (cached !== null) {
-          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(cached));
+          ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(cached, config));
         } else {
           const pending = getPendingClassification(classifyKey);
           if (pending !== undefined) {
-            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(await pending));
+            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(await pending, config));
           } else {
             const fallbackA = await runFallbackAClassification(
               qname,
@@ -355,7 +410,7 @@ export async function resolveDohFlow(
               env,
               execCtx,
             );
-            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeClassifiedKind(fallbackA.kind));
+            ({ group, v4Only, googleMode: resolvedGoogleMode } = decodeEffectiveKind(fallbackA.kind, config));
             if (fallbackA.ips.length > 0) {
               stage1Ips = fallbackA.ips;
             }

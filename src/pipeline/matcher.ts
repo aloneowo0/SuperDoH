@@ -14,6 +14,7 @@ export interface MatchedSpecialDomain {
   readonly googleMode?: GoogleMode | undefined;
   readonly preferredDomain?: string | undefined;
   readonly alpn?: readonly string[] | undefined;
+  readonly forced?: boolean | undefined;
 }
 
 interface CompiledSpecialEntry {
@@ -49,6 +50,7 @@ function compileSpecialMatcher(rules: readonly SpecialDomainRule[]): CompiledSpe
       googleMode: rule.googleMode,
       preferredDomain: rule.preferredDomain,
       alpn: rule.alpn,
+      forced: rule.forced,
     };
 
     for (let j = 0; j < rule.domains.length; j++) {

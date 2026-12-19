@@ -6,9 +6,10 @@
 import type { ExtractedIp } from '@superdoh/dns';
 import { createTcpFramer, frameTcpMessage } from '@superdoh/dns/tcp';
 import type { ConnectFn, ProbeSocket } from '@superdoh/ech-probe';
-import { BLOCKED_CIDRS, UPSTREAMS } from '../config.js';
-import { evaluateUpstreamResponse } from '../dns/edns.js';
+import { BLOCKED_CIDRS, evaluateUpstreamResponse } from '../dns/edns.js';
 import type { CompiledCidrs, EvaluatedUpstreamResponse } from '../types.js';
+
+export const DEFAULT_HARD_TIMEOUT_MS = 2500;
 
 export interface SocketUpstreamTarget {
   readonly kind: 'socket';
@@ -285,7 +286,7 @@ export async function querySocketBatch(
     return chunkedResults;
   }
 
-  const timeoutMs = options?.timeoutMs ?? UPSTREAMS.hardTimeoutMs;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_HARD_TIMEOUT_MS;
   const blockedCidrs = options?.blockedCidrs ?? BLOCKED_CIDRS;
   const connectFn = options?.connectFn;
   const accept = options?.accept;

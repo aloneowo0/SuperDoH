@@ -11,9 +11,36 @@ import {
   type DnsPacketView,
   type ExtractedIp,
 } from '@superdoh/dns';
-import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from '../config.js';
 import { matchCompiledBytes } from '../infra/cidr.js';
 import type { CompiledCidrs, EvaluatedUpstreamResponse } from '../types.js';
+
+export const ECS_PREFIX4 = 24;
+export const ECS_PREFIX6 = 56;
+
+/**
+ * Precompiled RFC 6890 non-global bogon response CIDRs (leaving RFC 5737/3849
+ * documentation ranges 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32 unblocked).
+ */
+export const BLOCKED_CIDRS: CompiledCidrs = {
+  v4: new Uint32Array([
+    0x00000000, 0x00ffffff,
+    0x0a000000, 0x0affffff,
+    0x64400000, 0x647fffff,
+    0x7f000000, 0x7fffffff,
+    0xa9fe0000, 0xa9feffff,
+    0xac100000, 0xac1fffff,
+    0xc0a80000, 0xc0a8ffff,
+    0xc6120000, 0xc613ffff,
+    0xe0000000, 0xffffffff,
+  ]),
+  v6: [
+    [0x0n, 0x1n],
+    [0xffff00000000n, 0xffffffffffffn],
+    [0xfc000000000000000000000000000000n, 0xfdffffffffffffffffffffffffffffffn],
+    [0xfe800000000000000000000000000000n, 0xfebfffffffffffffffffffffffffffffn],
+    [0xff000000000000000000000000000000n, 0xffffffffffffffffffffffffffffffffn],
+  ],
+};
 
 const UDP_PAYLOAD_SIZE = 4096;
 

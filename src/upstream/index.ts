@@ -4,6 +4,7 @@
 
 export { queryDohEndpoint } from './doh-transport.js';
 export {
+  UPSTREAMS,
   parseUpstreamUrl,
   queryBatchUpstream,
   queryPrimaryFallback,
@@ -15,6 +16,7 @@ export {
   type SingleUpstreamOptions,
 } from './race.js';
 export {
+  DEFAULT_HARD_TIMEOUT_MS,
   querySocketBatch,
   querySocketEndpoint,
   type SocketUpstreamTarget,

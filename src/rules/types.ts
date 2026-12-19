@@ -1,5 +1,5 @@
 /**
- * Shared provider contracts and common IP/cache/fallback helpers for CN optimization providers.
+ * Shared rule-resolver contracts and common IP/cache/fallback helpers for CN optimization rules.
  */
 
 import {
@@ -17,8 +17,6 @@ import {
   clampSeconds,
   prepareQuery,
 } from '../dns/edns.js';
-
-export { clampSeconds };
 import { matchCompiledBytes } from '../infra/cidr.js';
 import type {
   AddressSet,
@@ -28,6 +26,8 @@ import type {
   WorkerConfig,
 } from '../types.js';
 import { queryPrimaryFallback } from '../upstream/index.js';
+
+export { clampSeconds };
 
 export type OptimizableGroup = Exclude<ServiceGroup, 'none'>;
 

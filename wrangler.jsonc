@@ -14,7 +14,7 @@
     "not_found_handling": "404-page"
   },
   "vars": {
-    "ENTRANCE": "/aloneowo"
+    "ENTRANCE": "/dns-query"
   },
   "observability": {
     "enabled": true,

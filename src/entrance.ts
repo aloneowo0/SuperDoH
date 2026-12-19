@@ -19,6 +19,8 @@ const RESPONSE_PAD_BLOCK_BYTES = 468;
 const MAX_CACHE_TTL_SECONDS = 86_400;
 const ENTRANCE_PATH_RE = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/;
 
+export const DEFAULT_ENTRANCE = '/dns-query';
+
 function acceptsDnsMessage(accept: string | null): boolean {
   if (accept === null) return true;
   let specificity = -1;
@@ -55,14 +57,17 @@ function acceptsDnsMessage(accept: string | null): boolean {
 }
 
 /**
- * Fail-closed `ENTRANCE` path normalizer:
- * Returns `null` whenever `raw` is `undefined`, empty, whitespace-only, `'/'`,
- * contains `.` or `..` segments, double slashes, query/hash, or invalid characters.
+ * `ENTRANCE` path normalizer:
+ * - Returns `DEFAULT_ENTRANCE` (`'/dns-query'`) when `raw` is `undefined`, empty, or whitespace-only.
+ * - Fails closed (returns `null`) when `raw` is `'/'`, contains `.` or `..` segments, double slashes,
+ *   query/hash, or invalid characters so a misconfigured secret path never silently exposes `/dns-query`.
  */
 export function normalizeEntrance(raw?: string): string | null {
+  if (raw === undefined) return DEFAULT_ENTRANCE;
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (trimmed === '' || trimmed === '/') return null;
+  if (trimmed === '') return DEFAULT_ENTRANCE;
+  if (trimmed === '/') return null;
   if (trimmed.includes('//')) return null;
 
   const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;

@@ -1,5 +1,5 @@
 /**
- * Preferred-domain IP optimization provider (`cf`, `cft`, `vrc`, and optional overrides).
+ * Preferred-domain IP optimization rule (`cf`, `cft`, `vrc`, and optional overrides).
  */
 
 import { TYPES, normalizeDomainName } from '@superdoh/dns';
