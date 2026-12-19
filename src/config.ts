@@ -1,7 +1,16 @@
 /**
- * Pure static TypeScript Worker configuration and CN pipeline routing rules.
+ * 二开总配置入口：上游端点、超时、ECS 掩码、优选域名、Fastly POP 槽位与功能开关。
+ *
+ * - 手写域名规则位于 `src/rules/*`（`forced-ech.ts`、`meta.ts`、`local-reserved.ts`），不会被 `npm run sync-data` 覆盖。
+ * - 自动同步数据位于 `src/data/*`（`cidrs.ts`、`google-proxy.ts`）。
  */
 
+import {
+  GOOGLE_DIRECT_DOMAINS,
+  GOOGLE_RELAY_DOMAINS,
+  YOUTUBE_GGC_DOMAINS,
+  YOUTUBE_HYBRID_DOMAINS,
+} from './data/google-proxy.js';
 import {
   FORCED_CF_DOMAINS,
   FORCED_CF_EXACT_DOMAINS,
@@ -12,17 +21,11 @@ import {
   TWITTER_MEDIA_DOMAINS,
   VERCEL_DOMAINS,
   X_DOMAINS,
-} from './data/forced-ech.js';
-import {
-  GOOGLE_DIRECT_DOMAINS,
-  GOOGLE_RELAY_DOMAINS,
-  YOUTUBE_GGC_DOMAINS,
-  YOUTUBE_HYBRID_DOMAINS,
-} from './data/google-proxy.js';
+} from './rules/forced-ech.js';
+import { META_DOMAINS, META_ECS_GROUPS } from './rules/meta.js';
 import type {
   CompiledCidrs,
   Env,
-  MetaEcsGroup,
   PreferredDomainsConfig,
   SpecialDomainRule,
   UpstreamTarget,
@@ -68,41 +71,15 @@ export const BLOCKED_CIDRS: CompiledCidrs = {
   ],
 };
 
-export const META_DOMAINS: readonly string[] = [
-  'facebook.com',
-  'fbcdn.net',
-  'instagram.com',
-  'cdninstagram.com',
-  'instagr.am',
-  'ig.me',
-  'messenger.com',
-  'whatsapp.com',
-  'whatsapp.net',
-  'threads.net',
-  'threads.com',
-  'meta.com',
-  'oculus.com',
-  'fbsbx.com',
-  'thefacebook.com',
-  'connect.facebook.net',
-  'fb.com',
-  'fb.me',
-  'm.me',
-  'wa.me',
-  'fb.gg',
-  'fb.watch',
-  'meta.ai',
-  'oculuscdn.com',
-  'metacareers.com',
-  'workplace.com',
-];
-
+// Re-export hand-maintained rule tables for backward compatibility.
 export {
   FORCED_CF_DOMAINS,
   FORCED_CF_EXACT_DOMAINS,
   FORCED_CF_SUFFIX_DOMAINS,
   FORCED_ECH_RULES,
   FORCED_VRC_DOMAINS,
+  META_DOMAINS,
+  META_ECS_GROUPS,
   PIXIV_DOMAINS,
   TWITTER_MEDIA_DOMAINS,
   VERCEL_DOMAINS,
@@ -153,13 +130,6 @@ export const SPECIAL_DOMAINS: readonly SpecialDomainRule[] = [
         },
       ]
     : []),
-];
-
-export const META_ECS_GROUPS: readonly MetaEcsGroup[] = [
-  { label: 'jp-iij', subnet: '210.130.1.0', v4: true, v6: true },
-  { label: 'kr-kt', subnet: '168.126.63.0', v4: true, v6: true },
-  { label: 'hk-hkt', subnet: '218.102.0.0', v4: true, v6: true },
-  { label: 'us-sjc', subnet: '208.67.222.0', v4: true, v6: true },
 ];
 
 export const PREFERRED_DOMAINS: PreferredDomainsConfig = {

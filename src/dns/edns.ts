@@ -1,17 +1,19 @@
 /**
- * EDNS(0) / ECS query builders, upstream DNS response validation, and error/IP wire builders.
+ * EDNS(0) / ECS query builders, upstream DNS response validation, error/IP wire builders,
+ * and shared IP/ECS formatting & masking helpers.
  */
 
 import {
   inspect,
+  ip,
   query,
   reply,
   type DnsPacketView,
   type ExtractedIp,
 } from '@superdoh/dns';
-import { matchCompiledBytes } from './cidr.js';
-import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './config.js';
-import type { CompiledCidrs, EvaluatedUpstreamResponse } from './types.js';
+import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from '../config.js';
+import { matchCompiledBytes } from '../infra/cidr.js';
+import type { CompiledCidrs, EvaluatedUpstreamResponse } from '../types.js';
 
 const UDP_PAYLOAD_SIZE = 4096;
 
@@ -19,6 +21,72 @@ function randomQueryId(): number {
   const buf = new Uint16Array(1);
   crypto.getRandomValues(buf);
   return buf[0]!;
+}
+
+/** Clamp a numeric duration in seconds to `[min, max]`, falling back to `min` for non-finite values. */
+export function clampSeconds(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  const rounded = Math.floor(value);
+  if (rounded < min) return min;
+  if (rounded > max) return max;
+  return rounded;
+}
+
+/** Encode arbitrary raw bytes as lowercase hexadecimal. */
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    out += (b >>> 4).toString(16) + (b & 0xf).toString(16);
+  }
+  return out;
+}
+
+/** Format 4 raw IPv4 bytes as dotted-quad string. */
+export function formatIpv4(bytes: Uint8Array): string {
+  return `${bytes[0]!}.${bytes[1]!}.${bytes[2]!}.${bytes[3]!}`;
+}
+
+/** Format 16 raw IPv6 bytes as colon-separated hex hextets. */
+export function formatIpv6(bytes: Uint8Array): string {
+  const groups = new Array<string>(8);
+  for (let g = 0; g < 8; g++) {
+    groups[g] = (((bytes[g * 2]! << 8) | bytes[g * 2 + 1]!) >>> 0).toString(16);
+  }
+  return groups.join(':');
+}
+
+/** Zero out host bits of raw IPv4/IPv6 bytes beyond `prefixBits`. */
+export function maskIpBytes(bytes: Uint8Array, prefixBits: number): Uint8Array {
+  const out = new Uint8Array(bytes.length);
+  const clamped = Math.max(0, Math.min(bytes.length * 8, prefixBits));
+  const fullBytes = clamped >>> 3;
+  const remBits = clamped & 7;
+  for (let i = 0; i < fullBytes; i++) {
+    out[i] = bytes[i]!;
+  }
+  if (remBits > 0 && fullBytes < bytes.length) {
+    const mask = (0xff << (8 - remBits)) & 0xff;
+    out[fullBytes] = bytes[fullBytes]! & mask;
+  }
+  return out;
+}
+
+/**
+ * Compute a stable masked ECS cache key (`'optout'`, `'none'`, or `<masked-hex>/<prefix>`).
+ */
+export function computeClientEcsKey(
+  clientIP: string | null | undefined,
+  clientEcsOptOut: boolean,
+  ecsPrefix4: number,
+  ecsPrefix6: number,
+): string {
+  if (clientEcsOptOut) return 'optout';
+  if (!clientIP || !ip.isPublic(clientIP)) return 'none';
+  const raw = ip.parseBytes(clientIP);
+  if (!raw) return 'none';
+  const prefix = raw.byteLength === 4 ? ecsPrefix4 : ecsPrefix6;
+  return `${bytesToHex(maskIpBytes(raw, prefix))}/${prefix}`;
 }
 
 /**
@@ -186,7 +254,6 @@ export function buildServfailWire(
       ? { edeCode, ...(edeText ? { edeText } : {}) }
       : {}),
     udpPayloadSize: UDP_PAYLOAD_SIZE,
-    requireClientOptForEde: false,
   });
 }
 

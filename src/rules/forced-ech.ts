@@ -1,5 +1,7 @@
 /**
- * Pure static forced-ECH routing rules for CN DoH pipeline (`cf` and `vrc` groups).
+ * Hand-maintained forced-ECH routing rules for the CN DoH pipeline (`cf` and `vrc` groups).
+ *
+ * 手写二开强制 ECH 规则（不会被 `npm run sync-data` 覆盖）。
  *
  * Every entry here was verified by multi-hop redirect tracing + Stage-1 ECH deduplication:
  * - Suffix rules (`domain.tld`) are used ONLY where all core subdomains are CF/VRC ECH compatible.

@@ -1,29 +1,21 @@
 /**
- * Strict CF / Meta / Vercel ECH config discovery, single-flight L1/L2 caching, cold-start A sync,
- * and HTTPS(65) CNAME-flattening ECH injection backed by `@superdoh/dns/ech` and `@superdoh/ech-probe`.
+ * Strict CF / Meta / Vercel ECH config discovery, single-flight L1/L2 caching, and cold-start A sync
+ * backed by `@superdoh/dns/ech` and `@superdoh/ech-probe`.
  */
 
-import {
-  TYPES,
-  edit,
-  inspect,
-  reply,
-  sanitizeDohResponseWire,
-  type DnsEditor,
-} from '@superdoh/dns';
+import { TYPES, inspect, sanitizeDohResponseWire } from '@superdoh/dns';
 import {
   filterEchConfigList,
   inspectHttps,
   parseEchConfigList,
-  rewriteHttpsEch,
 } from '@superdoh/dns/ech';
 import { probeEch, probeWithConnect } from '@superdoh/ech-probe';
-import { getOrLoadCached } from './cache.js';
-import { matchCompiledBytes } from './cidr.js';
-import { VRC_CIDRS } from './data/cidrs.js';
-import { buildNoEcsQuery } from './edns.js';
-import type { CachedEchConfig, CompiledCidrs, Env, WorkerConfig } from './types.js';
-import { queryPrimaryFallback } from './upstream.js';
+import { VRC_CIDRS } from '../data/cidrs.js';
+import { getOrLoadCached } from '../infra/cache.js';
+import { matchCompiledBytes } from '../infra/cidr.js';
+import type { CachedEchConfig, CompiledCidrs, Env, WorkerConfig } from '../types.js';
+import { queryPrimaryFallback } from '../upstream/index.js';
+import { buildNoEcsQuery, clampSeconds } from './edns.js';
 
 export const ECH_CF_PUBLIC_NAME = 'cloudflare-ech.com';
 export const ECH_META_PUBLIC_NAME = 'ech-public.atmeta.com';
@@ -41,14 +33,6 @@ const PROBE_ECH_FRESH_TTL_MS = 3_600_000; // 1h
 const ECH_STALE_TTL_MS = 43_200_000; // 12h
 const CF_ALPN: readonly string[] = ['h3', 'h2'];
 const H2_ONLY_ALPN: readonly string[] = ['h2'];
-
-function clampSeconds(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  const rounded = Math.floor(value);
-  if (rounded < min) return min;
-  if (rounded > max) return max;
-  return rounded;
-}
 
 function deserializeCachedEchConfig(raw: unknown): CachedEchConfig | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -288,74 +272,4 @@ export async function syncColdEch(
   execCtx?: ExecutionContext,
 ): Promise<void> {
   await getEchConfig(group, config, env, execCtx);
-}
-
-/**
- * Inject ECH config, optionally force `echConfig.alpn` (`forceAlpn = true`, or when upstream/synthetic
- * record lacks a non-empty `ALPN`), and flatten CNAMEs to `qname` on an `HTTPS(65)` response.
- * When `responseWire === null` (e.g. special domains skipping Stage-1), synthesizes from an empty `NOERROR` wire.
- */
-export function applyEchToHttpsResponse(
-  responseWire: Uint8Array | null,
-  clientWire: Uint8Array,
-  echConfig: CachedEchConfig,
-  ttl?: number,
-  forceAlpn = false,
-): { wire: Uint8Array; changed: boolean } {
-  const resolvedTtl = ttl ?? 300;
-  const fallbackAlpn = echConfig.alpn.length > 0 ? echConfig.alpn : H2_ONLY_ALPN;
-
-  if (responseWire === null) {
-    const emptyWire = reply.nodata(clientWire, { ttl: resolvedTtl });
-    const res = rewriteHttpsEch(emptyWire, clientWire, echConfig.base64, {
-      alpn: fallbackAlpn,
-      stripCname: true,
-      overrideAlpn: true,
-      ttl: resolvedTtl,
-    });
-    return { wire: res.wire, changed: res.changed };
-  }
-
-  let editor: DnsEditor | undefined;
-  try {
-    const summary = inspectHttps(responseWire);
-    if (summary.rcode !== 0) {
-      return { wire: responseWire, changed: false };
-    }
-    if (summary.serviceModeCount === 0) {
-      const res = rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
-        alpn: fallbackAlpn,
-        stripCname: true,
-        overrideAlpn: true,
-        ttl: resolvedTtl,
-      });
-      return { wire: res.wire, changed: res.changed };
-    }
-
-    const effectiveAlpn =
-      forceAlpn || summary.alpn.length === 0 ? fallbackAlpn : summary.alpn;
-
-    editor = edit(responseWire);
-    editor
-      .alignToQuery(clientWire)
-      .flattenHttps()
-      .ech(echConfig.base64, { alpn: effectiveAlpn, overrideAlpn: true });
-
-    const encoded = editor.toResponseWire(clientWire);
-    if (encoded !== null) {
-      return { wire: encoded, changed: true };
-    }
-  } catch {
-    // Fall back to WASM single-pass synthesis below if editing failed.
-  } finally {
-    editor?.dispose();
-  }
-
-  const fallback = rewriteHttpsEch(responseWire, clientWire, echConfig.base64, {
-    alpn: fallbackAlpn,
-    stripCname: true,
-    overrideAlpn: forceAlpn,
-    ttl: resolvedTtl,
-  });
-  return { wire: fallback.wire, changed: fallback.changed };
 }

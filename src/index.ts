@@ -4,14 +4,14 @@
  */
 
 import { DEFAULT_CONFIG, applyEnvUpstreams } from './config.js';
-import { buildServfailWire } from './edns.js';
+import { buildServfailWire } from './dns/edns.js';
 import {
   createFinalDohResponse,
   normalizeEntrance,
   parseBinaryDohRequest,
   serveStatic404,
 } from './entrance.js';
-import { resolveDohFlow } from './pipeline.js';
+import { resolveDohFlow } from './pipeline/index.js';
 import type { DnsFlowResult, Env, ParsedBinaryDohRequest, WorkerConfig } from './types.js';
 
 function extractClientCountry(request: Request): string {

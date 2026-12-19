@@ -18,12 +18,14 @@
     "start": "wrangler dev",
     "typecheck": "npm run typecheck --workspaces && tsc -p tsconfig.json --noEmit",
     "test:rust": "cargo test --manifest-path packages/dns/rust/Cargo.toml --locked",
-    "test:worker": "node --test test/config.test.mjs test/worker.test.mjs",
+    "test:worker": "node test/helpers/run-worker-tests.mjs",
     "test": "npm run build && npm run typecheck && npm run test:rust && npm run test --workspaces && npm run test:worker"
   },
   "dependencies": {
     "@superdoh/dns": "0.2.0",
-    "@superdoh/ech-probe": "0.1.0"
+    "@superdoh/ech-probe": "0.1.0",
+    "p-limit": "^7.3.3",
+    "quick-lru": "^8.0.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261202.1",

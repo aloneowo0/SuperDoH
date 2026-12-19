@@ -1,7 +1,9 @@
 /**
- * Bounded two-level on-demand cache (L1 isolate LRU Map + L2 PoP-shared `caches.default`)
+ * Bounded two-level on-demand cache (L1 isolate `QuickLRU` + L2 PoP-shared `caches.default`)
  * with single-flight request deduplication and `ctx.waitUntil` stale-while-revalidate refresh.
  */
+
+import QuickLRU from 'quick-lru';
 
 const DEFAULT_L1_MAX_ENTRIES = 512;
 const CACHE_URL_PREFIX = 'https://cache.superdoh.internal/v1';
@@ -54,7 +56,7 @@ export interface GetOrLoadCachedOptions<T> {
   readonly loader: () => Promise<CacheLoaderResult<T> | null>;
 }
 
-const l1Cache = new Map<string, CacheEntry<unknown>>();
+const l1Cache = new QuickLRU<string, CacheEntry<unknown>>({ maxSize: DEFAULT_L1_MAX_ENTRIES });
 const inFlight = new Map<string, Promise<unknown>>();
 
 function makeCompositeKey(namespace: string, key: string): string {
@@ -75,16 +77,12 @@ function getDefaultCache(): Cache | null {
 }
 
 function setL1Entry<T>(fullKey: string, entry: CacheEntry<T>, maxEntries: number): void {
-  if (maxEntries <= 0) return;
-  if (l1Cache.has(fullKey)) {
-    l1Cache.delete(fullKey);
+  const normalizedMax = Math.floor(maxEntries);
+  if (!Number.isFinite(normalizedMax) || normalizedMax <= 0) return;
+  if (normalizedMax !== l1Cache.maxSize) {
+    l1Cache.resize(normalizedMax);
   }
   l1Cache.set(fullKey, entry);
-  while (l1Cache.size > maxEntries) {
-    const oldest = l1Cache.keys().next();
-    if (oldest.done) break;
-    l1Cache.delete(oldest.value);
-  }
 }
 
 async function readL2Entry<T>(
@@ -147,11 +145,11 @@ export async function readCached<T>(
   const now = Date.now();
   const fullKey = makeCompositeKey(options.namespace, options.key);
   const maxEntries = options.l1MaxEntries ?? DEFAULT_L1_MAX_ENTRIES;
+  const l1Enabled = Number.isFinite(maxEntries) && Math.floor(maxEntries) > 0;
 
-  let l1Hit = l1Cache.get(fullKey) as CacheEntry<T> | undefined;
+  let l1Hit = l1Enabled ? (l1Cache.get(fullKey) as CacheEntry<T> | undefined) : undefined;
   if (l1Hit !== undefined) {
     if (now < l1Hit.freshUntil) {
-      setL1Entry(fullKey, l1Hit, maxEntries);
       return { value: l1Hit.value, stale: false };
     }
     if (now >= l1Hit.staleUntil) {
@@ -172,7 +170,6 @@ export async function readCached<T>(
   }
 
   if (l1Hit !== undefined && now < l1Hit.staleUntil) {
-    setL1Entry(fullKey, l1Hit, maxEntries);
     return { value: l1Hit.value, stale: true };
   }
 

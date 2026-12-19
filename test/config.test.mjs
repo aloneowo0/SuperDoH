@@ -20,6 +20,7 @@ import {
   generateGoogleProxyTs,
   syncData,
 } from '../scripts/sync-data.mjs';
+import { compileTestCidrs, matchTestIp } from './helpers/cidr-test-utils.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -473,11 +474,12 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
   });
 });
 
-describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () => {
+describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants', () => {
   it('CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, FASTLY_CIDRS, CN_CIDRS, and BLOCKED_CIDRS satisfy sorted disjoint interval invariants', async () => {
     const cidrsMod = await bundleAndImportTs('src/data/cidrs.ts');
     const configMod = await bundleAndImportTs('src/config.ts');
-    const cidrUtil = await bundleAndImportTs('src/cidr.ts');
+    const cidrUtil = await bundleAndImportTs('src/infra/cidr.ts');
+    const matchIp = (ipStr, compiled) => matchTestIp(ipStr, compiled, cidrUtil.matchCompiledBytes);
 
     for (const [name, compiled] of [
       ['CF_CIDRS', cidrsMod.CF_CIDRS],
@@ -521,20 +523,20 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       }
     }
 
-    assert.equal(cidrUtil.matchCompiledIp('1.1.1.1', cidrsMod.CF_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.CF_CIDRS), false);
-    assert.equal(cidrUtil.matchCompiledIp('57.144.44.1', cidrsMod.META_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.META_CIDRS), false);
-    assert.equal(cidrUtil.matchCompiledIp('76.76.21.21', cidrsMod.VRC_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.VRC_CIDRS), false);
+    assert.equal(matchIp('1.1.1.1', cidrsMod.CF_CIDRS), true);
+    assert.equal(matchIp('8.8.8.8', cidrsMod.CF_CIDRS), false);
+    assert.equal(matchIp('57.144.44.1', cidrsMod.META_CIDRS), true);
+    assert.equal(matchIp('8.8.8.8', cidrsMod.META_CIDRS), false);
+    assert.equal(matchIp('76.76.21.21', cidrsMod.VRC_CIDRS), true);
+    assert.equal(matchIp('8.8.8.8', cidrsMod.VRC_CIDRS), false);
 
-    assert.equal(cidrUtil.matchCompiledIp('146.75.33.140', cidrsMod.FASTLY_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('151.101.64.223', cidrsMod.FASTLY_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('199.232.0.223', cidrsMod.FASTLY_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('2a04:4e42::223', cidrsMod.FASTLY_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('185.199.108.153', cidrsMod.FASTLY_CIDRS), false);
-    assert.equal(cidrUtil.matchCompiledIp('167.82.0.223', cidrsMod.FASTLY_CIDRS), false);
-    assert.equal(cidrUtil.matchCompiledIp('8.8.8.8', cidrsMod.FASTLY_CIDRS), false);
+    assert.equal(matchIp('146.75.33.140', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(matchIp('151.101.64.223', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(matchIp('199.232.0.223', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(matchIp('2a04:4e42::223', cidrsMod.FASTLY_CIDRS), true);
+    assert.equal(matchIp('185.199.108.153', cidrsMod.FASTLY_CIDRS), false);
+    assert.equal(matchIp('167.82.0.223', cidrsMod.FASTLY_CIDRS), false);
+    assert.equal(matchIp('8.8.8.8', cidrsMod.FASTLY_CIDRS), false);
 
     for (const domesticIp of [
       '180.163.150.34',
@@ -544,41 +546,40 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       '240e:983:1a04:7::1002',
     ]) {
       assert.equal(
-        cidrUtil.matchCompiledIp(domesticIp, cidrsMod.CN_CIDRS),
+        matchIp(domesticIp, cidrsMod.CN_CIDRS),
         true,
         `${domesticIp} must match CN_CIDRS`,
       );
     }
     for (const overseasIp of ['142.250.4.100', '66.102.1.117', '2a00:1450:4010:c0a::b5']) {
       assert.equal(
-        cidrUtil.matchCompiledIp(overseasIp, cidrsMod.CN_CIDRS),
+        matchIp(overseasIp, cidrsMod.CN_CIDRS),
         false,
         `${overseasIp} must not match CN_CIDRS`,
       );
     }
 
-    assert.equal(cidrUtil.matchCompiledIp('0.0.0.0', configMod.BLOCKED_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('127.0.0.1', configMod.BLOCKED_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('127.255.255.254', configMod.BLOCKED_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('::', configMod.BLOCKED_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('::1', configMod.BLOCKED_CIDRS), true);
-    assert.equal(cidrUtil.matchCompiledIp('1.1.1.1', configMod.BLOCKED_CIDRS), false);
-    assert.equal(cidrUtil.matchCompiledIp('2001:4860:4860::8888', configMod.BLOCKED_CIDRS), false);
-    assert.equal(cidrUtil.matchCompiledIp('not-an-ip', configMod.BLOCKED_CIDRS), false);
+    assert.equal(matchIp('0.0.0.0', configMod.BLOCKED_CIDRS), true);
+    assert.equal(matchIp('127.0.0.1', configMod.BLOCKED_CIDRS), true);
+    assert.equal(matchIp('127.255.255.254', configMod.BLOCKED_CIDRS), true);
+    assert.equal(matchIp('::', configMod.BLOCKED_CIDRS), true);
+    assert.equal(matchIp('::1', configMod.BLOCKED_CIDRS), true);
+    assert.equal(matchIp('1.1.1.1', configMod.BLOCKED_CIDRS), false);
+    assert.equal(matchIp('2001:4860:4860::8888', configMod.BLOCKED_CIDRS), false);
+    assert.equal(matchIp('not-an-ip', configMod.BLOCKED_CIDRS), false);
     assert.equal(cidrUtil.matchCompiledBytes([1, 2, 3], configMod.BLOCKED_CIDRS), false);
 
-    const custom = cidrUtil.compileCidrs(['203.0.113.0/24', '203.0.114.0/24', '2001:db8::/32']);
+    const custom = compileTestCidrs(['203.0.113.0/24', '203.0.114.0/24', '2001:db8::/32']);
     assertCompiledCidrsInvariants('custom', custom);
     assert.equal(custom.v4.length, 2);
-    assert.equal(cidrUtil.matchCompiledIp('203.0.113.42', custom), true);
-    assert.equal(cidrUtil.matchCompiledIp('203.0.114.99', custom), true);
-    assert.equal(cidrUtil.matchCompiledIp('203.0.115.1', custom), false);
-    assert.equal(cidrUtil.matchCompiledIp('2001:db8::1', custom), true);
+    assert.equal(matchIp('203.0.113.42', custom), true);
+    assert.equal(matchIp('203.0.114.99', custom), true);
+    assert.equal(matchIp('203.0.115.1', custom), false);
+    assert.equal(matchIp('2001:db8::1', custom), true);
   });
 
   it('translateFastlyIpv4Slots preserves 10-bit /22 slots, validates bases, filters blocked CIDRs, and appends non-Fastly public IPv4s', async () => {
-    const cidrUtil = await bundleAndImportTs('src/cidr.ts');
-    const optMod = await bundleAndImportTs('src/optimize.ts', {
+    const optMod = await bundleAndImportTs('src/providers/fastly.ts', {
       platform: 'neutral',
       conditions: ['browser'],
       mainFields: ['browser', 'module', 'main'],
@@ -605,7 +606,13 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
       ['167.82.0.223', '167.82.48.223', '167.82.80.223'],
     );
     assert.deepEqual(
-      fmt(optMod.translateFastlyIpv4Slots([[151, 101, 194, 137], [146, 75, 33, 140], [203, 0, 113, 5], [127, 0, 0, 1]], undefined, optMod.extractValidRecordTtl ? cidrUtil.compileCidrs(['127.0.0.0/8']) : undefined)),
+      fmt(
+        optMod.translateFastlyIpv4Slots(
+          [[151, 101, 194, 137], [146, 75, 33, 140], [203, 0, 113, 5], [127, 0, 0, 1]],
+          undefined,
+          compileTestCidrs(['127.0.0.0/8']),
+        ),
+      ),
       [
         '167.82.2.137',
         '167.82.50.137',
@@ -621,7 +628,7 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
         optMod.translateFastlyIpv4Slots(
           [[151, 101, 1, 91]],
           [-4, 1, 48, 48, 252, 256, 1.5],
-          cidrUtil.compileCidrs(['167.82.252.0/22']),
+          compileTestCidrs(['167.82.252.0/22']),
         ),
       ),
       ['167.82.49.91'],
@@ -830,27 +837,12 @@ describe('committed src/data/*, src/cidr.ts, and src/config.ts invariants', () =
 
   it('forced-ech ruleset has zero duplicates, valid patterns, O(1) matcher equivalence, and zero companion/blacklist leaks', async () => {
     const configMod = await bundleAndImportTs('src/config.ts');
-    const forcedMod = await bundleAndImportTs('src/data/forced-ech.ts');
+    const forcedMod = await bundleAndImportTs('src/rules/forced-ech.ts');
     const googleMod = await bundleAndImportTs('src/data/google-proxy.ts');
-    const pipelineMod = await bundleAndImportTs('src/pipeline.ts', {
+    const pipelineMod = await bundleAndImportTs('src/pipeline/matcher.ts', {
       platform: 'neutral',
       conditions: ['browser'],
       mainFields: ['browser', 'module', 'main'],
-      plugins: [
-        {
-          name: 'stub-network-deps',
-          setup(build) {
-            build.onResolve({ filter: /^(cloudflare:sockets|@superdoh\/ech-probe)$/ }, (args) => ({
-              path: args.path,
-              namespace: 'stub-net',
-            }));
-            build.onLoad({ filter: /.*/, namespace: 'stub-net' }, () => ({
-              contents: 'export function probeEch() {} export function probeWithConnect() {} export function connect() {}',
-              loader: 'js',
-            }));
-          },
-        },
-      ],
     });
 
     const cfg = configMod.DEFAULT_CONFIG;
@@ -1119,6 +1111,14 @@ describe('repo cleanup, wrangler.jsonc, public/ camouflage & zero test backdoors
       'src/meta-route.ts',
       'src/doh.ts',
       'src/profile.ts',
+      'src/cache.ts',
+      'src/cidr.ts',
+      'src/data/forced-ech.ts',
+      'src/ech.ts',
+      'src/edns.ts',
+      'src/optimize.ts',
+      'src/pipeline.ts',
+      'src/upstream.ts',
     ];
     for (const rel of deletedPaths) {
       assert.equal(
