@@ -3,7 +3,7 @@
 Status: accepted
 
 > 与 [ADR 0004](./0004-stealth-entrance-primary-fallback-cn-pipeline.md) 的关系：延续静态资产伪装、严格二进制 RFC 8484 DoH、主备 10 ms 宽限竞速与 `CN` 四步优化管线，仅作以下两项修订与扩展：
-> 1. **修订 ADR 0004 §1 中的 `ENTRANCE` 空值策略**：未配置或空白 `ENTRANCE` 时默认回退至标准路径 `/dns-query`（`DEFAULT_ENTRANCE`），同时将 `wrangler.jsonc` 默认 `vars.ENTRANCE` 更新为 `"/dns-query"` 以消除公开配置中的个人路径硬编码。
+> 1. **修订 ADR 0004 §1 中的 `ENTRANCE` 空值策略**：未配置或空白 `ENTRANCE` 时默认回退至标准路径 `/dns-query`（`DEFAULT_ENTRANCE`），同时从 `wrangler.jsonc` 中移除默认 `vars` 并启用 `"keep_vars": true`，消除公开配置中的个人路径硬编码并确保升级部署不覆盖 Dashboard 环境变量。
 > 2. **新增运行时策略组开关 `DISABLE_GROUPS`**：支持通过环境变量按组或 `all` 动态禁用特定 `CN` 优化策略组并无损退回 Stage-1 原样透传。
 
 ## 背景
@@ -18,7 +18,7 @@ Status: accepted
    - 当 `raw` 为 `undefined`、空串 `''` 或纯空白时，`normalizeEntrance(raw)` 返回 `DEFAULT_ENTRANCE`。
    - **边界 ①（自定义路径完全隐藏默认入口）**：显式配置合法自定义路径（如 `ENTRANCE="/my-secret"`）时，仅该规范化路径响应 DoH，访问 `/dns-query` 走 `pathname !== entrance` 分支返回与随机缺失路径字节级一致的静态 `404.html`。
    - **边界 ②（非空非法值 Fail-Closed）**：显式配置 `'/'`、包含 `//`、`.` / `..` 路径段、查询串/片段或非法字符的非空 `ENTRANCE` 时，一律返回 `null` 并使包括 `/dns-query` 在内的全站动态路径返回静态 `404.html`，避免配错秘密路径时意外暴露 `/dns-query`。
-   - 将 `wrangler.jsonc` 的 `vars.ENTRANCE` 更新为 `"/dns-query"`。
+   - 从 `wrangler.jsonc` 中移除默认 `vars` 字段，并显式启用 `"keep_vars": true`，使重新部署或拉取上游升级时保留用户在 Cloudflare Dashboard 中配置的环境变量。
 
 2. **`DISABLE_GROUPS` 运行时策略组禁用开关（`src/types.ts`、`src/rules/forced-ech.ts`、`src/pipeline/matcher.ts`、`src/config.ts`、`src/pipeline/index.ts`）**：
    - 支持以逗号或空白分隔的环境变量 `DISABLE_GROUPS`（大小写不敏感，未知 token 静默忽略），提供 **7 个对称正交的策略组** + 全量开关：

@@ -244,7 +244,7 @@ npm run build
 npm run dev
 ```
 
-`wrangler.jsonc` 默认已配置 `assets`（指向 `./public`）与默认 `vars.ENTRANCE`（`"/dns-query"`），运行 `npm run dev` 后即可立即在本地测试静态伪装页面与 DoH 二进制端点。
+`wrangler.jsonc` 默认已配置 `assets`（指向 `./public`）与 `"keep_vars": true`（不附带任何默认 `vars`），运行 `npm run dev` 后即可立即在本地通过默认路径 `/dns-query` 测试静态伪装页面与 DoH 二进制端点。
 
 运行完整验证套件（包含子包构建、严格模式类型检查、Rust 单元测试、工作区多运行时测试以及基于真实 `Miniflare` `workerd` + Static Assets + `caches.default` 的 Worker 端到端测试）：
 
@@ -255,8 +255,8 @@ npm test
 ### 配置 `ENTRANCE` 与部署
 
 SuperDoH 的 `ENTRANCE` 兼顾开箱可用与隐蔽部署安全：
-- **默认入口**：未配置或留空 `ENTRANCE`（仓库 `wrangler.jsonc` 默认 `vars.ENTRANCE` 为 `"/dns-query"`）时，开箱即在 `/dns-query` 提供标准 RFC 8484 二进制 DoH 服务。
-- **隐蔽入口（推荐生产使用）**：通过 Cloudflare Worker Secret 注入自定义 `ENTRANCE`（Secret 会覆盖 `wrangler.jsonc` 中的同名 `vars`）；一旦配置合法自定义路径，`/dns-query` 将严格返回静态 `404.html`。
+- **默认入口**：未配置或留空 `ENTRANCE`（仓库 `wrangler.jsonc` 默认不携带 `vars` 且开启 `"keep_vars": true`）时，开箱即在 `/dns-query` 提供标准 RFC 8484 二进制 DoH 服务。
+- **隐蔽入口与升级保留（推荐生产使用）**：直接在 Cloudflare Dashboard（Variables and Secrets）或通过 `wrangler secret put` 配置自定义 `ENTRANCE`（及 `DISABLE_GROUPS` 等变量）；得益于 `wrangler.jsonc` 的 `"keep_vars": true`，后续同步上游代码或执行 `wrangler deploy` 升级时**不会覆盖或清空**你在后台配置的变量。一旦配置合法自定义路径，`/dns-query` 将严格返回静态 `404.html`。
 - **非法值 Fail-Closed**：若将 `ENTRANCE` 配置为非空非法值（如 `/`、包含 `..`/`//`/查询串/空格等），Worker 将 **fail-closed** 对包括 `/dns-query` 在内的所有动态路径返回静态 `404.html`。
 
 ```bash

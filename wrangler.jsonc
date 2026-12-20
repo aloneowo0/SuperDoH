@@ -13,9 +13,7 @@
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page"
   },
-  "vars": {
-    "ENTRANCE": "/dns-query"
-  },
+  "keep_vars": true,
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1

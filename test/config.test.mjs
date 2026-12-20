@@ -1303,7 +1303,8 @@ describe('repo cleanup, wrangler.jsonc, public/ camouflage & zero test backdoors
       html_handling: 'auto-trailing-slash',
       not_found_handling: '404-page',
     });
-    assert.equal(wrangler.vars?.ENTRANCE, '/dns-query');
+    assert.equal(wrangler.vars, undefined);
+    assert.equal(wrangler.keep_vars, true);
     assert.equal(wrangler.kv_namespaces, undefined);
     assert.equal(wrangler.d1_databases, undefined);
     assert.equal(wrangler.r2_buckets, undefined);
