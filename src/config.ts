@@ -24,7 +24,6 @@ import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './dns/edns.js';
 import {
   DEFAULT_CN_REDIRECT_URL,
   isCnRedirectDomain,
-  parseDns302,
 } from './rules/cn-redirect.js';
 import {
   DEFAULT_FASTLY_POP_BASES,
@@ -93,7 +92,6 @@ export {
   X_DOMAINS,
   isCnRedirectDomain,
   isPassthroughDomain,
-  parseDns302,
   parseEcsOverride,
   resolveEffectiveClientIp,
   resolveMetaUpstream,
@@ -168,7 +166,6 @@ export const DEFAULT_CONFIG: WorkerConfig = {
   metaEcsGroups: META_ECS_GROUPS,
   fastlyPopBases: DEFAULT_FASTLY_POP_BASES,
   preferredDomains: PREFERRED_DOMAINS,
-  dns302: true,
   cnRedirectUrl: DEFAULT_CN_REDIRECT_URL,
 };
 
@@ -184,12 +181,16 @@ const DISABLED_GROUP_ALIASES: Record<string, DisableableGroup> = {
   fastly: 'fastly',
   forced: 'forced',
   'forced-ech': 'forced',
+  dns302: 'dns302',
+  '302': 'dns302',
+  cn302: 'dns302',
 };
 
 /**
  * Parse comma/whitespace-separated `DISABLE_GROUPS` tokens into a set of disabled policy groups:
  * 6 provider groups (`cf`/`cloudflare`, `cft`/`cloudfront`, `vrc`/`vercel`, `fastly`, `meta`, `google`),
- * 1 forced-ECH rescue table group (`forced`/`forced-ech`), or `all`/`*`.
+ * 1 forced-ECH rescue table group (`forced`/`forced-ech`), 1 domestic 302 redirect group
+ * (`dns302`/`302`/`cn302`), or `all`/`*` (all 8 groups).
  * Unknown tokens are silently ignored; returns `undefined` when empty.
  */
 export function parseDisabledGroups(
@@ -207,6 +208,7 @@ export function parseDisabledGroups(
         disabled.add(ALL_OPTIMIZABLE_GROUPS[i]!);
       }
       disabled.add('forced');
+      disabled.add('dns302');
       continue;
     }
     const mapped = DISABLED_GROUP_ALIASES[token];
@@ -232,7 +234,7 @@ function isSameEcsOverride(
 }
 
 /**
- * Apply runtime `PRIMARY_UPSTREAM`, `META_UPSTREAM`, `DISABLE_GROUPS`, `ECS_OVERRIDE`, and `DNS302`
+ * Apply runtime `PRIMARY_UPSTREAM`, `META_UPSTREAM`, `DISABLE_GROUPS`, and `ECS_OVERRIDE`
  * environment overrides onto `WorkerConfig`, memoized per isolate and base config object.
  */
 export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
@@ -240,18 +242,16 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
   const rawMeta = env?.META_UPSTREAM ?? '';
   const rawDisabled = env?.DISABLE_GROUPS ?? '';
   const rawEcsOverride = env?.ECS_OVERRIDE ?? '';
-  const rawDns302 = String(env?.DNS302 ?? '');
   if (
     rawPrimary === '' &&
     rawMeta === '' &&
     rawDisabled === '' &&
-    rawEcsOverride === '' &&
-    rawDns302 === ''
+    rawEcsOverride === ''
   ) {
     return config;
   }
 
-  const cacheKey = `${rawPrimary}\0${rawMeta}\0${rawDisabled}\0${rawEcsOverride}\0${rawDns302}`;
+  const cacheKey = `${rawPrimary}\0${rawMeta}\0${rawDisabled}\0${rawEcsOverride}`;
   let inner = envConfigCache.get(config);
   if (inner !== undefined) {
     const cached = inner.get(cacheKey);
@@ -264,7 +264,6 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
   const metaUrl = parseEnvUpstreamUrl(env?.META_UPSTREAM);
   const envDisabled = parseDisabledGroups(env?.DISABLE_GROUPS);
   const envEcsOverride = parseEcsOverride(env?.ECS_OVERRIDE);
-  const envDns302 = parseDns302(env?.DNS302);
 
   let nextDisabled = config.disabledGroups;
   let disabledChanged = false;
@@ -288,14 +287,12 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
 
   const ecsOverrideChanged =
     envEcsOverride !== undefined && !isSameEcsOverride(config.ecsOverride, envEcsOverride);
-  const dns302Changed = envDns302 !== undefined && envDns302 !== config.dns302;
 
   const result: WorkerConfig =
     primaryUrl === null &&
     metaUrl === null &&
     !disabledChanged &&
-    !ecsOverrideChanged &&
-    !dns302Changed
+    !ecsOverrideChanged
       ? config
       : {
           ...config,
@@ -312,7 +309,6 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
             : {}),
           ...(disabledChanged ? { disabledGroups: nextDisabled } : {}),
           ...(ecsOverrideChanged ? { ecsOverride: envEcsOverride } : {}),
-          ...(dns302Changed ? { dns302: envDns302 } : {}),
         };
 
   if (inner === undefined) {

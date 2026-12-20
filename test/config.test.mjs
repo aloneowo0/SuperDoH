@@ -864,12 +864,16 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
       ['forced'],
     );
     assert.deepEqual(
+      [...configMod.parseDisabledGroups('dns302, 302, cn302')].sort(),
+      ['dns302'],
+    );
+    assert.deepEqual(
       [...configMod.parseDisabledGroups('all')].sort(),
-      ['cf', 'cft', 'fastly', 'forced', 'google', 'meta', 'vrc'],
+      ['cf', 'cft', 'dns302', 'fastly', 'forced', 'google', 'meta', 'vrc'],
     );
     assert.deepEqual(
       [...configMod.parseDisabledGroups('*')].sort(),
-      ['cf', 'cft', 'fastly', 'forced', 'google', 'meta', 'vrc'],
+      ['cf', 'cft', 'dns302', 'fastly', 'forced', 'google', 'meta', 'vrc'],
     );
     assert.equal(configMod.applyEnvConfig(cfg, {}), cfg);
     assert.equal(configMod.applyEnvConfig(cfg, { DISABLE_GROUPS: '   ' }), cfg);
@@ -1637,7 +1641,7 @@ describe('CF_PASSTHROUGH_DOMAINS, parseEcsOverride, CN_CARRIER_ECS_TABLE & ECS_O
   });
 });
 
-describe('DNS302 domestic domain list, isCnRedirectDomain, parseDns302 & applyEnvConfig', () => {
+describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns302', () => {
   it('committed src/data/cn-domains.ts is populated, clean, and has zero conflict with SPECIAL_DOMAINS or CF_PASSTHROUGH_DOMAINS', async () => {
     const cnData = await bundleAndImportTs('src/data/cn-domains.ts');
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
@@ -1694,43 +1698,38 @@ describe('DNS302 domestic domain list, isCnRedirectDomain, parseDns302 & applyEn
     }
   });
 
-  it('parseDns302 and applyEnvConfig handle DNS302 defaults, string/boolean toggles, unknowns, and memoization', async () => {
+  it('applyEnvConfig handles DISABLE_GROUPS=dns302 aliases, all/*, defaults, and memoization', async () => {
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
-    const { DEFAULT_CONFIG, DEFAULT_CN_REDIRECT_URL, applyEnvConfig, parseDns302 } = configMod;
+    const { DEFAULT_CONFIG, DEFAULT_CN_REDIRECT_URL, applyEnvConfig, parseDisabledGroups } = configMod;
 
-    assert.equal(DEFAULT_CONFIG.dns302, true);
+    assert.equal('dns302' in DEFAULT_CONFIG, false);
     assert.equal(DEFAULT_CONFIG.cnRedirectUrl, DEFAULT_CN_REDIRECT_URL);
     assert.equal(DEFAULT_CN_REDIRECT_URL, 'https://223.5.5.5/dns-query');
 
-    assert.equal(parseDns302(undefined), undefined);
-    assert.equal(parseDns302(''), undefined);
-    assert.equal(parseDns302('   '), undefined);
-    assert.equal(parseDns302('maybe'), undefined);
-    assert.equal(parseDns302(true), true);
-    assert.equal(parseDns302(false), false);
-    for (const t of ['true', 'TRUE', '1', 'on', 'yes', 'enable', 'enabled', ' true ']) {
-      assert.equal(parseDns302(t), true, `Expected true for ${JSON.stringify(t)}`);
-    }
-    for (const f of ['false', 'FALSE', '0', 'off', 'no', 'none', 'disable', 'disabled', ' off ']) {
-      assert.equal(parseDns302(f), false, `Expected false for ${JSON.stringify(f)}`);
-    }
+    assert.deepEqual([...parseDisabledGroups('dns302')].sort(), ['dns302']);
+    assert.deepEqual([...parseDisabledGroups('302')].sort(), ['dns302']);
+    assert.deepEqual([...parseDisabledGroups('cn302')].sort(), ['dns302']);
+    assert.deepEqual([...parseDisabledGroups('DNS302, 302, cn302')].sort(), ['dns302']);
+    assert.equal(parseDisabledGroups('all').has('dns302'), true);
+    assert.equal(parseDisabledGroups('*').has('dns302'), true);
 
     assert.equal(applyEnvConfig(DEFAULT_CONFIG, {}), DEFAULT_CONFIG);
-    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DNS302: '   ' }), DEFAULT_CONFIG);
-    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'true' }), DEFAULT_CONFIG);
-    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'unknown' }), DEFAULT_CONFIG);
+    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DISABLE_GROUPS: '   ' }), DEFAULT_CONFIG);
+    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DISABLE_GROUPS: 'unknown' }), DEFAULT_CONFIG);
 
-    const off1 = applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'false' });
-    const off2 = applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'false' });
-    assert.equal(off1, off2, 'applyEnvConfig must memoize identical DNS302 overrides');
-    assert.equal(off1.dns302, false);
+    const off1 = applyEnvConfig(DEFAULT_CONFIG, { DISABLE_GROUPS: 'dns302' });
+    const off2 = applyEnvConfig(DEFAULT_CONFIG, { DISABLE_GROUPS: 'dns302' });
+    assert.equal(off1, off2, 'applyEnvConfig must memoize identical DISABLE_GROUPS=dns302 overrides');
+    assert.equal(off1.disabledGroups.has('dns302'), true);
 
-    const boolOff = applyEnvConfig(DEFAULT_CONFIG, { DNS302: false });
-    assert.equal(boolOff.dns302, false);
+    const aliasOff = applyEnvConfig(DEFAULT_CONFIG, { DISABLE_GROUPS: '302' });
+    assert.equal(aliasOff.disabledGroups.has('dns302'), true);
 
-    const reEnabled = applyEnvConfig(off1, { DNS302: 'on' });
-    assert.equal(reEnabled.dns302, true);
-    const reEnabledBool = applyEnvConfig(off1, { DNS302: true });
-    assert.equal(reEnabledBool.dns302, true);
+    const allOff = applyEnvConfig(DEFAULT_CONFIG, { DISABLE_GROUPS: 'all' });
+    assert.equal(allOff.disabledGroups.has('dns302'), true);
+
+    const merged = applyEnvConfig(off1, { DISABLE_GROUPS: 'meta' });
+    assert.deepEqual([...merged.disabledGroups].sort(), ['dns302', 'meta']);
+    assert.equal(applyEnvConfig(off1, { DISABLE_GROUPS: 'cn302' }), off1);
   });
 });

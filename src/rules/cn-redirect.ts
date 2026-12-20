@@ -1,6 +1,7 @@
 /**
- * Domestic CN domain matcher and `DNS302` environment flag parser for
- * zero-subrequest HTTP 302 redirection to Alibaba Public DoH (`223.5.5.5`).
+ * Domestic CN domain matcher for zero-subrequest HTTP 302 redirection to
+ * Alibaba Public DoH (`223.5.5.5`). Enabled by default; controlled via the
+ * `dns302` group in `DISABLE_GROUPS`.
  */
 
 import { CN_DIRECT_TLDS, CN_EXACT_DOMAINS, CN_SUFFIX_BLOB } from '../data/cn-domains.js';
@@ -75,42 +76,4 @@ export function isCnRedirectDomain(rawQname: string): boolean {
     pos = nextDot + 1;
   }
   return false;
-}
-
-/**
- * Parse runtime `DNS302` boolean toggle. Returns `undefined` when unset, empty,
- * or unrecognized so callers fall back to `DEFAULT_CONFIG.dns302`.
- */
-export function parseDns302(raw: string | boolean | undefined): boolean | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw === 'boolean') return raw;
-  if (typeof raw !== 'string') return undefined;
-
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === '') return undefined;
-
-  if (
-    normalized === 'true' ||
-    normalized === '1' ||
-    normalized === 'on' ||
-    normalized === 'yes' ||
-    normalized === 'enable' ||
-    normalized === 'enabled'
-  ) {
-    return true;
-  }
-
-  if (
-    normalized === 'false' ||
-    normalized === '0' ||
-    normalized === 'off' ||
-    normalized === 'no' ||
-    normalized === 'none' ||
-    normalized === 'disable' ||
-    normalized === 'disabled'
-  ) {
-    return false;
-  }
-
-  return undefined;
 }

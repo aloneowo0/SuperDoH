@@ -24,7 +24,7 @@ export interface UpstreamsConfig {
 }
 
 export type ServiceGroup = 'cf' | 'meta' | 'google' | 'cft' | 'vrc' | 'fastly' | 'none';
-export type DisableableGroup = Exclude<ServiceGroup, 'none'> | 'forced';
+export type DisableableGroup = Exclude<ServiceGroup, 'none'> | 'forced' | 'dns302';
 
 export interface SpecialDomainRule {
   readonly domains: readonly string[];
@@ -87,7 +87,6 @@ export interface WorkerConfig {
   readonly fastlyPopBases?: readonly number[] | undefined;
   readonly preferredDomains: PreferredDomainsConfig;
   readonly disabledGroups?: ReadonlySet<DisableableGroup> | undefined;
-  readonly dns302?: boolean | undefined;
   readonly cnRedirectUrl?: string | undefined;
 }
 
@@ -98,7 +97,6 @@ export interface Env {
   readonly META_UPSTREAM?: string | undefined;
   readonly DISABLE_GROUPS?: string | undefined;
   readonly ECS_OVERRIDE?: string | undefined;
-  readonly DNS302?: string | boolean | undefined;
   readonly __DNS_CONNECT__?: ConnectFn | undefined;
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }

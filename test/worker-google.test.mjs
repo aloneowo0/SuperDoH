@@ -507,8 +507,8 @@ describe('worker-google: Google Relay/Direct, YouTube Hybrid/GGC, CN_CIDRS & MX/
       assert.deepEqual(xTxtMsg.answers[0].rdata.Txt, ['v=spf1 -all']);
     });
 
-    // When DNS302=false, g.cn passes through untouched without rewriting to Google proxy IPs
-    await suite.withSpyMiniflare({ extraBindings: { DNS302: 'false' } }, async (mf, ctrl) => {
+    // When DISABLE_GROUPS includes dns302, g.cn passes through untouched without rewriting to Google proxy IPs
+    await suite.withSpyMiniflare({ extraBindings: { DISABLE_GROUPS: 'dns302' } }, async (mf, ctrl) => {
       ctrl.setOutbound(async (req) => {
         const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         if (qMsg.questions[0].name === 'g.cn' && qMsg.questions[0].rtype === dns.TYPES.A) {

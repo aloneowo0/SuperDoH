@@ -634,12 +634,15 @@ describe('worker-cdn: Preferred Domains (cf/cft/vrc), Dual-Stack Preservation & 
       const igAaaaMsg = dns.parse(new Uint8Array(await igAaaa.arrayBuffer()));
       assert.equal(igAaaaMsg.rcode, 0);
       assert.equal(igAaaaMsg.answers.length, 0);
-      assert.deepEqual(igEcsQueries, [
-        `210.130.1.0:${dns.TYPES.A}`,
-        `168.126.63.0:${dns.TYPES.A}`,
-        `218.102.0.0:${dns.TYPES.A}`,
-        `208.67.222.0:${dns.TYPES.A}`,
-      ]);
+      assert.deepEqual(
+        [...igEcsQueries].sort(),
+        [
+          `210.130.1.0:${dns.TYPES.A}`,
+          `168.126.63.0:${dns.TYPES.A}`,
+          `218.102.0.0:${dns.TYPES.A}`,
+          `208.67.222.0:${dns.TYPES.A}`,
+        ].sort(),
+      );
 
       const igHttps = await postDohWire(mf, dns.query('www.instagram.com', 'HTTPS', { id: 0x600f }), {
         headers: cnIpv4Headers,

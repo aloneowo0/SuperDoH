@@ -13,7 +13,9 @@
 > - **SuperDoH 实现映射**：
 >   - `packages/dns/rust/src/{wire_ops,edns,svcb,ech,validation,message}.rs`
 >   - `packages/dns/src/{doh,core,ech}.ts`
->   - `src/{index,doh,edns,ech,profile,config}.ts`
+>   - `src/{index,entrance,config}.ts`、`src/dns/{edns,ecs-override,ech,rewrite}.ts`、`src/pipeline/{index,matcher,classify}.ts`
+>
+> > **范围说明（现行 Worker 基线）**：本文档主要作为 `@superdoh/dns` 协议栈的 RFC 与 Chromium 合规参考手册。自 [ADR 0004](./adr/0004-stealth-entrance-primary-fallback-cn-pipeline.md)–[ADR 0007](./adr/0007-dns302-domestic-doh-redirect.md) 起，**根 Worker** 已重构为纯二进制隐蔽入口模式：不暴露 `OPTIONS` / `application/dns-json` / `/health` / CORS，入口上一切非法 HTTP 方法、参数或格式探针统一静默返回静态 `404.html`；同时 `CN` 国内域名在 `dns302` 策略组（`DISABLE_GROUPS`）默认开启且 `wire.byteLength <= 512` 时零子请求返回 HTTP `302`（`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`）。文末旧版 `src/doh.ts` / `src/profile.ts` 路径映射与 `dns-json` 条目仅对应历史版本或 `@superdoh/dns` 子包能力。
 
 ---
 

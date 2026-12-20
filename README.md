@@ -47,7 +47,7 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 - **静态资产伪装与可隐藏二进制入口**：默认通过 Workers Static Assets（`public/`）在边缘直接响应正常静态网页，零 Worker 调用、零 DoH/代理特征；仅当请求精确命中 `ENTRANCE`（未设置或空白时默认为 `/dns-query`）且符合严格的 RFC 8484 二进制格式（`POST` `application/dns-message` 或 `GET`/`HEAD` 唯一参数 `?dns=<base64url>`）时才进入 DoH 流程。**无 `/health`、无 `dns-json`、无 CORS 头**；设置自定义 `ENTRANCE` 后 `/dns-query` 立即隐藏并返回静态 `404.html`，若 `ENTRANCE` 配为非空非法值则全站 fail-closed 锁定为 `404`，任何非入口路径及入口上的非法探针均返回与随机缺失路径字节级一致的静态 `404.html`。
 - **本地保留域 0 ms 拦截与合规协议错误响应**：系统保留域（`use-application-dns.net`、`_dns.resolver.arpa`、`*.resolver.arpa`）、内网域（`localhost`、`.local`、`.lan`、`.home.arpa`、`wpad`）与私网/环回/链路本地/ULA 反向 `PTR` 零上游直接返回 `NXDOMAIN(3)`；携带合法查询头的 DNS 协议错（`BADVERS=16`、`NOTIMP=4`、`REFUSED=5`、`FORMERR=1`、`SERVFAIL=2`）一律通过 HTTP `200 OK` 返回标准 DNS 报文。
 - **主备上游 10 ms 宽限竞速与全量过滤**：`src/upstream/` 统一支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。默认并发竞速主力 Google（`https://dns.google/dns-query`）与备用 Quad9（`https://dns12.quad9.net/dns-query`）：主力合法即刻采纳并同步中止备用；备用先到则缓冲等待至多 `10ms` 宽限窗，主力超时、报错、返回 `TC=1` 或命中 RFC 6890 非公网 `blockedCidrs` 时 **0 ms** 切换至备用并立即中止主力。普通客户端第一阶段请求跨请求不合并。
-- **两级按需边缘缓存、`DNS302` 零子请求直连与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate `QuickLRU`（`quick-lru`，512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；请求来自 `CN` 且命中国内域名规则时（豁免 `CF_PASSTHROUGH_DOMAINS` 与保护全部 `SPECIAL_DOMAINS` 后），默认启用 `DNS302`（`src/rules/cn-redirect.ts` + `src/data/cn-domains.ts`）对国内域名列表（`6,285` 条：`6,273` 条折叠后缀 + `12` 条精确域名）与 `.cn`/`.中国`/`.中國`/`.政务`/`.网络`/`.公司` 顶级域零子请求 `302` 重定向至阿里公共 DoH（`223.5.5.5`）：`Location: https://223.5.5.5/dns-query?dns=<base64url>`（`wire.byteLength <= 512`，`POST`/`GET`/`HEAD` 均空 body，`Cache-Control: private, no-store`）；其余请求再按 `DISABLE_GROUPS` 门控并执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
+- **两级按需边缘缓存、`DNS302` 零子请求直连与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate `QuickLRU`（`quick-lru`，512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；请求来自 `CN` 且命中国内域名规则时（豁免 `CF_PASSTHROUGH_DOMAINS` 与保护全部 `SPECIAL_DOMAINS` 后），`dns302` 策略组默认启用（可通过 `DISABLE_GROUPS="dns302"` / `"302"` / `"cn302"` 或 `"all"`/`"*"` 关闭），由 `src/rules/cn-redirect.ts` + `src/data/cn-domains.ts` 对国内域名列表（`6,285` 条：`6,273` 条折叠后缀 + `12` 条精确域名）与 `.cn`/`.中国`/`.中國`/`.政务`/`.网络`/`.公司` 顶级域零子请求 `302` 重定向至阿里公共 DoH（`223.5.5.5`）：`Location: https://223.5.5.5/dns-query?dns=<base64url>`（`wire.byteLength <= 512`，`POST`/`GET`/`HEAD` 均空 body，`Cache-Control: private, no-store`）；其余请求再按 `DISABLE_GROUPS` 门控并执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
   - **Step 1 — 特殊域名短路、`forced` 强指抢救与 Stage-1 / `publicName` 分类**：
     - 全部 `SPECIAL_DOMAINS` 由 [`src/pipeline/matcher.ts`](./src/pipeline/matcher.ts) 通过 `WeakMap` 预编译为 `O(1)` 标签遍历匹配器，严格保留 `(ruleIdx, domainIdx)` 首次匹配优先级。
     - **强指抢救规则集（`FORCED_ECH_RULES`，`forced` 策略组）与官方 Vercel 域名**（[`src/rules/forced-ech.ts`](./src/rules/forced-ech.ts)）：
@@ -113,9 +113,9 @@ flowchart TD
 
   subgraph Gate3["关卡 3：地区、DNS302 与策略组门控（src/pipeline/）"]
     CnGate{"request.cf.country === CN?"}
-    Dns302Check{"非 passthrough、非 SPECIAL_DOMAINS<br/>DNS302 默认开启、wire<=512B<br/>且命中 cn-domains / 中国顶级域?"}
+    Dns302Check{"非 passthrough、非 SPECIAL_DOMAINS<br/>dns302 未禁用、wire<=512B<br/>且命中 cn-domains / 中国顶级域?"}
     Reply302(["0 上游子请求返回 HTTP 302<br/>Location: https://223.5.5.5/dns-query?dns=...<br/>Cache-Control: private, no-store"])
-    AllDisabled{"全部优化组被<br/>DISABLE_GROUPS 禁用?"}
+    AllDisabled{"6 个优化组均被<br/>DISABLE_GROUPS 禁用<br/>（含 all/*）?"}
     SpecialDisabled{"命中特殊规则且<br/>该组或 forced 已禁用?"}
     QtypeCheck{"qtype 为 A / AAAA / HTTPS?"}
     NonCnRace["prepareQuery（保留 DO，注入 /24 与 /56 ECS）<br/>→ queryPrimaryFallback（10ms 宽限竞速）"]
@@ -173,10 +173,12 @@ sequenceDiagram
   participant Probe as "TLS 1.3 ECH 探测器 (Meta / Vercel)"
 
   Client->>Worker: "POST 或 GET ENTRANCE 路径 (application/dns-message)"
-  Worker->>Worker: "normalizeEntrance (默认 /dns-query，非法 fail-closed) + parseBinaryDohRequest + 本地保留域检查"
-  Worker->>Worker: "applyEnvConfig 应用 PRIMARY_UPSTREAM / META_UPSTREAM / DISABLE_GROUPS"
+  Worker->>Worker: "normalizeEntrance (默认 /dns-query，非法 fail-closed) + parseBinaryDohRequest + resolveEffectiveClientIp"
+  Worker->>Worker: "applyEnvConfig 应用 PRIMARY_UPSTREAM / META_UPSTREAM / DISABLE_GROUPS / ECS_OVERRIDE"
 
-  alt "命中 forced / VERCEL_DOMAINS / META_DOMAINS(26) / YOUTUBE_GGC_DOMAINS（且未禁用）"
+  alt "命中 CN 且非 passthrough、非 SPECIAL_DOMAINS、dns302 未禁用、wire<=512B 且命中国内域名"
+    Worker-->>Client: "HTTP 302 空体（Location: https://223.5.5.5/dns-query?dns=...，0 上游子请求）"
+  else "命中 forced / VERCEL_DOMAINS / META_DOMAINS(26) / YOUTUBE_GGC_DOMAINS（且未禁用）"
     Worker->>Worker: "WeakMap O(1) 确定策略（非 Google 零 Stage-1；GGC 走无 ECS 纯 IPv6 + h3,h2）"
   else "其他 Google/YouTube 规则或普通域名"
     Worker->>Upstream: "prepareQuery (保留 DO) → queryPrimaryFallback (10ms 宽限竞速)"
@@ -283,7 +285,8 @@ npm run deploy
 | `ENTRANCE` 配置为非空非法值 | 所有到达 Worker 的请求（含 `/dns-query`）fail-closed 返回静态 `404.html`（`404`） |
 | `ENTRANCE` 配置为自定义合法路径后访问非 `ENTRANCE` 的任意路径（含 `/dns-query`、`/health`、`/<ENTRANCE>/health`） | 返回静态 `404.html`（`404`，与随机缺失路径字节级一致） |
 | `ENTRANCE` 上发送非二进制探针（如 `?name=`、`OPTIONS`、缺少 `?dns=`、多参数、错误 `Content-Type`/`Accept`、坏 Base64url、`QR=1`、`QDCOUNT=0`） | 返回静态 `404.html`（`404`，与随机缺失路径字节级一致） |
-| `ENTRANCE` 上发送合法 RFC 8484 二进制请求（`POST` `application/dns-message` 或 `GET`/`HEAD ?dns=<base64url>`） | 返回 HTTP `200 OK` + `application/dns-message`（含 DNS 协议错误码 `BADVERS`/`NOTIMP`/`FORMERR`/`REFUSED`/`SERVFAIL`） |
+| `ENTRANCE` 上发送合法 RFC 8484 二进制请求且满足 `CN` + 非 `CF_PASSTHROUGH_DOMAINS` + 非 `SPECIAL_DOMAINS` + `dns302` 未禁用 + `wire.byteLength <= 512` + 命中国内域名/中国顶级域 | 零上游子请求返回 HTTP `302`（空 body、`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`，不含 `Content-Type`/`X-Padding`/CORS/调试头） |
+| `ENTRANCE` 上发送其余合法 RFC 8484 二进制请求（`POST` `application/dns-message` 或 `GET`/`HEAD ?dns=<base64url>`） | 返回 HTTP `200 OK` + `application/dns-message`（含 DNS 协议错误码 `BADVERS`/`NOTIMP`/`FORMERR`/`REFUSED`/`SERVFAIL`） |
 
 ### 调用示例
 
@@ -334,9 +337,8 @@ https://your-domain.example/my-secret-doh
 | `ENTRANCE` | `"/dns-query"` | DoH 二进制入口路径；未配置或空白时默认 `/dns-query`，配置自定义合法路径后隐藏 `/dns-query`，非空非法值全站 fail-closed 返回静态 `404.html` |
 | `PRIMARY_UPSTREAM` | `https://dns.google/dns-query` | 覆盖主力上游端点（支持 `https://`、`tls://`、`dot://`、`tcp://`）；显式配置时 Meta 同步尊重该上游且不绕过 |
 | `META_UPSTREAM` | `tls://8.8.8.8:853` | 覆盖 Meta 多区 ECS 探测上游端点（支持 `https://`、`tls://`、`dot://`、`tcp://`）；显式配置时禁用默认回退 HTTP 主力 |
-| `DISABLE_GROUPS` | *空（全部启用）* | 逗号/空白分隔的禁用策略组列表（大小写不敏感，未知项静默忽略），提供 7 个正交策略组 + 全量开关：6 个渠道组（`cf`/`cloudflare`、`cft`/`cloudfront`、`vrc`/`vercel`、`fastly`、`meta`、`google`）、1 个强指抢救组（`forced`/`forced-ech`，一键关闭整张第三方强指抢救表但保留原生 `CF_CIDRS`/`VRC_CIDRS` 与官方 `VERCEL_DOMAINS`）和 `all`/`*`。命中已禁用规则直接单次 Stage-1 原样透传，不做二次改写或多余回退 `A` 探测 |
+| `DISABLE_GROUPS` | *空（全部启用）* | 逗号/空白分隔的禁用策略组列表（大小写不敏感，未知项静默忽略），提供 **8 个正交策略组** + 全量开关：6 个渠道组（`cf`/`cloudflare`、`cft`/`cloudfront`、`vrc`/`vercel`、`fastly`、`meta`、`google`）、1 个强指抢救组（`forced`/`forced-ech`，一键关闭整张第三方强指抢救表但保留原生 `CF_CIDRS`/`VRC_CIDRS` 与官方 `VERCEL_DOMAINS`）、1 个国内 `302` 直连组（`dns302`/`302`/`cn302`，关闭后国内域名回退标准上游代理）和 `all`/`*`（同时禁用全部 8 个策略组）。命中已禁用规则直接单次 Stage-1 原样透传，不做二次改写或多余回退 `A` 探测；即便关闭除 `dns302` 外的全部 7 个组，命中 `SPECIAL_DOMAINS` 的海外域名仍绝不 `302` |
 | `ECS_OVERRIDE` | *空（使用 `CF-Connecting-IP`）* | ECS 隐私脱敏开关：`off`/`none`/`false`/`0` 完全省略 ECS；`auto`/`isp` 不读取真实 `CF-Connecting-IP`（含 IPv6），仅据 `request.cf`（`CN` + `asn`/`asOrganization` + `regionCode`）合成对应省市电信/联通/移动/教育网官方公网 Local DNS `/24` 替身（非 CN 或未识别省略 ECS）；显式公网 IPv4 或 CIDR（如 `221.12.1.0/24`）钳制至不大于 `/24` 网段基址；任何非空非法、私网、CGNAT、环回、文档保留或 IPv6 值均 **fail-closed** 视为 `off` |
-| `DNS302` | `true` | 国内域名零子请求 HTTP `302` 重定向开关（布尔值，支持 `true`/`1`/`on`/`yes`/`enable`/`enabled` 与 `false`/`0`/`off`/`no`/`none`/`disable`/`disabled`）。开启时，请求来自 `CN` 且命中国内域名规则（`Loyalsoldier/domain-list-custom` `cn.txt` + 中国顶级域）、非 `CF_PASSTHROUGH_DOMAINS`、非 `SPECIAL_DOMAINS`（即使 `DISABLE_GROUPS=all`）且 `wire.byteLength <= 512` 时 `302` 重定向至阿里公共 DoH（`223.5.5.5`）：`Location: https://223.5.5.5/dns-query?dns=<base64url>`（`Cache-Control: private, no-store`，空 body）；若客户端（如 Firefox TRR 或部分严格本地 DoH 代理）不支持跨源 `302`，可设 `DNS302=false` 关闭 |
 
 ### 自定义主备上游、优选域名与默认参数
 
@@ -388,7 +390,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
 | 增删手写域名、强指抢救或单改/新增服务商优化渠道（不会被 `npm run sync-data` 覆盖） | [`src/rules/`](./src/rules) | 垂直内聚 `index.ts`、`types.ts`、`preferred.ts`、`passthrough.ts`、`cn-redirect.ts`、`forced-ech.ts`、`meta.ts`、`google.ts`、`fastly.ts`、`local-reserved.ts` |
 | 自动同步的网段、Google 代理与国内域名数据（勿直接手改） | [`src/data/`](./src/data) | 仅放 `scripts/sync-data.mjs` 离线生成文件：`cidrs.ts`、`google-proxy.ts`、`cn-domains.ts` |
 | 调整分类、特殊域名匹配或 CN 四步管线编排 | [`src/pipeline/`](./src/pipeline) | `index.ts`、`matcher.ts`、`classify.ts` |
-| 调整 EDNS、ECH 获取或 DNS 线格式改写 | [`src/dns/`](./src/dns) | `edns.ts`、`ech.ts`、`rewrite.ts` |
+| 调整 EDNS、ECS 覆写、ECH 获取或 DNS 线格式改写 | [`src/dns/`](./src/dns) | `edns.ts`、`ecs-override.ts`、`ech.ts`、`rewrite.ts` |
 | 调整出站传输、并发限流与主备宽限竞速 | [`src/upstream/`](./src/upstream) | `index.ts`、`race.ts`、`doh-transport.ts`、`socket-transport.ts` |
 | 调整 L1/L2 缓存与 CIDR 二分匹配 | [`src/infra/`](./src/infra) | `cache.ts`、`cidr.ts` |
 
@@ -430,8 +432,9 @@ npm run sync-data -- --proxy http://127.0.0.1:7889
 > [!WARNING]
 > **已知运行边界**：
 > 1. **本地严格 DNSSEC 校验**：`CN` 管线改写 IP 或注入 ECH 参数会自动清除 `AD` 位并剥离对应 RRset 的 `RRSIG`；常规浏览器与系统解析器不受影响，但在本地开启强制 DNSSEC 签名验证的解析器会拒绝被改写的记录；非 `CN` 与未命中分流的透传请求保持上游原貌与原始 `DO` 语义。
-> 2. **本地预览地区识别**：本地运行 `npm run dev` 时 `request.cf?.country` 默认为空（走非 `CN` 透传路径）；`test/worker-*.test.mjs` 通过 Miniflare 模拟 `cf.country === 'CN'` 完整覆盖了所有 `CN` 管线场景。此外，线上或测试调试时也可通过 `DISABLE_GROUPS` 动态关闭指定策略组（或 `forced` / `all`）以排查单组影响。
+> 2. **本地预览地区识别**：本地运行 `npm run dev` 时 `request.cf?.country` 默认为空（走非 `CN` 透传路径）；`test/worker-*.test.mjs` 通过 Miniflare 模拟 `cf.country === 'CN'` 完整覆盖了所有 `CN` 管线场景。此外，线上或测试调试时也可通过 `DISABLE_GROUPS` 动态关闭指定策略组（或 `forced` / `dns302` / `all`）以排查单组影响。
 > 3. **Workers 并发连接配额**：Cloudflare Workers Free 计划限制单次请求同时维持最多 6 个出站连接。默认 Meta 多区 ECS 在 `v4Only: true` 下走 4 路（Role ③ 仅日/韩 2 路）并复用 `tls://8.8.8.8:853` 单连接 RFC 7766 DoT 管线化批处理；若回退至 DoH 上游或自定义开启双栈（`v4Only: false`，最多 8 路），则通过 `p-limit(6)` 滑动窗口并发（`META_MAX_CONCURRENT = 6`）将活跃连接严格控制在配额上限内。
+> 4. **国内 `302` 跨源重定向兼容性**：`dns302` 默认开启并向 `https://223.5.5.5/dns-query?dns=<base64url>` 返回 HTTP `302`。若客户端（如 Firefox TRR 或部分严格本地 DoH 代理）不支持跟随跨源 `302` 重定向，或希望 `g.cn` 等 `.cn` 域名走上游代理，可通过设置 `DISABLE_GROUPS="dns302"`（别名 `302` / `cn302`，或 `all`）关闭该策略组。
 
 ## 工作区子包
 

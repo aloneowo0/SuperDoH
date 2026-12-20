@@ -86,9 +86,9 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
     });
   });
 
-  it('disables redirection and forwards upstream when DNS302 is false, 0, or off', async () => {
-    for (const rawToggle of ['false', '0', 'off']) {
-      await suite.withSpyMiniflare({ extraBindings: { DNS302: rawToggle } }, async (mf, ctrl) => {
+  it('disables redirection and forwards upstream when DISABLE_GROUPS includes dns302, 302, cn302, or all', async () => {
+    for (const rawToggle of ['dns302', '302', 'cn302', 'all']) {
+      await suite.withSpyMiniflare({ extraBindings: { DISABLE_GROUPS: rawToggle } }, async (mf, ctrl) => {
         let outboundCalls = 0;
         ctrl.setOutbound(async (req) => {
           outboundCalls++;
@@ -101,7 +101,7 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
         const res = await postDohWire(mf, dns.query('www.baidu.com', 'A', { id: 0x6201 }), {
           cf: { country: 'CN' },
         });
-        assert.equal(res.status, 200, `Expected 200 for DNS302=${rawToggle}`);
+        assert.equal(res.status, 200, `Expected 200 for DISABLE_GROUPS=${rawToggle}`);
         assert.equal(res.headers.get('Content-Type'), doh.DNS_MEDIA_TYPE);
         assert.equal(
           dns.parse(new Uint8Array(await res.arrayBuffer())).answers[0].rdata.A.addr,
@@ -112,8 +112,10 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
     }
   });
 
-  it('never redirects non-CN clients, SPECIAL_DOMAINS (even with DISABLE_GROUPS=all), passthrough, local-reserved, protocol errors, or >512B queries', async () => {
-    await suite.withSpyMiniflare({ extraBindings: { DISABLE_GROUPS: 'all' } }, async (mf, ctrl) => {
+  it('never redirects non-CN clients, SPECIAL_DOMAINS (even when all 7 other groups disabled), passthrough, local-reserved, protocol errors, or >512B queries', async () => {
+    await suite.withSpyMiniflare(
+      { extraBindings: { DISABLE_GROUPS: 'cf,cft,vrc,fastly,meta,google,forced' } },
+      async (mf, ctrl) => {
       let outboundCalls = 0;
       ctrl.setOutbound(async (req) => {
         outboundCalls++;
@@ -123,6 +125,12 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
         );
       });
 
+      // 0. Sanity check: dns302 is still enabled when only the other 7 groups are disabled
+      const cnWire = dns.query('www.baidu.com', 'A', { id: 0x6300 });
+      const cnRes = await postDohWire(mf, cnWire, { cf: { country: 'CN' } });
+      assertRedirect302(cnRes, cnWire, 'CN www.baidu.com with other 7 groups disabled');
+      assert.equal(outboundCalls, 0);
+
       // 1. Non-CN client (US) querying CN domains -> 200, never 302
       for (const dom of ['www.baidu.com', 'www.gov.cn']) {
         const res = await postDohWire(mf, dns.query(dom, 'A', { id: 0x6301 }), {
@@ -131,7 +139,7 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
         assert.equal(res.status, 200, `US client must not get 302 for ${dom}`);
       }
 
-      // 2. SPECIAL_DOMAINS never 302 even when DISABLE_GROUPS=all
+      // 2. SPECIAL_DOMAINS never 302 even when all other 7 optimization groups are disabled (dns302 still active)
       for (const dom of ['dl.google.com', 'www.google.com', 'x.com']) {
         const res = await postDohWire(mf, dns.query(dom, 'A', { id: 0x6302 }), {
           cf: { country: 'CN' },
