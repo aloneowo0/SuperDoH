@@ -2,10 +2,12 @@
 /**
  * On-demand offline data sync for SuperDoH.
  *
- * Fetches Loyalsoldier GeoIP text lists and Cealing-Host Google rules,
- * precompiles sorted disjoint CIDR intervals, and writes:
+ * Fetches Loyalsoldier GeoIP text lists, Cealing-Host Google rules, and
+ * Loyalsoldier domain-list-custom CN domains, precompiles sorted disjoint CIDR
+ * intervals, and writes:
  *   - src/data/cidrs.ts
  *   - src/data/google-proxy.ts
+ *   - src/data/cn-domains.ts
  *
  * Supports `--proxy <url>` or HTTPS_PROXY / HTTP_PROXY / ALL_PROXY via
  * built-in `node:http` CONNECT tunneling + `node:https` (zero dependencies).
@@ -25,6 +27,42 @@ export const DEFAULT_GEOIP_URL =
   'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/';
 export const DEFAULT_CEALING_URL =
   'https://gitlab.com/SpaceTimee/Cealing-Host/raw/main/Cealing-Host.json';
+export const DEFAULT_CN_DOMAINS_URL =
+  'https://raw.githubusercontent.com/Loyalsoldier/domain-list-custom/release/cn.txt';
+
+/**
+ * Chinese ccTLD / IDN TLDs whose entire zone is treated as domestic CN for `CN302` redirection.
+ * Corresponds to: `.cn`, `.中国`, `.中國`, `.政务`, `.网络`, `.公司`.
+ */
+export const CN_DIRECT_TLDS = Object.freeze([
+  'cn',
+  'xn--fiqs8s',
+  'xn--fiqz9s',
+  'xn--zfr164b',
+  'xn--io0a7i',
+  'xn--55qx5d',
+]);
+
+const CN_DIRECT_TLDS_SET = new Set(CN_DIRECT_TLDS);
+
+const CN_DOMAIN_DISALLOWED_ATTRS = new Set(['ads', 'telemetry', '!cn']);
+
+const OVERSEAS_SHARED_CDN_SUFFIXES = Object.freeze([
+  'cloudflare.net',
+  'cloudflare.com',
+  'akamaized.net',
+  'akamai.net',
+  'akadns.net',
+  'cloudfront.net',
+  'fastly.net',
+  'vercel.app',
+  'workers.dev',
+  'pages.dev',
+]);
+
+const OVERSEAS_SHARED_CDN_SET = new Set(OVERSEAS_SHARED_CDN_SUFFIXES);
+
+const DOMAIN_FORMAT_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
 
 export const GEOIP_FILES = Object.freeze({
   CF: 'cloudflare.txt',
@@ -739,6 +777,187 @@ export const GOOGLE_MATCH_DOMAINS: readonly string[] = ${matchBlock};
 `;
 }
 
+// ── CN Domains Extraction & Code Generation ─────────────────────────────────
+
+function isValidAsciiDomain(domain) {
+  if (!domain || domain.length > 253) return false;
+  if (!DOMAIN_FORMAT_RE.test(domain)) return false;
+  const labels = domain.split('.');
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63) return false;
+    if (label.startsWith('-') || label.endsWith('-')) return false;
+  }
+  return true;
+}
+
+function hasDirectCnTld(domain) {
+  const lastDot = domain.lastIndexOf('.');
+  const tld = lastDot === -1 ? domain : domain.slice(lastDot + 1);
+  return CN_DIRECT_TLDS_SET.has(tld);
+}
+
+function matchesSuffixSet(domain, suffixSet, includeSelf) {
+  let start = includeSelf ? 0 : domain.indexOf('.') + 1;
+  if (start < 0 || (!includeSelf && start === 0)) return false;
+  while (start < domain.length) {
+    if (suffixSet.has(domain.slice(start))) return true;
+    const nextDot = domain.indexOf('.', start);
+    if (nextDot === -1) break;
+    start = nextDot + 1;
+  }
+  return false;
+}
+
+/**
+ * Parse and fold `Loyalsoldier/domain-list-custom` `release/cn.txt` rules into
+ * deduplicated, parent-folded suffix and exact domain arrays.
+ * @param {string} rawText
+ * @returns {{ tlds: string[], suffixes: string[], exact: string[] }}
+ */
+export function extractCnDomains(rawText) {
+  if (typeof rawText !== 'string' || rawText.length === 0) {
+    return { tlds: [...CN_DIRECT_TLDS], suffixes: [], exact: [] };
+  }
+
+  const candidateSuffixes = new Set();
+  const candidateExact = new Set();
+
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    // Strip inline comments separated by whitespace.
+    const commentIdx = line.search(/\s+#/);
+    if (commentIdx !== -1) {
+      line = line.slice(0, commentIdx).trim();
+      if (!line) continue;
+    }
+
+    // Split optional `:@attr` attribute tags (e.g. `domain:example.com:@ads`).
+    const parts = line.split(':@');
+    const headRaw = parts[0].trim();
+    let skipByAttr = false;
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i].trim().toLowerCase().replace(/^@+/, '');
+      if (CN_DOMAIN_DISALLOWED_ATTRS.has(attr)) {
+        skipByAttr = true;
+        break;
+      }
+    }
+    if (skipByAttr) continue;
+
+    // Also handle whitespace-separated v2fly `@attr` tokens just in case.
+    const headTokens = headRaw.split(/\s+/);
+    let ruleBody = headTokens[0];
+    for (let i = 1; i < headTokens.length; i++) {
+      const tok = headTokens[i].trim().toLowerCase();
+      if (tok.startsWith('@')) {
+        const attr = tok.slice(1);
+        if (CN_DOMAIN_DISALLOWED_ATTRS.has(attr)) {
+          skipByAttr = true;
+          break;
+        }
+      }
+    }
+    if (skipByAttr || !ruleBody) continue;
+
+    let isFull = false;
+    let domainPart = ruleBody;
+    const colonIdx = ruleBody.indexOf(':');
+    if (colonIdx !== -1) {
+      const prefix = ruleBody.slice(0, colonIdx).toLowerCase();
+      if (prefix === 'regexp' || prefix === 'keyword') continue;
+      if (prefix === 'full') {
+        isFull = true;
+        domainPart = ruleBody.slice(colonIdx + 1);
+      } else if (prefix === 'domain') {
+        isFull = false;
+        domainPart = ruleBody.slice(colonIdx + 1);
+      } else {
+        continue;
+      }
+    }
+
+    const domain = domainPart.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (!isValidAsciiDomain(domain)) continue;
+
+    // Single-label TLDs: only keep those already covered by CN_DIRECT_TLDS (and skip adding them twice).
+    if (!domain.includes('.')) {
+      continue;
+    }
+
+    // Already covered by CN_DIRECT_TLDS or hosted under overseas multi-tenant shared CDN roots.
+    if (hasDirectCnTld(domain)) continue;
+    if (matchesSuffixSet(domain, OVERSEAS_SHARED_CDN_SET, true)) continue;
+
+    if (isFull) {
+      candidateExact.add(domain);
+    } else {
+      candidateSuffixes.add(domain);
+    }
+  }
+
+  // Parent-suffix folding: remove any suffix covered by a shorter parent suffix.
+  const foldedSuffixSet = new Set();
+  for (const suffix of candidateSuffixes) {
+    if (!matchesSuffixSet(suffix, candidateSuffixes, false)) {
+      foldedSuffixSet.add(suffix);
+    }
+  }
+
+  const suffixes = Array.from(foldedSuffixSet).sort();
+
+  const exact = [];
+  for (const host of candidateExact) {
+    if (!matchesSuffixSet(host, foldedSuffixSet, true)) {
+      exact.push(host);
+    }
+  }
+  exact.sort();
+
+  return {
+    tlds: [...CN_DIRECT_TLDS],
+    suffixes,
+    exact,
+  };
+}
+
+/**
+ * Generate `src/data/cn-domains.ts` using a single newline-delimited blob for suffixes
+ * to minimize V8 AST parsing cost during Worker cold starts.
+ * @param {{ tlds: readonly string[], suffixes: readonly string[], exact: readonly string[] }} extracted
+ * @returns {string}
+ */
+export function generateCnDomainsTs(extracted) {
+  const tlds = extracted.tlds ?? CN_DIRECT_TLDS;
+  const suffixes = extracted.suffixes ?? [];
+  const exact = extracted.exact ?? [];
+
+  const tldsBlock = `[\n${tlds.map((t) => `  ${formatTsString(t)},`).join('\n')}\n]`;
+  const exactBlock =
+    exact.length > 0
+      ? `[\n${formatDomainArrayLines(exact)}\n]`
+      : '[]';
+  const escapedBlob = suffixes
+    .join('\n')
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${');
+
+  return `/**
+ * Precompiled domestic CN domain lists for zero-subrequest HTTP 302 redirection.
+ * Generated on demand by scripts/sync-data.mjs — committed for zero-network builds.
+ * Source: Loyalsoldier/domain-list-custom release/cn.txt (MIT).
+ */
+
+export const CN_DIRECT_TLDS: readonly string[] = ${tldsBlock};
+
+export const CN_EXACT_DOMAINS: readonly string[] = ${exactBlock};
+
+export const CN_SUFFIX_BLOB: string = \`${escapedBlob}\`;
+`;
+}
+
 // ── HTTP / HTTPS Fetch with CONNECT Proxy & Redirect Following ──────────────
 
 function singleFetchRequest(urlStr, proxyUrlStr, timeoutMs) {
@@ -991,12 +1210,15 @@ function resolveProxyOption(explicitProxy) {
 }
 
 /**
- * Fetch GeoIP & Cealing-Host data, compile intervals, and write `src/data/cidrs.ts` & `src/data/google-proxy.ts`.
+ * Fetch GeoIP, Cealing-Host, and CN domain lists, compile intervals, and write
+ * `src/data/cidrs.ts`, `src/data/google-proxy.ts`, and `src/data/cn-domains.ts`.
  * @param {{
  *   proxy?: string | undefined,
  *   geoipUrl?: string | undefined,
  *   cealingUrl?: string | undefined,
+ *   cnDomainsUrl?: string | undefined,
  *   skipCealing?: boolean | undefined,
+ *   skipCnDomains?: boolean | undefined,
  *   outDir?: string | undefined,
  *   timeoutMs?: number | undefined,
  *   fetchText?: ((url: string) => Promise<string>) | undefined,
@@ -1007,7 +1229,9 @@ export async function syncData(options = {}) {
   const geoipBaseRaw = options.geoipUrl || DEFAULT_GEOIP_URL;
   const geoipBase = geoipBaseRaw.endsWith('/') ? geoipBaseRaw : `${geoipBaseRaw}/`;
   const cealingUrl = options.cealingUrl || DEFAULT_CEALING_URL;
+  const cnDomainsUrl = options.cnDomainsUrl || DEFAULT_CN_DOMAINS_URL;
   const skipCealing = options.skipCealing === true;
+  const skipCnDomains = options.skipCnDomains === true;
   const outDir = options.outDir || path.join(REPO_ROOT, 'src', 'data');
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -1048,6 +1272,17 @@ export async function syncData(options = {}) {
     googleProxyTs = generateGoogleProxyTs(googleRules);
   }
 
+  let extractedCnDomains = null;
+  let cnDomainsTs = null;
+  if (!skipCnDomains) {
+    const rawCnDomains = await fetchText(cnDomainsUrl);
+    extractedCnDomains = extractCnDomains(rawCnDomains);
+    if (extractedCnDomains.suffixes.length === 0) {
+      throw new Error('CN domains list returned 0 CN domains');
+    }
+    cnDomainsTs = generateCnDomainsTs(extractedCnDomains);
+  }
+
   fs.mkdirSync(outDir, { recursive: true });
   const cidrsPath = path.join(outDir, 'cidrs.ts');
   fs.writeFileSync(cidrsPath, cidrsTs, 'utf8');
@@ -1058,9 +1293,16 @@ export async function syncData(options = {}) {
     fs.writeFileSync(googleProxyPath, googleProxyTs, 'utf8');
   }
 
+  let cnDomainsPath = null;
+  if (cnDomainsTs !== null) {
+    cnDomainsPath = path.join(outDir, 'cn-domains.ts');
+    fs.writeFileSync(cnDomainsPath, cnDomainsTs, 'utf8');
+  }
+
   return {
     cidrsPath,
     googleProxyPath,
+    cnDomainsPath,
     counts: {
       CF: cidrsByKey.CF.length,
       CFT: cidrsByKey.CFT.length,
@@ -1069,6 +1311,9 @@ export async function syncData(options = {}) {
       FASTLY: cidrsByKey.FASTLY.length,
       CN: cidrsByKey.CN.length,
       googleRules: googleRules ? googleRules.length : 0,
+      cnDomains: extractedCnDomains
+        ? extractedCnDomains.suffixes.length + extractedCnDomains.exact.length
+        : 0,
     },
   };
 }
@@ -1089,8 +1334,14 @@ function parseCliArgs(argv) {
       opts.cealingUrl = argv[++i];
     } else if (arg.startsWith('--cealing-url=')) {
       opts.cealingUrl = arg.slice('--cealing-url='.length);
+    } else if (arg === '--cn-domains-url' && argv[i + 1]) {
+      opts.cnDomainsUrl = argv[++i];
+    } else if (arg.startsWith('--cn-domains-url=')) {
+      opts.cnDomainsUrl = arg.slice('--cn-domains-url='.length);
     } else if (arg === '--skip-cealing') {
       opts.skipCealing = true;
+    } else if (arg === '--skip-cn-domains') {
+      opts.skipCnDomains = true;
     } else if (arg === '--out-dir' && argv[i + 1]) {
       opts.outDir = argv[++i];
     } else if (arg.startsWith('--out-dir=')) {
@@ -1106,7 +1357,7 @@ if (isMain) {
   syncData(cliOpts)
     .then((res) => {
       console.log(
-        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, FASTLY=${res.counts.FASTLY}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}`,
+        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, FASTLY=${res.counts.FASTLY}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}, cnDomains=${res.counts.cnDomains}`,
       );
     })
     .catch((err) => {

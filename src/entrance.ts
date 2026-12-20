@@ -277,6 +277,16 @@ export function createFinalDohResponse(
   flow: DnsFlowResult,
   clientReq: ParsedBinaryDohRequest,
 ): Response {
+  if (flow.stage === 'redirect' && flow.redirectUrl !== undefined) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: flow.redirectUrl,
+        'Cache-Control': 'private, no-store',
+      },
+    });
+  }
+
   let sanitized: {
     readonly wire: Uint8Array;
     readonly rcode: number;

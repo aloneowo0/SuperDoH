@@ -87,6 +87,8 @@ export interface WorkerConfig {
   readonly fastlyPopBases?: readonly number[] | undefined;
   readonly preferredDomains: PreferredDomainsConfig;
   readonly disabledGroups?: ReadonlySet<DisableableGroup> | undefined;
+  readonly cn302?: boolean | undefined;
+  readonly cnRedirectUrl?: string | undefined;
 }
 
 export interface Env {
@@ -96,6 +98,7 @@ export interface Env {
   readonly META_UPSTREAM?: string | undefined;
   readonly DISABLE_GROUPS?: string | undefined;
   readonly ECS_OVERRIDE?: string | undefined;
+  readonly CN302?: string | boolean | undefined;
   readonly __DNS_CONNECT__?: ConnectFn | undefined;
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }
@@ -121,7 +124,14 @@ export interface AddressSet {
   readonly ttl: number;
 }
 
-export type PipelineStage = 'local' | 'passthrough' | 'special' | 'ech' | 'optimize' | 'error';
+export type PipelineStage =
+  | 'local'
+  | 'redirect'
+  | 'passthrough'
+  | 'special'
+  | 'ech'
+  | 'optimize'
+  | 'error';
 export type UpstreamChoice = 'primary' | 'fallback' | 'none';
 
 export interface DnsFlowResult {
@@ -132,6 +142,7 @@ export interface DnsFlowResult {
   readonly stage: PipelineStage;
   readonly group: ServiceGroup | 'reserved';
   readonly upstream: UpstreamChoice;
+  readonly redirectUrl?: string | undefined;
 }
 
 export type ResponseClassification = 'positive' | 'negative' | 'invalid';

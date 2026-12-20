@@ -291,6 +291,7 @@ export async function postDohWire(mf, wire, opts = {}) {
     method: 'POST',
     headers,
     body: wire,
+    redirect: opts.redirect ?? 'manual',
     ...(opts.cf ? { cf: opts.cf } : {}),
   });
 }
@@ -301,6 +302,7 @@ export async function getDohWire(mf, wire, opts = {}) {
   return mf.dispatchFetch(`https://superdoh.test${pathname}?dns=${b64}`, {
     method: opts.method ?? 'GET',
     headers: opts.headers ?? {},
+    redirect: opts.redirect ?? 'manual',
     ...(opts.cf ? { cf: opts.cf } : {}),
   });
 }

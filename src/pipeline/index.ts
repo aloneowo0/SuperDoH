@@ -6,6 +6,7 @@
  */
 
 import { TYPES, reply, type ExtractedIp } from '@superdoh/dns';
+import { encodeDnsBase64Url } from '@superdoh/dns/doh';
 import { inspectHttps } from '@superdoh/dns/ech';
 import { getEchConfig, syncColdEch } from '../dns/ech.js';
 import { buildIpResponseWire, buildServfailWire, prepareQuery } from '../dns/edns.js';
@@ -16,6 +17,10 @@ import {
   safeHttpsAnswerCount,
   type HttpsEchOverride,
 } from '../dns/rewrite.js';
+import {
+  DEFAULT_CN_REDIRECT_URL,
+  isCnRedirectDomain,
+} from '../rules/cn-redirect.js';
 import { resolveYoutubeGgcFlow } from '../rules/google.js';
 import { ALL_OPTIMIZABLE_GROUPS, resolveAddressSet } from '../rules/index.js';
 import { isLocalReservedDomain } from '../rules/local-reserved.js';
@@ -146,7 +151,7 @@ export async function resolveDohFlow(
   }
 
   const isCn = clientCountry.trim().toUpperCase() === 'CN';
-  if (!isCn || areAllGroupsDisabled(config)) {
+  if (!isCn) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
     if (!res.ok) {
       return buildUpstreamFailureResult(clientReq, res.filtered);
@@ -177,9 +182,45 @@ export async function resolveDohFlow(
       upstream: res.upstream,
     };
   }
+
+  const rawSpecialHit = matchSpecialDomain(qname, config.specialDomains);
+  if (
+    rawSpecialHit === null &&
+    (config.cn302 ?? true) &&
+    clientReq.wire.byteLength <= 512 &&
+    isCnRedirectDomain(qname)
+  ) {
+    const targetBase = config.cnRedirectUrl ?? DEFAULT_CN_REDIRECT_URL;
+    const encoded = encodeDnsBase64Url(clientReq.wire);
+    const redirectUrl = `${targetBase}${targetBase.includes('?') ? '&' : '?'}dns=${encoded}`;
+    return {
+      wire: clientReq.wire,
+      rcode: 0,
+      answerCount: 0,
+      stage: 'redirect',
+      group: 'none',
+      upstream: 'none',
+      redirectUrl,
+    };
+  }
+
+  if (areAllGroupsDisabled(config)) {
+    const res = await runStage1Query(clientReq, clientIP, config, env);
+    if (!res.ok) {
+      return buildUpstreamFailureResult(clientReq, res.filtered);
+    }
+    return {
+      wire: res.wire,
+      rcode: res.rcode,
+      answerCount: res.answerCount,
+      stage: 'passthrough',
+      group: 'none',
+      upstream: res.upstream,
+    };
+  }
+
   const isOptimizableQtype =
     qtype === TYPES.A || qtype === TYPES.AAAA || qtype === TYPES.HTTPS;
-  const rawSpecialHit = matchSpecialDomain(qname, config.specialDomains);
   if (rawSpecialHit !== null && isSpecialHitDisabled(rawSpecialHit, config)) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
     if (!res.ok) {

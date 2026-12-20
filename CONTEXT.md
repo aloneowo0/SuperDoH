@@ -79,6 +79,9 @@ _Avoid_: 动态网站反代、第三方 PROXY 代理、`/health` 状态页、`ap
 **ECS 隐私脱敏覆写（`ECS_OVERRIDE`）**：
 由 `src/dns/ecs-override.ts` 在入口层统一收敛 `clientIP`（不改变默认 `ECS_PREFIX4 = 24` 与 `ECS_PREFIX6 = 56`）：未设置/空白保持默认 `CF-Connecting-IP`；`off`/`none`/`false`/`0` 完全省略 ECS；`auto`/`isp` 完全不读取 `CF-Connecting-IP`（防止 IPv4/IPv6 子网泄露），仅依 `request.cf`（`CN`、`asn`/`asOrganization`、`regionCode`）映射为省市运营商官方公网 Local DNS `/24` 替身（非 `CN` 或无法识别省略 ECS）；显式公网单播 IPv4/CIDR 钳制至至多 `/24`；任何非空非法、私网、CGNAT、环回、文档保留或 IPv6 值均 **fail-closed** 视为 `{ mode: 'off' }`。
 
+**国内域名零子请求 `302` 重定向（`CN302`）**：
+默认开启（`DEFAULT_CONFIG.cn302 = true`，可通过 `env.CN302` 切换，`parseCn302` 解析布尔值与常见真/假字符串）。在 `CN` 管线中、协议错/保留域/`CF_PASSTHROUGH_DOMAINS` 之后且 `areAllGroupsDisabled` 之前，当查询未命中任何 `SPECIAL_DOMAINS`（即使对应组被 `DISABLE_GROUPS` 禁用，避免海外敏感域名泄露至国内 DNS）、原始 DNS 报文 `<= 512` 字节且命中 `src/rules/cn-redirect.ts`（`CN_DIRECT_TLDS` O(1) 快速通道 + 惰性加载的 `CN_SUFFIX_BLOB` / `CN_EXACT_DOMAINS`）时，零上游子请求返回标准 HTTP `302`（空 body、`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`，不含 `Content-Type`/`X-Padding`/CORS/调试头），内部结构化日志记录 `stage: 'redirect'` 且不泄露域名或 IP。
+
 **地区门控与 CN 四步管线（Region Gate & `CN` 4-Step Pipeline）**：
 非 `CN` 客户端或 `areAllGroupsDisabled(config)` 时直接走标准 EDNS + 主备竞速原样透传；`CN` 客户端执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`** 四步管线（`A` / `AAAA` / `HTTPS(65)`）：
 1. **特殊域名、强指抢救与分类**：经 `WeakMap` 预编译 `O(1)` 标签遍历匹配器（`src/pipeline/matcher.ts`）按首次匹配 `(ruleIdx, domainIdx)` 优先级判定：`FORCED_ECH_RULES`（`forced` 策略组：`X_DOMAINS` 1 域 `x.com`、`PIXIV_DOMAINS` 4 条 -> `cf`/`v4Only`/`icook.tw`；`TWITTER_MEDIA_DOMAINS` 3 域 -> `cf`/`v4Only`/`cloudflare.182682.xyz`/`alpn: ['h2']`；`FORCED_CF_DOMAINS` 114 条 = 5 后缀 + 109 `=exact` -> `cf`/`v4Only`；`FORCED_VRC_DOMAINS` 2 条 `ddex.io`/`=kards.com` -> `vrc`/`v4Only`/`alpn: ['h2']`）、官方 `VERCEL_DOMAINS`（3 域 `vercel.app`/`vercel.com`/`vercel-dns.com` -> `vrc`/`v4Only`/`alpn: ['h2']`，非 `forced`）与 `META_DOMAINS`（26 域 -> `meta`/`v4Only: true`）在 Step 1 零第一阶段查询短路；`YOUTUBE_GGC_DOMAINS`（2 域：`googlevideo.com`、`c.youtube.com`，优先级高于 `YOUTUBE_HYBRID_DOMAINS`）走无 ECS 纯 IPv6 + H3 通道（`A` 返回空 `NOERROR`，`AAAA` 无 ECS 查询上游并展平 CNAME，`HTTPS(65)` 合成 `1 . alpn="h3,h2" ipv6hint=<v6>`）；`YOUTUBE_HYBRID_DOMAINS`（17 域）、`GOOGLE_RELAY_DOMAINS`（86 条）、`GOOGLE_DIRECT_DOMAINS`（37 域）及其余未列入域名均携带国内 ECS 发起第一阶段查询并先匹配 `CN_CIDRS`（按 `qname|ecs=...` 缓存与去重）：命中 `CN_CIDRS` 国内节点时判定 `'none'` 原样透传并完整保留空 `AAAA`；海外节点时 YouTube Hybrid 走双栈 H3 混合规则（`A -> 8.137.102.117, 47.102.115.14`、`AAAA -> google.spacetime.cc.cd` IPv6、`HTTPS(65) -> 1 . alpn="h3,h2" ipv6hint=<v6>` 无 `ipv4hint`），其余 Google 进入 `GOOGLE_RELAY_DOMAINS`（`8.137.102.117` 主中继 + `47.102.115.14` 备中继，`v4Only: true`）或 `GOOGLE_DIRECT_DOMAINS`（`google.spacetime.cc.cd` 双栈保留 `AAAA`，非 H3 混合 Google 域名 `HTTPS(65)` 返回空 `NOERROR`），其余域名再按 `CF_CIDRS` → `META_CIDRS` → `CFT_CIDRS` → `VRC_CIDRS` → `FASTLY_CIDRS` 分类；仅 `TYPES.A`（含回退 `A` 探测）注册 `classificationInFlight` 并允许缓存 `'none'`，未列入的非 Google 域名若第一阶段 `AAAA` 返回空 `NOERROR` 则保持 `group = 'none'` 原样透传空 `AAAA`，仅 `googleMode !== null` 在空 `AAAA` 时继续查缓存/`classificationInFlight` 或回退 `A` 探测；`HTTPS(65)` 优先扫 `ipv4Hints`/`ipv6Hints`（非 Google 域名仅含 `ipv4Hints` 且无 `ipv6Hints` 时判定 `v4Only = true`），无 hints 且 `googleMode === null` 时先直接从上游应答自带的 ECH `publicName`（`cloudflare-ech.com` → `cf`、`ech-public.atmeta.com` → `meta`、`vercel-ech.com` → `vrc`）**零额外回退 `A` 查询**直判分类，仍未命中再经微任务让出查缓存/`classificationInFlight` 或回退轻量 `A` 探测。
@@ -113,6 +116,7 @@ _Avoid_: 构建期代码生成、运行期远程拉取
     - `src/rules/types.ts`：共享 `ProviderContext` / `ProviderResolver` 契约、JSON-safe `AddressSet` DTO 序列化/反序列化、IP 过滤、TTL 提取与 Stage-1/惰性 `A` 回退辅助。
     - `src/rules/preferred.ts`：优选域名通用优化策略（`cf` / `cft` / `vrc` 及规则级 `preferredDomainOverride` / 可选覆盖），多 IP 池按 `fnv1a32(qname) + floor(Date.now() / 10_000)` 无状态确定性循环左移轮换（单 IP 零分配、不改写缓存原数组）。
     - `src/rules/passthrough.ts`：Cloudflare 非 Web 隧道与 WARP 基础设施豁免表（`CF_PASSTHROUGH_DOMAINS`）及 `WeakMap` 预编译 `O(1)` 匹配器（`isPassthroughDomain`）。
+    - `src/rules/cn-redirect.ts`：国内域名 `CN302` 零子请求重定向规则（`DEFAULT_CN_REDIRECT_URL`、`isCnRedirectDomain`、`parseCn302`；`CN_DIRECT_TLDS` O(1) 快路径 + 惰性 `CN_SUFFIX_BLOB` / `CN_EXACT_DOMAINS` 集合）。
     - `src/rules/forced-ech.ts`：黑名单扫描强指抢救 ECH 静态规则表（`forced` 策略组：`X_DOMAINS`、`TWITTER_MEDIA_DOMAINS`、`PIXIV_DOMAINS`、`FORCED_CF_DOMAINS` = 5 后缀 + 109 精确、`FORCED_VRC_DOMAINS` 及官方 `VERCEL_DOMAINS`）。
     - `src/rules/meta.ts`：垂直内聚的 Meta 域名集合（`META_DOMAINS`，26 域）、多区 ECS 探测组（`META_ECS_GROUPS`，`jp-iij` → `kr-kt` → `hk-hkt` → `us-sjc`）、Role 1–4 角色承载与 `*.fna.fbcdn.net` 豁免规划（`planMetaResolution`）、`parseEnvUpstreamUrl` / `resolveMetaUpstream` 与多区 ECS 批量探测优化策略（`META_MAX_CONCURRENT = 6`）。
     - `src/rules/google.ts`：Google Cealing-Host 代理优化策略与 YouTube GGC 无 ECS 纯 IPv6 + H3 流程（`resolveYoutubeGgcFlow`）。
@@ -121,6 +125,7 @@ _Avoid_: 构建期代码生成、运行期远程拉取
   - **离线同步生成层（`src/data/`，仅放 `scripts/sync-data.mjs` 生成文件，勿直接手改）**：
     - `src/data/cidrs.ts`：仓库提交的离线预编译网段区间（`CN_CIDRS`、`CF_CIDRS`、`CFT_CIDRS`、`VRC_CIDRS`、`META_CIDRS`、`FASTLY_CIDRS`）。
     - `src/data/google-proxy.ts`：Google Cealing-Host 代理规则及 YouTube GGC（2） / Hybrid（17） / Relay（86） / Direct（37）分流常量（主中继 `8.137.102.117` + 备中继 `47.102.115.14`）。
+    - `src/data/cn-domains.ts`：`Loyalsoldier/domain-list-custom` `release/cn.txt` 编译后的国内域名常量（`CN_DIRECT_TLDS`、`CN_EXACT_DOMAINS` 与单一换行分隔字符串 `CN_SUFFIX_BLOB`）。
   - **管线与分类层（`src/pipeline/`）**：
     - `src/pipeline/index.ts`：核心请求管线（协议错与本地保留域 `NXDOMAIN` 快速路径、非 `CN` / `DISABLE_GROUPS` 透传与 `CN` 四步管线编排）。
     - `src/pipeline/matcher.ts`：基于 `WeakMap` 预编译的 `O(1)` 标签遍历特殊域名匹配器（`matchSpecialDomain`），严格保留 `(ruleIdx, domainIdx)` 首次匹配优先级。
@@ -142,8 +147,8 @@ _Avoid_: 构建期代码生成、运行期远程拉取
   - `scripts/sync-data.mjs`：按需离线数据同步 CLI（支持 `--proxy` 与代理环境变量），仅写入 `src/data/`。
   - `test/config.test.mjs`：离线配置与预编译区间不变量测试。
   - `test/helpers/{worker-harness.mjs,run-worker-tests.mjs,cidr-test-utils.mjs}`：基于真实 `Miniflare`（`workerd` + Static Assets + `caches.default`）的测试脚手架、并发运行器与 CIDR 测试工具。
-  - `test/worker-{entrance,env-config,transport,ech,cdn,meta,google,fastly}.test.mjs`：按领域拆分的 **8 个**端到端 HTTP/DNS 测试文件。
-  - `docs/research-doh-rfc-compliance.md` & `docs/adr/`：DoH / EDNS / SVCB / Chromium 合规性参考手册与架构决策记录（ADR 0001–0006）。
+  - `test/worker-{entrance,env-config,cn302,transport,ech,cdn,meta,google,fastly}.test.mjs`：按领域拆分的 **9 个**端到端 HTTP/DNS 测试文件。
+  - `docs/research-doh-rfc-compliance.md` & `docs/adr/`：DoH / EDNS / SVCB / Chromium 合规性参考手册与架构决策记录（ADR 0001–0007）。
 
 ## Invariants
 
@@ -156,3 +161,4 @@ _Avoid_: 构建期代码生成、运行期远程拉取
 7. **分类安全与跨查询 ECH 同步**：`CN` 管线中仅 `TYPES.A` 注册 `classificationInFlight` 并允许缓存 `'none'`，`TYPES.AAAA` 不得向并发 `HTTPS(65)` 投毒 `'none'`；Meta ECH 必须严格过滤至 `ech-public.atmeta.com`，Vercel ECH 必须经 `VRC_CIDRS` 目标过滤并严格过滤至 `vercel-ech.com`；冷启动 `A` 与并发 `HTTPS(65)` 共享单飞 ECH Promise；`HTTPS(65)` 在 ECH 不可用时默认返回 `SERVFAIL(2)` 防止明文降级；空 `AddressSet` 永不缓存，且 L2 `caches.default` 必须通过 JSON-safe DTO 序列化/反序列化二进制地址字节。
 8. **三记录同步与规范名一致性**：`A` / `AAAA` / `HTTPS(65)` 地址替换同步展平 `CNAME` 并将主记录归属至 `qname`、修剪 `mandatory` `4`/`6` 键、在 `v6` 为空时将 `AAAA` 覆盖为空 `NOERROR`，保证浏览器跨查询 `canonical_name` 与地址视图严格一致。
 9. **ECH 失败冷却与 `ECS_OVERRIDE` 隐私 Fail-Closed**：ECH 失败在 L1 负缓存冷却 `20s`（SWR 陈旧期内不覆盖已有正向值、仅节流重试）；`ECS_OVERRIDE` 遇到任何非空非法、私网/CGNAT/环回/保留或 IPv6 值均 fail-closed 视为 `{ mode: 'off' }`，`'auto'` 模式绝不读取真实 `CF-Connecting-IP`。
+10. **`CN302` 安全隔离与隐私边界**：仅 `CN` 访客、未命中 `CF_PASSTHROUGH_DOMAINS` 与 `SPECIAL_DOMAINS`（即使对应组被 `DISABLE_GROUPS` 禁用）、非协议错、非保留域且 `wire.byteLength <= 512` 的国内域名查询可返回 `302`；单标签非中国 gTLD 与海外共享 CDN 后缀在离线同步期剔除；`302` 响应不带任何调试/CORS/内容类型/填充头，日志不记录 `qname` 或客户端 IP。

@@ -477,14 +477,12 @@ describe('worker-google: Google Relay/Direct, YouTube Hybrid/GGC, CN_CIDRS & MX/
       assert.equal(nxGoogleMsg.rcode, 3);
       assert.equal(nxGoogleMsg.answers.length, 0);
 
-      // Google Tier 3 (non-GFE & .cn domains pass through untouched to avoid TLS cert mismatch)
-      const gcnRes = await postDohWire(mf, dns.query('g.cn', 'A', { id: 0x5116 }), {
+      // Google Tier 3: .cn domain (g.cn) redirects via CN302 when default-on; non-CN-listed go.dev passes through untouched
+      const gcn302Res = await postDohWire(mf, dns.query('g.cn', 'A', { id: 0x5116 }), {
         cf: { country: 'CN' },
       });
-      assert.deepEqual(
-        dns.parse(new Uint8Array(await gcnRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
-        ['203.208.40.66'],
-      );
+      assert.equal(gcn302Res.status, 302);
+      assert.match(gcn302Res.headers.get('Location') ?? '', /^https:\/\/223\.5\.5\.5\/dns-query\?dns=/);
       const goDevRes = await postDohWire(mf, dns.query('go.dev', 'A', { id: 0x5117 }), {
         cf: { country: 'CN' },
       });
@@ -507,6 +505,25 @@ describe('worker-google: Google Relay/Direct, YouTube Hybrid/GGC, CN_CIDRS & MX/
       const xTxtMsg = dns.parse(new Uint8Array(await xTxt.arrayBuffer()));
       assert.equal(xTxtMsg.answers[0].ttl, 654);
       assert.deepEqual(xTxtMsg.answers[0].rdata.Txt, ['v=spf1 -all']);
+    });
+
+    // When CN302=false, g.cn passes through untouched without rewriting to Google proxy IPs
+    await suite.withSpyMiniflare({ extraBindings: { CN302: 'false' } }, async (mf, ctrl) => {
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        if (qMsg.questions[0].name === 'g.cn' && qMsg.questions[0].rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords('g.cn', ['203.208.40.66'], 300)));
+        }
+        return new MfResponse('unexpected', { status: 500 });
+      });
+      const gcnRes = await postDohWire(mf, dns.query('g.cn', 'A', { id: 0x5119 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(gcnRes.status, 200);
+      assert.deepEqual(
+        dns.parse(new Uint8Array(await gcnRes.arrayBuffer())).answers.map((a) => a.rdata.A.addr),
+        ['203.208.40.66'],
+      );
     });
   });
 });

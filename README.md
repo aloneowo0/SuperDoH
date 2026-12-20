@@ -30,7 +30,7 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 | [`public/`](./public) | 经 Workers Static Assets（`ASSETS` 绑定）直接托管的静态伪装站点（`index.html`、`404.html`、`robots.txt`、`style.css`、图标），命中静态资产不触发 Worker |
 | [`packages/dns`](./packages/dns) | [`@superdoh/dns`](./packages/dns/README.md) — 基于 Rust `domain 0.13.1` + WASM 的人性化 Sans-I/O DNS 协议工具库 |
 | [`packages/ech-probe`](./packages/ech-probe) | [`@superdoh/ech-probe`](./packages/ech-probe/README.md) — 跨运行时零 PKI（及可选 X.509 认证）TLS 1.3 ECH `retry_configs` 探测器 |
-| [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需离线同步 Loyalsoldier GeoIP 网段、Fastly/Vercel 官方网段与 Cealing-Host Google 规则并预编译为紧凑区间常量的 CLI 工具 |
+| [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需离线同步 Loyalsoldier GeoIP 网段、Fastly/Vercel 官方网段、Cealing-Host Google 规则与 `Loyalsoldier/domain-list-custom` 国内域名库并预编译为紧凑常量的 CLI 工具 |
 | [`CONTEXT.md`](./CONTEXT.md) / [`docs/`](./docs) | 统一领域词汇表、架构决策记录（[`docs/adr/`](./docs/adr)）与 [DoH RFC 合规参考手册](./docs/research-doh-rfc-compliance.md) |
 
 ## 0.2.1 更新要点
@@ -47,7 +47,7 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 - **静态资产伪装与可隐藏二进制入口**：默认通过 Workers Static Assets（`public/`）在边缘直接响应正常静态网页，零 Worker 调用、零 DoH/代理特征；仅当请求精确命中 `ENTRANCE`（未设置或空白时默认为 `/dns-query`）且符合严格的 RFC 8484 二进制格式（`POST` `application/dns-message` 或 `GET`/`HEAD` 唯一参数 `?dns=<base64url>`）时才进入 DoH 流程。**无 `/health`、无 `dns-json`、无 CORS 头**；设置自定义 `ENTRANCE` 后 `/dns-query` 立即隐藏并返回静态 `404.html`，若 `ENTRANCE` 配为非空非法值则全站 fail-closed 锁定为 `404`，任何非入口路径及入口上的非法探针均返回与随机缺失路径字节级一致的静态 `404.html`。
 - **本地保留域 0 ms 拦截与合规协议错误响应**：系统保留域（`use-application-dns.net`、`_dns.resolver.arpa`、`*.resolver.arpa`）、内网域（`localhost`、`.local`、`.lan`、`.home.arpa`、`wpad`）与私网/环回/链路本地/ULA 反向 `PTR` 零上游直接返回 `NXDOMAIN(3)`；携带合法查询头的 DNS 协议错（`BADVERS=16`、`NOTIMP=4`、`REFUSED=5`、`FORMERR=1`、`SERVFAIL=2`）一律通过 HTTP `200 OK` 返回标准 DNS 报文。
 - **主备上游 10 ms 宽限竞速与全量过滤**：`src/upstream/` 统一支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。默认并发竞速主力 Google（`https://dns.google/dns-query`）与备用 Quad9（`https://dns12.quad9.net/dns-query`）：主力合法即刻采纳并同步中止备用；备用先到则缓冲等待至多 `10ms` 宽限窗，主力超时、报错、返回 `TC=1` 或命中 RFC 6890 非公网 `blockedCidrs` 时 **0 ms** 切换至备用并立即中止主力。普通客户端第一阶段请求跨请求不合并。
-- **两级按需边缘缓存与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate `QuickLRU`（`quick-lru`，512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求、全部优化组被 `DISABLE_GROUPS` 禁用或命中已禁用特殊域名规则时直接走标准 EDNS + 主备透传；`CN` 请求按序执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
+- **两级按需边缘缓存、`CN302` 零子请求直连与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate `QuickLRU`（`quick-lru`，512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；`CN` 请求在豁免 `CF_PASSTHROUGH_DOMAINS` 与保护全部 `SPECIAL_DOMAINS` 后，默认启用 `CN302`（`src/rules/cn-redirect.ts` + `src/data/cn-domains.ts`）对国内域名列表（`6,285` 条：`6,273` 条折叠后缀 + `12` 条精确域名）与 `.cn`/`.中国`/`.中國`/`.政务`/`.网络`/`.公司` 顶级域零子请求返回 `302 Location: https://223.5.5.5/dns-query?dns=<base64url>`（`wire.byteLength <= 512`，`POST`/`GET`/`HEAD` 均空 body，`Cache-Control: private, no-store`）；其余请求再按 `DISABLE_GROUPS` 门控并执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
   - **Step 1 — 特殊域名短路、`forced` 强指抢救与 Stage-1 / `publicName` 分类**：
     - 全部 `SPECIAL_DOMAINS` 由 [`src/pipeline/matcher.ts`](./src/pipeline/matcher.ts) 通过 `WeakMap` 预编译为 `O(1)` 标签遍历匹配器，严格保留 `(ruleIdx, domainIdx)` 首次匹配优先级。
     - **强指抢救规则集（`FORCED_ECH_RULES`，`forced` 策略组）与官方 Vercel 域名**（[`src/rules/forced-ech.ts`](./src/rules/forced-ech.ts)）：
@@ -111,14 +111,21 @@ flowchart TD
     Reserved -->|"是（use-application-dns.net / .local / 私网 PTR 等）"| ReplyNx
   end
 
-  subgraph Gate3["关卡 3：地区与策略组门控（src/pipeline/）"]
-    CnGate{"request.cf.country === CN<br/>且未全组 DISABLE_GROUPS?"}
+  subgraph Gate3["关卡 3：地区、CN302 与策略组门控（src/pipeline/）"]
+    CnGate{"request.cf.country === CN?"}
+    Cn302Check{"非 passthrough、非 SPECIAL_DOMAINS<br/>CN302 默认开启、wire<=512B<br/>且命中 cn-domains / 中国顶级域?"}
+    Reply302(["0 上游子请求返回 HTTP 302<br/>Location: https://223.5.5.5/dns-query?dns=...<br/>Cache-Control: private, no-store"])
+    AllDisabled{"全部优化组被<br/>DISABLE_GROUPS 禁用?"}
     SpecialDisabled{"命中特殊规则且<br/>该组或 forced 已禁用?"}
     QtypeCheck{"qtype 为 A / AAAA / HTTPS?"}
     NonCnRace["prepareQuery（保留 DO，注入 /24 与 /56 ECS）<br/>→ queryPrimaryFallback（10ms 宽限竞速）"]
     CnPipeline["进入 CN 四步管线"]
-    CnGate -->|"否（非 CN 或 all/* 禁用）"| NonCnRace
-    CnGate -->|"是"| SpecialDisabled
+    CnGate -->|"否（非 CN）"| NonCnRace
+    CnGate -->|"是"| Cn302Check
+    Cn302Check -->|"是（stage=redirect）"| Reply302
+    Cn302Check -->|"否"| AllDisabled
+    AllDisabled -->|"是（all/* 禁用）"| NonCnRace
+    AllDisabled -->|"否"| SpecialDisabled
     SpecialDisabled -->|"是（单次 Stage-1 原样透传）"| NonCnRace
     SpecialDisabled -->|"否"| QtypeCheck
     QtypeCheck -->|"否（TXT / MX 等）"| NonCnRace
@@ -329,6 +336,7 @@ https://your-domain.example/my-secret-doh
 | `META_UPSTREAM` | `tls://8.8.8.8:853` | 覆盖 Meta 多区 ECS 探测上游端点（支持 `https://`、`tls://`、`dot://`、`tcp://`）；显式配置时禁用默认回退 HTTP 主力 |
 | `DISABLE_GROUPS` | *空（全部启用）* | 逗号/空白分隔的禁用策略组列表（大小写不敏感，未知项静默忽略），提供 7 个正交策略组 + 全量开关：6 个渠道组（`cf`/`cloudflare`、`cft`/`cloudfront`、`vrc`/`vercel`、`fastly`、`meta`、`google`）、1 个强指抢救组（`forced`/`forced-ech`，一键关闭整张第三方强指抢救表但保留原生 `CF_CIDRS`/`VRC_CIDRS` 与官方 `VERCEL_DOMAINS`）和 `all`/`*`。命中已禁用规则直接单次 Stage-1 原样透传，不做二次改写或多余回退 `A` 探测 |
 | `ECS_OVERRIDE` | *空（使用 `CF-Connecting-IP`）* | ECS 隐私脱敏开关：`off`/`none`/`false`/`0` 完全省略 ECS；`auto`/`isp` 不读取真实 `CF-Connecting-IP`（含 IPv6），仅据 `request.cf`（`CN` + `asn`/`asOrganization` + `regionCode`）合成对应省市电信/联通/移动/教育网官方公网 Local DNS `/24` 替身（非 CN 或未识别省略 ECS）；显式公网 IPv4 或 CIDR（如 `221.12.1.0/24`）钳制至不大于 `/24` 网段基址；任何非空非法、私网、CGNAT、环回、文档保留或 IPv6 值均 **fail-closed** 视为 `off` |
+| `CN302` | `true` | 国内域名零子请求 HTTP `302` 重定向开关（布尔值，支持 `true`/`1`/`on`/`yes`/`enable`/`enabled` 与 `false`/`0`/`off`/`no`/`none`/`disable`/`disabled`）。开启时对 `CN` 访客命中国内域名列表（`Loyalsoldier/domain-list-custom` `cn.txt` + 中国顶级域）且非 `CF_PASSTHROUGH_DOMAINS`、非 `SPECIAL_DOMAINS`（即使 `DISABLE_GROUPS=all`）、`wire.byteLength <= 512` 的查询直接返回 `302 Location: https://223.5.5.5/dns-query?dns=<base64url>`（`Cache-Control: private, no-store`，空 body），由客户端直连阿里公共 DoH；若客户端（如 Firefox TRR 或部分严格本地 DoH 代理）不支持跨源 `302`，可设 `CN302=false` 关闭 |
 
 ### 自定义主备上游、优选域名与默认参数
 
@@ -377,8 +385,8 @@ export const DEFAULT_CONFIG: WorkerConfig = {
 | 常见二开场景 | 对应文件 / 目录 | 说明 |
 | --- | --- | --- |
 | 改上游、超时、优选域名、Fastly POP 槽位与功能开关 | [`src/config.ts`](./src/config.ts) | 集中维护 `UPSTREAMS`、`DEFAULT_CONFIG`、`PREFERRED_DOMAINS`（含 `fastly: 'worker.fastly.182682.xyz'`）、`DEFAULT_FASTLY_POP_BASES`、`FASTLY_POP_CIDRS`、`parseDisabledGroups`、`applyEnvConfig` |
-| 增删手写域名、强指抢救或单改/新增服务商优化渠道（不会被 `npm run sync-data` 覆盖） | [`src/rules/`](./src/rules) | 垂直内聚 `index.ts`、`types.ts`、`preferred.ts`、`forced-ech.ts`、`meta.ts`、`google.ts`、`fastly.ts`、`local-reserved.ts` |
-| 自动同步的网段与 Google 代理数据（勿直接手改） | [`src/data/`](./src/data) | 仅放 `scripts/sync-data.mjs` 离线生成文件：`cidrs.ts`、`google-proxy.ts` |
+| 增删手写域名、强指抢救或单改/新增服务商优化渠道（不会被 `npm run sync-data` 覆盖） | [`src/rules/`](./src/rules) | 垂直内聚 `index.ts`、`types.ts`、`preferred.ts`、`passthrough.ts`、`cn-redirect.ts`、`forced-ech.ts`、`meta.ts`、`google.ts`、`fastly.ts`、`local-reserved.ts` |
+| 自动同步的网段、Google 代理与国内域名数据（勿直接手改） | [`src/data/`](./src/data) | 仅放 `scripts/sync-data.mjs` 离线生成文件：`cidrs.ts`、`google-proxy.ts`、`cn-domains.ts` |
 | 调整分类、特殊域名匹配或 CN 四步管线编排 | [`src/pipeline/`](./src/pipeline) | `index.ts`、`matcher.ts`、`classify.ts` |
 | 调整 EDNS、ECH 获取或 DNS 线格式改写 | [`src/dns/`](./src/dns) | `edns.ts`、`ech.ts`、`rewrite.ts` |
 | 调整出站传输、并发限流与主备宽限竞速 | [`src/upstream/`](./src/upstream) | `index.ts`、`race.ts`、`doh-transport.ts`、`socket-transport.ts` |
@@ -392,7 +400,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
 
 **二开局部快速测试：**
 
-`test/` 已按领域拆分为 `test/config.test.mjs` 与 **8 个**端到端测试文件 `test/worker-{entrance,env-config,transport,ech,cdn,meta,google,fastly}.test.mjs`，迭代单一渠道时可直接单跑对应文件：
+`test/` 已按领域拆分为 `test/config.test.mjs` 与 **9 个**端到端测试文件 `test/worker-{entrance,env-config,cn302,transport,ech,cdn,meta,google,fastly}.test.mjs`，迭代单一渠道时可直接单跑对应文件：
 
 ```bash
 # 仅跑单个渠道或配置开关的端到端测试
@@ -409,7 +417,7 @@ npm test
 
 ### 离线更新网段与代理规则数据
 
-当需要同步最新的 Loyalsoldier GeoIP 网段（Cloudflare / CloudFront / Meta）或 Cealing-Host Google 规则时，可手动运行同步脚本并提交更新后的 [`src/data/`](./src/data)：
+当需要同步最新的 Loyalsoldier GeoIP 网段（Cloudflare / CloudFront / Meta / CN）、Cealing-Host Google 规则或 `Loyalsoldier/domain-list-custom` 国内域名列表（`release/cn.txt` + `.cn`/`.中国`/`.中國`/`.政务`/`.网络`/`.公司`）时，可手动运行同步脚本并提交更新后的 [`src/data/`](./src/data)：
 
 ```bash
 # 直接联网同步并重编译区间常量
