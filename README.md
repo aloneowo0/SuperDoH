@@ -5,14 +5,14 @@
 
   *运行于 Cloudflare Workers 的隐蔽静态伪装、主备竞速与 ECH 优先 DoH 代理服务*
 
-  [![Version](https://img.shields.io/badge/Version-0.2.0-10B981?style=flat-square)](#020-更新要点)
+  [![Version](https://img.shields.io/badge/Version-0.2.1-10B981?style=flat-square)](#021-更新要点)
   [![Runtime](https://img.shields.io/badge/Cloudflare_Workers-workerd-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
   [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
   [![WASM Core](https://img.shields.io/badge/Rust_WASM-domain_0.13-000000?style=flat-square&logo=rust&logoColor=white)](./packages/dns)
   [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-3C873A?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
   [![License](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](./LICENSE)
 
-  [概览](#概览) • [0.2.0 更新要点](#020-更新要点) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
+  [概览](#概览) • [0.2.1 更新要点](#021-更新要点) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
 </div>
 
 **SuperDoH** 是一个专为 Cloudflare Workers（原生 `workerd` 运行时，零 `nodejs_compat` 依赖）设计的抗审查、ECH 优先纯二进制 DNS-over-HTTPS（RFC 8484）服务与跨运行时协议工作区。它通过静态站点边缘伪装、可隐藏且 Fail-Closed 的二进制入口、主备上游 10 ms 宽限竞速、`CN` 四步智能分流与严格 CF/Meta/Vercel ECH 注入、统一 `{ v4, v6 }` 三记录同步替换及全栈抗指纹封装，在无需 KV、D1 或 Cron 触发器的前提下提供高隐蔽性、低延迟的边缘解析体验。
@@ -33,24 +33,14 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 | [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需离线同步 Loyalsoldier GeoIP 网段、Fastly/Vercel 官方网段与 Cealing-Host Google 规则并预编译为紧凑区间常量的 CLI 工具 |
 | [`CONTEXT.md`](./CONTEXT.md) / [`docs/`](./docs) | 统一领域词汇表、架构决策记录（[`docs/adr/`](./docs/adr)）与 [DoH RFC 合规参考手册](./docs/research-doh-rfc-compliance.md) |
 
-## 0.2.0 更新要点
+## 0.2.1 更新要点
 
-相比 `v0.1.0` 单体 JS Worker，**`0.2.0` 是一次从底层协议栈到边缘调度管线的完整架构重写**：
+相比 `v0.2.0`，**`0.2.1` 聚焦代码模块化与个性化配置、Fastly/Vercel 动态优选与 ECH 扩展、Meta DoT 管线化路由及 WASM 零 JSON 协议栈升级**：
 
-- **TypeScript + Rust/WASM Monorepo 架构重写（零 `nodejs_compat`）**：
-  - 从 `0.1.0` 单体 JS Worker（`_worker.js` + `superdoh.config.js` + 构建生成配置）重构为严格类型化的 TypeScript 工作区，运行于纯 Web 标准 `workerd` 运行时（启用 `no_nodejs_compat` / `no_nodejs_compat_v2`）。
-  - 拆分为两个独立跨运行时子包：[`@superdoh/dns`](./packages/dns)（`0.2.0`，基于 Rust `domain 0.13.1` 编译 WASM 的 Sans-I/O DNS 线格式解析、DNSSEC 安全编辑、SVCB/HTTPS/ECH SvcParam 处理及 RFC 8484 DoH / RFC 1035 TCP 分帧器）与 [`@superdoh/ech-probe`](./packages/ech-probe)（轻量纯 WebCrypto 零 PKI TLS 1.3 ECH `retry_configs` 握手探测器，含可选 `./verified` X.509 证书链校验入口）。
-- **静态伪装入口、运行时开关与上游传输层升级**：
-  - 以 Workers Static Assets（`public/`）边缘静态站点伪装取代 `0.1.0` 内置向导页与 `PROXY` 反代，移除 `application/dns-json`、`/health` 与配置向导暴露面；`ENTRANCE` 未配置或留空时默认 `/dns-query`，配置私有 `ENTRANCE` 后立即隐藏 `/dns-query`，非空非法值全站 fail-closed 返回与随机缺失路径字节级一致的静态 `404.html`。新增 `DISABLE_GROUPS` 环境变量，支持按 7 个正交策略组（6 个渠道组 + `forced` 强指抢救组）或 `all`/`*` 动态关闭 `CN` 优化。
-  - 将 `0.1.0` 多上游并发 DoH 竞速重构为主备上游 **10 ms 宽限竞速**（`src/upstream/`），在标准 DoH（`https://`）外新增原生 **TCP（`tcp://`，RFC 1035）** 与 **DoT（`tls://` / `dot://`，TLS 853）** 传输及 RFC 7766 单连接管线化批处理支持；新增 RFC 8467 `468B` 双层响应填充（EDNS Option 12 / `X-Padding`）、RFC 7871 `/24` & `/56` ECS 隐私截断（尊重 `/0` 退出）、RFC 6890 Bogon 保留地址过滤与本地保留域/私网 `PTR` 0 ms `NXDOMAIN` 拦截；响应头零追踪/计时/CORS 暴露，内部日志收敛为单条结构化 JSON 汇总事件（`{ region, stage, group, upstream, rcode, ms }`）。
-- **CN 四步智能流水线与两级 SWR 缓存**：
-  - 引入 Isolate 内存单飞 `inFlight` 去重 + L1 `QuickLRU`（`quick-lru`，512 项）+ L2 Cloudflare `caches.default`（JSON DTO 持久化与 `ctx.waitUntil` `stale-while-revalidate` 后台刷新）两级边缘缓存。
-  - 确立清晰的 `CN` 四步分流流水线：特殊域名短路 / Stage-1 CIDR 与 `HTTPS(65)` `publicName` 直判分类 → CF / Meta / Vercel 严格抗降级 ECH 注入（缺失默认返回 `SERVFAIL(2)`，冷启动 `A`/`AAAA` 共享 `syncColdEch` 单飞 Promise）→ 统一 `{ v4, v6 }` 三记录（`A`/`AAAA`/`HTTPS`）同步改写与 `mandatory` 修剪 → 兜底原样透传。
-- **各平台解锁与优选能力升级（对比 `0.1.0`）**：
-  - **Cloudflare / 强指抢救组 (`forced`) / Vercel (`vrc`)**：在动态获取 CF ECH 基础上，默认注入 `['h3', 'h2']` ALPN（保留上游 `ServiceMode` `HTTPS(65)` 非空 `alpn` 及非 Google 域名的纯 IPv4 hints 自动 `v4Only`）；将 `0.1.0` 单一 `remap` 列表重构为 `src/rules/forced-ech.ts` 独立强指抢救表（`forced` 策略组，`WeakMap` `O(1)` 标签匹配器）——`x.com` / `pixiv.net` 等走 `icook.tw`（继承 `['h3', 'h2']`），`twimg.com` / `t.co` / `twitter.com` 走 `cloudflare.182682.xyz` 并固定 `['h2']`，另含 **114** 条 `FORCED_CF_DOMAINS`（**5** 条后缀安全根域 + **109** 条 `=exact` 精确主机）及 **2** 条 `FORCED_VRC_DOMAINS`（`ddex.io`、`=kards.com`）；官方 `VERCEL_DOMAINS`（`vercel.app`、`vercel.com`、`vercel-dns.com`）与 `VRC_CIDRS` 网段走动态 TLS 1.3 `vercel-ech.com` ECH 探测并锁定 `['h2']`。
-  - **Meta（Instagram / Facebook / Threads / WhatsApp）**：彻底取代 `0.1.0` 的硬编码静态 `META_ECH_B64` 与静态 IP 映射（`meta-route.js`）——改为实时解析 `www.meta.com` 并经 TLS 1.3 握手动态提取严格匹配 `ech-public.atmeta.com` 的 ECH（`1h` 新鲜 / `12h` 陈旧，缺失严格 `SERVFAIL` 抗降级）；`META_DOMAINS` 扩展至 **26** 个域名（`v4Only: true`），默认上游 `UPSTREAMS.meta` 走 `tls://8.8.8.8:853` 单连接 RFC 7766 DoT 管线化 1 次写出批处理（socket 全失败自动回退 HTTP 主力上游，显式 `META_UPSTREAM` 或自定义 `PRIMARY_UPSTREAM` 时严格尊重不绕过）；`META_ECS_GROUPS` 顺序为 **`jp-iij` → `kr-kt` → `hk-hkt` → `us-sjc`**（默认 `v4Only: true` 下 4 路 `/24` ECS），并按 **Role 1–4 四类健康角色承载** + `*.fna.fbcdn.net` 运营商边缘缓存豁免（`planMetaResolution`）执行收敛。
-  - **Fastly 动态三网 `/22` POP 提取与 10-bit 证书槽位合成（`src/rules/fastly.ts`）**：通过 `worker.fastly.182682.xyz` 携带国内客户端 `/24` ECS 动态提取三网优选 `/22` POP 前缀，经官方 `/22` 容量白名单 `FASTLY_POP_CIDRS` 防劫持与防碎片校验后，叠加目标域名 `(s = c & 3, y = d)` 10-bit 证书槽位合成响应（`3m–30m` 新鲜 / `4h` SWR 缓存），异常、污染或置空时无缝回退静态 `167.82.{0,48,80}` 基址。
-  - **Google / YouTube 四模式精细分流与原生 IPv6 H3 视频直连**：从 `0.1.0` 单一 IPv4 Cealing-Host 规则升级为 `CN_CIDRS` 国内 GGC/直连边缘优先透传 + 海外四模式精细分流：`YOUTUBE_GGC_DOMAINS`（**2** 域，无 ECS 原生 IPv6 + `h3,h2` 视频直连）、`YOUTUBE_HYBRID_DOMAINS`（**17** 域，双栈 IPv6 `h3` + `8.137.102.117` / `47.102.115.14` IPv4 主备中继兜底）、`GOOGLE_RELAY_DOMAINS`（**86** 条，`v4Only` 主备中继 `8.137.102.117` / `47.102.115.14`）与 `GOOGLE_DIRECT_DOMAINS`（**37** 域，`google.spacetime.cc.cd` 双栈直连代理）。
+- **模块化重构与运行时个性化配置**：`src/` 按职责拆分为 `rules/`（手写规则与策略统一目录）、`data/`（`sync-data` 生成数据）、`pipeline/`、`dns/`、`upstream/`、`infra/`，引入 `p-limit` 与 `quick-lru`，并将单文件 E2E 测试拆分为 8 个独立场景套件；`ENTRANCE` 未配置或留空时默认挂载 `/dns-query`（自定义合法路径后隐藏 `/dns-query`，非空非法值全站 fail-closed 返回 `404.html`）；新增 `DISABLE_GROUPS` 支持按 7 个正交策略组（`cf`、`cft`、`vrc`、`fastly`、`meta`、`google`、`forced`）或 `all`/`*` 动态关闭优化；`wrangler.jsonc` 移除默认 `vars` 并启用 `"keep_vars": true`，防止自动部署覆盖控制台变量。
+- **Fastly 三网动态 `/22` POP 提取与 10-bit 证书槽位合成**：新增 `FASTLY_CIDRS` 归类与 `src/rules/fastly.ts`，携带国内客户端 `/24` ECS 动态查询 `worker.fastly.182682.xyz` 提取三网优选 `/22` POP 前缀，经官方 `/22` 容量白名单 `FASTLY_POP_CIDRS` 校验后叠加目标域名 `(s = c & 3, y = d)` 10-bit 证书槽位合成响应（`3m–30m` 新鲜 / `4h` SWR 缓存，异常无缝回退静态 `167.82.{0,48,80}` 基址）。
+- **Vercel 动态 ECH 解锁、`forced` 强指抢救组独立与冷启动 `HTTPS(65)` 直判**：新增 `vrc` 组 `vercel-ech.com` 动态 TLS 1.3 ECH 探测（锁定 `['h2']`）与官方 `VERCEL_DOMAINS` 解锁；将 `X`、`Pixiv` 及 116 条强指抢救域名独立为 `src/rules/forced-ech.ts`（`forced` 策略组，`WeakMap` `O(1)` 标签匹配器），移除失效的 Reddit 旧 CF 规则；冷启动 `HTTPS(65)` 无 IP hints 时直接从上游应答自带的 ECH `publicName` 零额外 `A` 查询完成分类。
+- **Meta DoT 单连接管线化与角色承载路由、Google 双中继及 `@superdoh/dns` 零 JSON 升级**：Meta 默认经 `tls://8.8.8.8:853` 单连接 RFC 7766 DoT 管线化批处理按 `jp-iij -> kr-kt -> hk-hkt -> us-sjc` 查询并按 Role 1–4 健康角色承载收敛；Google 中继与 YouTube Hybrid 新增 `8.137.102.117` 主力 IPv4 中继（`47.102.115.14` 兜底）；`@superdoh/dns` 升级为零 JSON 序列化的 `WasmPacket` 句柄架构。
 
 ## 核心特性
 
