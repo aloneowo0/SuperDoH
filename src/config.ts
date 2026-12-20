@@ -14,7 +14,11 @@ import {
   YOUTUBE_HYBRID_DOMAINS,
 } from './data/google-proxy.js';
 import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './dns/edns.js';
-import { DEFAULT_FASTLY_POP_BASES } from './rules/fastly.js';
+import {
+  DEFAULT_FASTLY_POP_BASES,
+  DEFAULT_FASTLY_PREFERRED_DOMAIN,
+  FASTLY_POP_CIDRS,
+} from './rules/fastly.js';
 import {
   FORCED_CF_DOMAINS,
   FORCED_CF_EXACT_DOMAINS,
@@ -51,8 +55,10 @@ export {
   ALL_OPTIMIZABLE_GROUPS,
   BLOCKED_CIDRS,
   DEFAULT_FASTLY_POP_BASES,
+  DEFAULT_FASTLY_PREFERRED_DOMAIN,
   ECS_PREFIX4,
   ECS_PREFIX6,
+  FASTLY_POP_CIDRS,
   FORCED_CF_DOMAINS,
   FORCED_CF_EXACT_DOMAINS,
   FORCED_CF_SUFFIX_DOMAINS,
@@ -119,6 +125,7 @@ export const PREFERRED_DOMAINS: PreferredDomainsConfig = {
   cf: 'cloudflare.182682.xyz',
   cft: 'worker.cloudfront.182682.xyz',
   vrc: 'worker.vercel.182682.xyz',
+  fastly: DEFAULT_FASTLY_PREFERRED_DOMAIN,
 };
 
 export const DEFAULT_CONFIG: WorkerConfig = {

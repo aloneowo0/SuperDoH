@@ -497,7 +497,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
 });
 
 describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants', () => {
-  it('CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, FASTLY_CIDRS, CN_CIDRS, and BLOCKED_CIDRS satisfy sorted disjoint interval invariants', async () => {
+  it('CF_CIDRS, CFT_CIDRS, META_CIDRS, VRC_CIDRS, FASTLY_CIDRS, FASTLY_POP_CIDRS, CN_CIDRS, and BLOCKED_CIDRS satisfy sorted disjoint interval invariants', async () => {
     const cidrsMod = await bundleAndImportTs('src/data/cidrs.ts');
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
     const cidrUtil = await bundleAndImportTs('src/infra/cidr.ts');
@@ -509,6 +509,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
       ['META_CIDRS', cidrsMod.META_CIDRS],
       ['VRC_CIDRS', cidrsMod.VRC_CIDRS],
       ['FASTLY_CIDRS', cidrsMod.FASTLY_CIDRS],
+      ['FASTLY_POP_CIDRS', configMod.FASTLY_POP_CIDRS],
       ['CN_CIDRS', cidrsMod.CN_CIDRS],
       ['BLOCKED_CIDRS', configMod.BLOCKED_CIDRS],
     ]) {
@@ -528,6 +529,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
       cidrsMod.META_CIDRS,
       cidrsMod.VRC_CIDRS,
       cidrsMod.FASTLY_CIDRS,
+      configMod.FASTLY_POP_CIDRS,
       cidrsMod.CN_CIDRS,
       configMod.BLOCKED_CIDRS,
     ]) {
@@ -559,6 +561,33 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
     assert.equal(matchIp('185.199.108.153', cidrsMod.FASTLY_CIDRS), false);
     assert.equal(matchIp('167.82.0.223', cidrsMod.FASTLY_CIDRS), false);
     assert.equal(matchIp('8.8.8.8', cidrsMod.FASTLY_CIDRS), false);
+
+    for (const validPopIp of [
+      '167.82.123.52',
+      '167.82.130.1',
+      '167.82.165.1',
+      '199.232.243.52',
+      '151.101.199.52',
+      '140.248.128.1',
+    ]) {
+      assert.equal(
+        matchIp(validPopIp, configMod.FASTLY_POP_CIDRS),
+        true,
+        `${validPopIp} must match FASTLY_POP_CIDRS`,
+      );
+    }
+    for (const invalidPopIp of [
+      '103.244.50.1',
+      '167.82.200.1',
+      '185.199.108.153',
+      '8.8.8.8',
+    ]) {
+      assert.equal(
+        matchIp(invalidPopIp, configMod.FASTLY_POP_CIDRS),
+        false,
+        `${invalidPopIp} must not match FASTLY_POP_CIDRS`,
+      );
+    }
 
     for (const domesticIp of [
       '180.163.150.34',
@@ -636,6 +665,48 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
       ),
       ['167.82.49.91'],
     );
+
+    assert.equal(optMod.DEFAULT_FASTLY_PREFERRED_DOMAIN, 'worker.fastly.182682.xyz');
+
+    const extracted = optMod.extractFastlyPopPrefixes(
+      [
+        [199, 232, 243, 52],
+        [167, 82, 123, 52],
+        [167, 82, 121, 9], // same /22 as 167.82.123.52 -> deduplicated
+        [151, 101, 199, 52],
+        [8, 8, 8, 8], // non-Fastly
+        [103, 244, 50, 52], // fragmented /24
+        [167, 82, 200, 1], // non-Fastly gap inside 167.82/16
+        [127, 0, 0, 1], // blocked
+        [1, 2, 3], // invalid length
+      ],
+      compileTestCidrs(['127.0.0.0/8', '151.101.196.0/22']),
+    );
+    assert.deepEqual(extracted, [
+      (199 << 16) | (232 << 8) | 240,
+      (167 << 16) | (82 << 8) | 120,
+    ]);
+
+    const translated = optMod.translateFastlyPopPrefixes(
+      [[151, 101, 64, 223], [151, 101, 194, 137], [203, 0, 113, 7], [127, 0, 0, 2]],
+      [
+        -4,
+        (199 << 16) | (232 << 8) | 241, // unaligned (p & 3 !== 0)
+        0x1000000, // > 0xfffffc
+        1.5,
+        (199 << 16) | (232 << 8) | 240,
+        (167 << 16) | (82 << 8) | 120,
+        (151 << 16) | (101 << 8) | 196, // blocked below
+      ],
+      compileTestCidrs(['127.0.0.0/8', '151.101.196.0/22']),
+    );
+    assert.deepEqual(fmt(translated), [
+      '199.232.240.223',
+      '167.82.120.223',
+      '199.232.242.137',
+      '167.82.122.137',
+      '203.0.113.7',
+    ]);
   });
 
   it('DEFAULT_CONFIG, specialDomains, metaEcsGroups, preferredDomains, and GOOGLE_PROXY_RULES are statically valid', async () => {
@@ -883,7 +954,9 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
       cf: 'cloudflare.182682.xyz',
       cft: 'worker.cloudfront.182682.xyz',
       vrc: 'worker.vercel.182682.xyz',
+      fastly: 'worker.fastly.182682.xyz',
     });
+    assert.equal(configMod.DEFAULT_FASTLY_PREFERRED_DOMAIN, 'worker.fastly.182682.xyz');
     assert.deepEqual(configMod.DEFAULT_FASTLY_POP_BASES, [0, 48, 80]);
     assert.deepEqual(cfg.fastlyPopBases, [0, 48, 80]);
 

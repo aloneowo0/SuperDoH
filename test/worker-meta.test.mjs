@@ -251,6 +251,10 @@ describe('worker-meta: Meta Multi-Region ECS, Sliding-Window Limit, Role Carrier
       let completedCount = 0;
       let inFlight = 0;
       let maxInFlight = 0;
+      let releaseFirstTask;
+      const firstTaskGate = new Promise((resolve) => {
+        releaseFirstTask = resolve;
+      });
       ctrl.setOutbound(async (req) => {
         const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         const q = qMsg.questions[0];
@@ -269,9 +273,13 @@ describe('worker-meta: Meta Multi-Region ECS, Sliding-Window Limit, Role Carrier
               ecsAddr === '203.12.160.0'
             ) {
               completedAtQueuedTaskStart.push(completedCount);
+              releaseFirstTask();
             }
-            const delayMs = ecsAddr === '210.130.1.0' ? 60 : 10;
-            await sleep(delayMs);
+            if (ecsAddr === '210.130.1.0') {
+              await Promise.race([firstTaskGate, sleep(500)]);
+            } else {
+              await sleep(5);
+            }
             seenTasks.push(`${ecsAddr}:${q.rtype}`);
             const lastOctet = Number(ecsAddr.split('.')[0]) || 1;
             return dnsWireResponse(
