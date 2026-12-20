@@ -24,7 +24,7 @@ import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './dns/edns.js';
 import {
   DEFAULT_CN_REDIRECT_URL,
   isCnRedirectDomain,
-  parseCn302,
+  parseDns302,
 } from './rules/cn-redirect.js';
 import {
   DEFAULT_FASTLY_POP_BASES,
@@ -93,7 +93,7 @@ export {
   X_DOMAINS,
   isCnRedirectDomain,
   isPassthroughDomain,
-  parseCn302,
+  parseDns302,
   parseEcsOverride,
   resolveEffectiveClientIp,
   resolveMetaUpstream,
@@ -168,7 +168,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
   metaEcsGroups: META_ECS_GROUPS,
   fastlyPopBases: DEFAULT_FASTLY_POP_BASES,
   preferredDomains: PREFERRED_DOMAINS,
-  cn302: true,
+  dns302: true,
   cnRedirectUrl: DEFAULT_CN_REDIRECT_URL,
 };
 
@@ -232,7 +232,7 @@ function isSameEcsOverride(
 }
 
 /**
- * Apply runtime `PRIMARY_UPSTREAM`, `META_UPSTREAM`, `DISABLE_GROUPS`, `ECS_OVERRIDE`, and `CN302`
+ * Apply runtime `PRIMARY_UPSTREAM`, `META_UPSTREAM`, `DISABLE_GROUPS`, `ECS_OVERRIDE`, and `DNS302`
  * environment overrides onto `WorkerConfig`, memoized per isolate and base config object.
  */
 export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
@@ -240,18 +240,18 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
   const rawMeta = env?.META_UPSTREAM ?? '';
   const rawDisabled = env?.DISABLE_GROUPS ?? '';
   const rawEcsOverride = env?.ECS_OVERRIDE ?? '';
-  const rawCn302 = String(env?.CN302 ?? '');
+  const rawDns302 = String(env?.DNS302 ?? '');
   if (
     rawPrimary === '' &&
     rawMeta === '' &&
     rawDisabled === '' &&
     rawEcsOverride === '' &&
-    rawCn302 === ''
+    rawDns302 === ''
   ) {
     return config;
   }
 
-  const cacheKey = `${rawPrimary}\0${rawMeta}\0${rawDisabled}\0${rawEcsOverride}\0${rawCn302}`;
+  const cacheKey = `${rawPrimary}\0${rawMeta}\0${rawDisabled}\0${rawEcsOverride}\0${rawDns302}`;
   let inner = envConfigCache.get(config);
   if (inner !== undefined) {
     const cached = inner.get(cacheKey);
@@ -264,7 +264,7 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
   const metaUrl = parseEnvUpstreamUrl(env?.META_UPSTREAM);
   const envDisabled = parseDisabledGroups(env?.DISABLE_GROUPS);
   const envEcsOverride = parseEcsOverride(env?.ECS_OVERRIDE);
-  const envCn302 = parseCn302(env?.CN302);
+  const envDns302 = parseDns302(env?.DNS302);
 
   let nextDisabled = config.disabledGroups;
   let disabledChanged = false;
@@ -288,14 +288,14 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
 
   const ecsOverrideChanged =
     envEcsOverride !== undefined && !isSameEcsOverride(config.ecsOverride, envEcsOverride);
-  const cn302Changed = envCn302 !== undefined && envCn302 !== config.cn302;
+  const dns302Changed = envDns302 !== undefined && envDns302 !== config.dns302;
 
   const result: WorkerConfig =
     primaryUrl === null &&
     metaUrl === null &&
     !disabledChanged &&
     !ecsOverrideChanged &&
-    !cn302Changed
+    !dns302Changed
       ? config
       : {
           ...config,
@@ -312,7 +312,7 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
             : {}),
           ...(disabledChanged ? { disabledGroups: nextDisabled } : {}),
           ...(ecsOverrideChanged ? { ecsOverride: envEcsOverride } : {}),
-          ...(cn302Changed ? { cn302: envCn302 } : {}),
+          ...(dns302Changed ? { dns302: envDns302 } : {}),
         };
 
   if (inner === undefined) {

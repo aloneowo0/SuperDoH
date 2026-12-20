@@ -1,5 +1,5 @@
 /**
- * Domestic CN domain matcher and `CN302` environment flag parser for
+ * Domestic CN domain matcher and `DNS302` environment flag parser for
  * zero-subrequest HTTP 302 redirection to Alibaba Public DoH (`223.5.5.5`).
  */
 
@@ -78,10 +78,10 @@ export function isCnRedirectDomain(rawQname: string): boolean {
 }
 
 /**
- * Parse runtime `CN302` boolean toggle. Returns `undefined` when unset, empty,
- * or unrecognized so callers fall back to `DEFAULT_CONFIG.cn302`.
+ * Parse runtime `DNS302` boolean toggle. Returns `undefined` when unset, empty,
+ * or unrecognized so callers fall back to `DEFAULT_CONFIG.dns302`.
  */
-export function parseCn302(raw: string | boolean | undefined): boolean | undefined {
+export function parseDns302(raw: string | boolean | undefined): boolean | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw === 'boolean') return raw;
   if (typeof raw !== 'string') return undefined;

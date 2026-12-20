@@ -1637,7 +1637,7 @@ describe('CF_PASSTHROUGH_DOMAINS, parseEcsOverride, CN_CARRIER_ECS_TABLE & ECS_O
   });
 });
 
-describe('CN302 domestic domain list, isCnRedirectDomain, parseCn302 & applyEnvConfig', () => {
+describe('DNS302 domestic domain list, isCnRedirectDomain, parseDns302 & applyEnvConfig', () => {
   it('committed src/data/cn-domains.ts is populated, clean, and has zero conflict with SPECIAL_DOMAINS or CF_PASSTHROUGH_DOMAINS', async () => {
     const cnData = await bundleAndImportTs('src/data/cn-domains.ts');
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
@@ -1660,7 +1660,7 @@ describe('CN302 domestic domain list, isCnRedirectDomain, parseCn302 & applyEnvC
       'test.xn--fiqs8s',
       'WWW.BAIDU.COM.',
     ]) {
-      assert.equal(isCnRedirectDomain(dom), true, `Expected CN302 match for ${dom}`);
+      assert.equal(isCnRedirectDomain(dom), true, `Expected DNS302 match for ${dom}`);
     }
 
     for (const dom of [
@@ -1679,7 +1679,7 @@ describe('CN302 domestic domain list, isCnRedirectDomain, parseCn302 & applyEnvC
       'argotunnel.com',
       'lenovo.com.cdn.cloudflare.net',
     ]) {
-      assert.equal(isCnRedirectDomain(dom), false, `Expected NO CN302 match for ${dom}`);
+      assert.equal(isCnRedirectDomain(dom), false, `Expected NO DNS302 match for ${dom}`);
     }
 
     const specialList = DEFAULT_CONFIG.specialDomains.flatMap((r) => r.domains);
@@ -1694,43 +1694,43 @@ describe('CN302 domestic domain list, isCnRedirectDomain, parseCn302 & applyEnvC
     }
   });
 
-  it('parseCn302 and applyEnvConfig handle CN302 defaults, string/boolean toggles, unknowns, and memoization', async () => {
+  it('parseDns302 and applyEnvConfig handle DNS302 defaults, string/boolean toggles, unknowns, and memoization', async () => {
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
-    const { DEFAULT_CONFIG, DEFAULT_CN_REDIRECT_URL, applyEnvConfig, parseCn302 } = configMod;
+    const { DEFAULT_CONFIG, DEFAULT_CN_REDIRECT_URL, applyEnvConfig, parseDns302 } = configMod;
 
-    assert.equal(DEFAULT_CONFIG.cn302, true);
+    assert.equal(DEFAULT_CONFIG.dns302, true);
     assert.equal(DEFAULT_CONFIG.cnRedirectUrl, DEFAULT_CN_REDIRECT_URL);
     assert.equal(DEFAULT_CN_REDIRECT_URL, 'https://223.5.5.5/dns-query');
 
-    assert.equal(parseCn302(undefined), undefined);
-    assert.equal(parseCn302(''), undefined);
-    assert.equal(parseCn302('   '), undefined);
-    assert.equal(parseCn302('maybe'), undefined);
-    assert.equal(parseCn302(true), true);
-    assert.equal(parseCn302(false), false);
+    assert.equal(parseDns302(undefined), undefined);
+    assert.equal(parseDns302(''), undefined);
+    assert.equal(parseDns302('   '), undefined);
+    assert.equal(parseDns302('maybe'), undefined);
+    assert.equal(parseDns302(true), true);
+    assert.equal(parseDns302(false), false);
     for (const t of ['true', 'TRUE', '1', 'on', 'yes', 'enable', 'enabled', ' true ']) {
-      assert.equal(parseCn302(t), true, `Expected true for ${JSON.stringify(t)}`);
+      assert.equal(parseDns302(t), true, `Expected true for ${JSON.stringify(t)}`);
     }
     for (const f of ['false', 'FALSE', '0', 'off', 'no', 'none', 'disable', 'disabled', ' off ']) {
-      assert.equal(parseCn302(f), false, `Expected false for ${JSON.stringify(f)}`);
+      assert.equal(parseDns302(f), false, `Expected false for ${JSON.stringify(f)}`);
     }
 
     assert.equal(applyEnvConfig(DEFAULT_CONFIG, {}), DEFAULT_CONFIG);
-    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { CN302: '   ' }), DEFAULT_CONFIG);
-    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { CN302: 'true' }), DEFAULT_CONFIG);
-    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { CN302: 'unknown' }), DEFAULT_CONFIG);
+    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DNS302: '   ' }), DEFAULT_CONFIG);
+    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'true' }), DEFAULT_CONFIG);
+    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'unknown' }), DEFAULT_CONFIG);
 
-    const off1 = applyEnvConfig(DEFAULT_CONFIG, { CN302: 'false' });
-    const off2 = applyEnvConfig(DEFAULT_CONFIG, { CN302: 'false' });
-    assert.equal(off1, off2, 'applyEnvConfig must memoize identical CN302 overrides');
-    assert.equal(off1.cn302, false);
+    const off1 = applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'false' });
+    const off2 = applyEnvConfig(DEFAULT_CONFIG, { DNS302: 'false' });
+    assert.equal(off1, off2, 'applyEnvConfig must memoize identical DNS302 overrides');
+    assert.equal(off1.dns302, false);
 
-    const boolOff = applyEnvConfig(DEFAULT_CONFIG, { CN302: false });
-    assert.equal(boolOff.cn302, false);
+    const boolOff = applyEnvConfig(DEFAULT_CONFIG, { DNS302: false });
+    assert.equal(boolOff.dns302, false);
 
-    const reEnabled = applyEnvConfig(off1, { CN302: 'on' });
-    assert.equal(reEnabled.cn302, true);
-    const reEnabledBool = applyEnvConfig(off1, { CN302: true });
-    assert.equal(reEnabledBool.cn302, true);
+    const reEnabled = applyEnvConfig(off1, { DNS302: 'on' });
+    assert.equal(reEnabled.dns302, true);
+    const reEnabledBool = applyEnvConfig(off1, { DNS302: true });
+    assert.equal(reEnabledBool.dns302, true);
   });
 });

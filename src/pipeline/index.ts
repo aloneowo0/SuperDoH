@@ -186,7 +186,7 @@ export async function resolveDohFlow(
   const rawSpecialHit = matchSpecialDomain(qname, config.specialDomains);
   if (
     rawSpecialHit === null &&
-    (config.cn302 ?? true) &&
+    (config.dns302 ?? true) &&
     clientReq.wire.byteLength <= 512 &&
     isCnRedirectDomain(qname)
   ) {

@@ -31,7 +31,7 @@ export const DEFAULT_CN_DOMAINS_URL =
   'https://raw.githubusercontent.com/Loyalsoldier/domain-list-custom/release/cn.txt';
 
 /**
- * Chinese ccTLD / IDN TLDs whose entire zone is treated as domestic CN for `CN302` redirection.
+ * Chinese ccTLD / IDN TLDs whose entire zone is treated as domestic CN for `DNS302` redirection.
  * Corresponds to: `.cn`, `.中国`, `.中國`, `.政务`, `.网络`, `.公司`.
  */
 export const CN_DIRECT_TLDS = Object.freeze([

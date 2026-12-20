@@ -33,7 +33,7 @@ function assertRedirect302(res, expectedWire, label) {
   assert.deepEqual(decoded, expectedWire, `${label}: decoded wire must match original query byte-for-byte`);
 }
 
-describe('worker-cn302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection', () => {
+describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection', () => {
   it('returns 302 to 223.5.5.5 for POST/GET/HEAD CN queries with 0 upstream calls and privacy-clean logs', async () => {
     await suite.withSpyMiniflare({}, async (mf, ctrl) => {
       let outboundCalls = 0;
@@ -68,7 +68,7 @@ describe('worker-cn302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection'
       assertRedirect302(headRes, getWire, 'HEAD www.baidu.com A');
       assert.equal((await headRes.arrayBuffer()).byteLength, 0);
 
-      assert.equal(outboundCalls, 0, 'CN302 redirect must trigger 0 upstream subrequests');
+      assert.equal(outboundCalls, 0, 'DNS302 redirect must trigger 0 upstream subrequests');
 
       const { logs } = await (await mf.dispatchFetch('https://superdoh.test/__spy_logs__')).json();
       assert.ok(logs.length >= 6, `Expected structured logs, got ${logs.length}`);
@@ -86,9 +86,9 @@ describe('worker-cn302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection'
     });
   });
 
-  it('disables redirection and forwards upstream when CN302 is false, 0, or off', async () => {
+  it('disables redirection and forwards upstream when DNS302 is false, 0, or off', async () => {
     for (const rawToggle of ['false', '0', 'off']) {
-      await suite.withSpyMiniflare({ extraBindings: { CN302: rawToggle } }, async (mf, ctrl) => {
+      await suite.withSpyMiniflare({ extraBindings: { DNS302: rawToggle } }, async (mf, ctrl) => {
         let outboundCalls = 0;
         ctrl.setOutbound(async (req) => {
           outboundCalls++;
@@ -101,7 +101,7 @@ describe('worker-cn302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection'
         const res = await postDohWire(mf, dns.query('www.baidu.com', 'A', { id: 0x6201 }), {
           cf: { country: 'CN' },
         });
-        assert.equal(res.status, 200, `Expected 200 for CN302=${rawToggle}`);
+        assert.equal(res.status, 200, `Expected 200 for DNS302=${rawToggle}`);
         assert.equal(res.headers.get('Content-Type'), doh.DNS_MEDIA_TYPE);
         assert.equal(
           dns.parse(new Uint8Array(await res.arrayBuffer())).answers[0].rdata.A.addr,

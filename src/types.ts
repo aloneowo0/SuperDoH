@@ -87,7 +87,7 @@ export interface WorkerConfig {
   readonly fastlyPopBases?: readonly number[] | undefined;
   readonly preferredDomains: PreferredDomainsConfig;
   readonly disabledGroups?: ReadonlySet<DisableableGroup> | undefined;
-  readonly cn302?: boolean | undefined;
+  readonly dns302?: boolean | undefined;
   readonly cnRedirectUrl?: string | undefined;
 }
 
@@ -98,7 +98,7 @@ export interface Env {
   readonly META_UPSTREAM?: string | undefined;
   readonly DISABLE_GROUPS?: string | undefined;
   readonly ECS_OVERRIDE?: string | undefined;
-  readonly CN302?: string | boolean | undefined;
+  readonly DNS302?: string | boolean | undefined;
   readonly __DNS_CONNECT__?: ConnectFn | undefined;
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }

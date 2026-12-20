@@ -477,12 +477,12 @@ describe('worker-google: Google Relay/Direct, YouTube Hybrid/GGC, CN_CIDRS & MX/
       assert.equal(nxGoogleMsg.rcode, 3);
       assert.equal(nxGoogleMsg.answers.length, 0);
 
-      // Google Tier 3: .cn domain (g.cn) redirects via CN302 when default-on; non-CN-listed go.dev passes through untouched
-      const gcn302Res = await postDohWire(mf, dns.query('g.cn', 'A', { id: 0x5116 }), {
+      // Google Tier 3: .cn domain (g.cn) redirects via DNS302 when default-on; non-CN-listed go.dev passes through untouched
+      const gdns302Res = await postDohWire(mf, dns.query('g.cn', 'A', { id: 0x5116 }), {
         cf: { country: 'CN' },
       });
-      assert.equal(gcn302Res.status, 302);
-      assert.match(gcn302Res.headers.get('Location') ?? '', /^https:\/\/223\.5\.5\.5\/dns-query\?dns=/);
+      assert.equal(gdns302Res.status, 302);
+      assert.match(gdns302Res.headers.get('Location') ?? '', /^https:\/\/223\.5\.5\.5\/dns-query\?dns=/);
       const goDevRes = await postDohWire(mf, dns.query('go.dev', 'A', { id: 0x5117 }), {
         cf: { country: 'CN' },
       });
@@ -507,8 +507,8 @@ describe('worker-google: Google Relay/Direct, YouTube Hybrid/GGC, CN_CIDRS & MX/
       assert.deepEqual(xTxtMsg.answers[0].rdata.Txt, ['v=spf1 -all']);
     });
 
-    // When CN302=false, g.cn passes through untouched without rewriting to Google proxy IPs
-    await suite.withSpyMiniflare({ extraBindings: { CN302: 'false' } }, async (mf, ctrl) => {
+    // When DNS302=false, g.cn passes through untouched without rewriting to Google proxy IPs
+    await suite.withSpyMiniflare({ extraBindings: { DNS302: 'false' } }, async (mf, ctrl) => {
       ctrl.setOutbound(async (req) => {
         const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
         if (qMsg.questions[0].name === 'g.cn' && qMsg.questions[0].rtype === dns.TYPES.A) {
