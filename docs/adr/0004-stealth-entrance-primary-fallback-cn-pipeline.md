@@ -2,6 +2,9 @@
 
 Status: accepted
 
+> [!NOTE]
+> 本文中关于 `ENTRANCE` 空值回退策略（未配置/空白时默认 `/dns-query`）及运行时策略组开关（`DISABLE_GROUPS`）的决策，已被 [ADR 0005](./0005-default-entrance-and-disabled-groups.md) 局部修订与扩展；此外，Meta、Google、Vercel (`vrc`) 与 Fastly 等渠道实现细节已随演进同步记录于 [`README.md`](../../README.md) 与 [`CONTEXT.md`](../../CONTEXT.md)。
+
 > 与 [ADR 0001](./0001-worker-architecture.md)、[ADR 0002](./0002-pure-api-declarative-profiles.md) 及 [ADR 0003](./0003-rfc-compliance-and-anti-fingerprinting.md) 的关系：延续零 `nodejs_compat`、单次有界读取零 `Response.clone()`、离线预编译 `CompiledCidrs`、动态 TLS 1.3 ECH 探测、`sanitizeDohResponseWire`、468B 双层填充与 `Cache-Control: private`，并**修订/替代**以下四项核心决策：
 > 1. **隐蔽静态入口取代公开接口面（修订 ADR 0002 §1、ADR 0003 §4–5）**：移除 `/dns-query` 默认回退、`/health`、`/<ENTRANCE>/health`、`application/dns-json` 与 CORS `OPTIONS`；改由 Cloudflare Workers Static Assets（`public/` + `ASSETS` 绑定）托管无脚本静态伪装站点，`ENTRANCE` 缺失或非法时全面 fail-closed 返回静态 `404.html`，`ENTRANCE` 仅放行严格 RFC 8484 二进制查询，所有探针均返回与随机缺失路径字节级一致的 `404.html`。
 > 2. **主备 10ms 宽限竞速与原始 `DO` 位透传（修订 ADR 0002 §2、ADR 0003 §1）**：以 `queryPrimaryFallback`（Google 主力 + Quad9 备用、`primaryGraceMs = 10ms`、主力失效 0 ms 切备用）替代 `60ms` ECS 保护窗双路调度；`prepareQuery` 改为保留客户端原始 `DO` 标志位（`dnssecOk: false`），不再强制置位 `DO=1`。
