@@ -790,4 +790,143 @@ describe('worker-cdn: Preferred Domains (cf/cft/vrc), Dual-Stack Preservation & 
       );
     });
   });
+
+  it('passes through Cloudflare tunnel/WARP infra domains untouched while optimizing *.cfargotunnel.com, and deterministically rotates multi-IP preferred pools', async () => {
+    await suite.withSpyMiniflare({}, async (mf, ctrl) => {
+      const poolV4 = ['104.18.33.1', '104.18.33.2', '104.18.33.3', '104.18.33.4'];
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+        }
+        if (q.name === 'cloudflare.182682.xyz') {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, poolV4, 300)));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+        }
+
+        // CF non-Web tunnel & WARP infra domains (return CF IPs to prove they are NOT rewritten!)
+        if (
+          q.name === 'argotunnel.com' ||
+          q.name === 'region1.v2.argotunnel.com' ||
+          q.name === 'cftunnel.com' ||
+          q.name === 'engage.cloudflareclient.com'
+        ) {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['198.41.192.7'], 123)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              ttl: 234,
+              alpn: ['h2'],
+              ipv4hint: ['198.41.192.7'],
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        // Regular CF sites and *.cfargotunnel.com CNAME targets MUST still be optimized
+        if (
+          q.name === 'site.cfargotunnel.com' ||
+          q.name.startsWith('rot-')
+        ) {
+          if (q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.1.1'], 120)));
+          }
+          if (q.rtype === dns.TYPES.HTTPS) {
+            const rec = makeServiceHttpsRecord(q.name, {
+              ttl: 120,
+              alpn: ['h3', 'h2'],
+              ipv4hint: ['104.16.1.1'],
+            });
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [rec]));
+          }
+        }
+
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      // 1. Passthrough infrastructure domains retain upstream CF IP & original TTL, zero ECH injection
+      for (const host of [
+        'argotunnel.com',
+        'region1.v2.argotunnel.com',
+        'cftunnel.com',
+        'engage.cloudflareclient.com',
+      ]) {
+        const aRes = await postDohWire(mf, dns.query(host, 'A', { id: 0x9401 }), {
+          cf: { country: 'CN' },
+        });
+        const aMsg = dns.parse(new Uint8Array(await aRes.arrayBuffer()));
+        assert.deepEqual(
+          aMsg.answers.map((a) => ({ addr: a.rdata.A.addr, ttl: a.ttl })),
+          [{ addr: '198.41.192.7', ttl: 123 }],
+          `${host} A must pass through untouched`,
+        );
+
+        const hRes = await postDohWire(mf, dns.query(host, 'HTTPS', { id: 0x9402 }), {
+          cf: { country: 'CN' },
+        });
+        const hWire = new Uint8Array(await hRes.arrayBuffer());
+        const hMsg = dns.parse(hWire);
+        const hSummary = ech.inspectHttps(hWire);
+        assert.equal(hMsg.answers[0].ttl, 234, `${host} HTTPS TTL must remain untouched`);
+        assert.deepEqual(hSummary.echConfigs, [], `${host} HTTPS must not inject ECH`);
+        assert.deepEqual(
+          hSummary.ipv4Hints.map((b) => Array.from(b).join('.')),
+          ['198.41.192.7'],
+        );
+      }
+
+      // 2. *.cfargotunnel.com is still optimized normally with preferred pool + CF ECH
+      const cfaRes = await postDohWire(mf, dns.query('site.cfargotunnel.com', 'HTTPS', { id: 0x9403 }), {
+        cf: { country: 'CN' },
+      });
+      const cfaSummary = ech.inspectHttps(new Uint8Array(await cfaRes.arrayBuffer()));
+      assert.deepEqual(cfaSummary.echConfigs, [CF_ECH_BASE64]);
+      const cfaHints = cfaSummary.ipv4Hints.map((b) => Array.from(b).join('.'));
+      assert.equal(cfaHints.length, poolV4.length);
+      assert.deepEqual(new Set(cfaHints), new Set(poolV4));
+
+      // 3. Multi-IP preferred pool rotation:
+      //    - Same domain concurrent A and HTTPS(65) receive identical IP ordering
+      const [rotA, rotH] = await Promise.all([
+        postDohWire(mf, dns.query('rot-alpha.example', 'A', { id: 0x9410 }), {
+          cf: { country: 'CN' },
+        }),
+        postDohWire(mf, dns.query('rot-alpha.example', 'HTTPS', { id: 0x9411 }), {
+          cf: { country: 'CN' },
+        }),
+      ]);
+      const alphaA0 = dns.parse(new Uint8Array(await rotA.arrayBuffer())).answers.map((a) => a.rdata.A.addr);
+      const alphaH0 = ech.inspectHttps(new Uint8Array(await rotH.arrayBuffer())).ipv4Hints.map((b) =>
+        Array.from(b).join('.'),
+      );
+      assert.deepEqual(alphaA0, alphaH0, 'Concurrent A and HTTPS(65) for the same domain must share identical IP order');
+
+      //    - Different subdomains distribute across pool IPs
+      const firstIps = new Set();
+      for (let i = 0; i < 16; i++) {
+        const res = await postDohWire(mf, dns.query(`rot-${i}.example`, 'A', { id: 0x9420 + i }), {
+          cf: { country: 'CN' },
+        });
+        const ips = dns.parse(new Uint8Array(await res.arrayBuffer())).answers.map((a) => a.rdata.A.addr);
+        firstIps.add(ips[0]);
+      }
+      assert.ok(firstIps.size >= 2, `Different domains should spread across pool IPs (got ${[...firstIps].join(',')})`);
+
+      //    - Advancing clock by +10s shifts the rotation left by 1 slot deterministically
+      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
+        method: 'POST',
+        body: JSON.stringify({ offsetMs: 10_000 }),
+      });
+      const rotAAfter = await postDohWire(mf, dns.query('rot-alpha.example', 'A', { id: 0x9440 }), {
+        cf: { country: 'CN' },
+      });
+      const alphaA1 = dns.parse(new Uint8Array(await rotAAfter.arrayBuffer())).answers.map((a) => a.rdata.A.addr);
+      assert.deepEqual(alphaA1, [...alphaA0.slice(1), alphaA0[0]], 'Pool order must rotate left by 1 after +10s');
+    });
+  });
 });

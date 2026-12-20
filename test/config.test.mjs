@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
 
 import {
@@ -1346,6 +1346,217 @@ describe('repo cleanup, wrangler.jsonc, public/ camouflage & zero test backdoors
         content.toLowerCase().includes('aloneowo'),
         false,
         `public/${textFile} must not leak ENTRANCE`,
+      );
+    }
+  });
+});
+
+describe('CF_PASSTHROUGH_DOMAINS, parseEcsOverride, CN_CARRIER_ECS_TABLE & ECS_OVERRIDE env memoization', () => {
+  it('exempts only argotunnel.com, cftunnel.com, cloudflareclient.com (case-insensitive, trailing-dot tolerant) and excludes cfargotunnel.com', async () => {
+    const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
+    const cfg = configMod.DEFAULT_CONFIG;
+
+    assert.deepEqual(configMod.CF_PASSTHROUGH_DOMAINS, [
+      'argotunnel.com',
+      'cftunnel.com',
+      'cloudflareclient.com',
+    ]);
+    assert.deepEqual(cfg.passthroughDomains, configMod.CF_PASSTHROUGH_DOMAINS);
+
+    for (const domain of [
+      'argotunnel.com',
+      'region1.v2.argotunnel.com',
+      'REGION1.V2.ARGOTUNNEL.COM.',
+      'cftunnel.com',
+      'edge.cftunnel.com.',
+      'cloudflareclient.com',
+      'engage.cloudflareclient.com',
+    ]) {
+      assert.equal(
+        configMod.isPassthroughDomain(domain, cfg.passthroughDomains),
+        true,
+        `${domain} must match passthroughDomains`,
+      );
+    }
+
+    for (const domain of [
+      'abc123.cfargotunnel.com',
+      'cfargotunnel.com',
+      'notargotunnel.com',
+      'my-cftunnel.com',
+      'example.com',
+      '',
+      '.',
+    ]) {
+      assert.equal(
+        configMod.isPassthroughDomain(domain, cfg.passthroughDomains),
+        false,
+        `${domain} must NOT match passthroughDomains`,
+      );
+    }
+    assert.equal(configMod.isPassthroughDomain('argotunnel.com', undefined), false);
+    assert.equal(configMod.isPassthroughDomain('argotunnel.com', []), false);
+  });
+
+  it(
+    'parseEcsOverride enforces fail-closed privacy semantics and normalizes public IPv4/CIDR',
+    withTempDir(async (tmpDir) => {
+      const outPath = path.join(tmpDir, 'config.mjs');
+      await esbuild.build({
+        entryPoints: [path.join(REPO_ROOT, 'src/config.ts')],
+        outfile: outPath,
+        bundle: true,
+        format: 'esm',
+        platform: 'neutral',
+        conditions: ['browser'],
+        mainFields: ['browser', 'module', 'main'],
+        plugins: [
+          {
+            name: 'stub-net-and-dns-url',
+            setup(build) {
+              build.onResolve({ filter: /^(cloudflare:sockets|@superdoh\/ech-probe)$/ }, (args) => ({
+                path: args.path,
+                namespace: 'stub-net',
+              }));
+              build.onLoad({ filter: /.*/, namespace: 'stub-net' }, () => ({
+                contents:
+                  'export function probeEch() {} export function probeWithConnect() {} export function connect() {}',
+                loader: 'js',
+              }));
+              build.onResolve({ filter: /^@superdoh\/dns$/ }, () => ({
+                path: import.meta.resolve('@superdoh/dns'),
+                external: true,
+              }));
+            },
+          },
+        ],
+      });
+      const configMod = await import(pathToFileURL(outPath).href);
+      const { parseEcsOverride, resolveEffectiveClientIp, applyEnvConfig, DEFAULT_CONFIG } = configMod;
+
+    // Empty / unset -> undefined (default behavior)
+    assert.equal(parseEcsOverride(undefined), undefined);
+    assert.equal(parseEcsOverride(''), undefined);
+    assert.equal(parseEcsOverride('   \t '), undefined);
+
+    // Off tokens
+    for (const token of ['off', 'OFF', 'none', 'None', 'false', 'FALSE', '0', ' 0 ']) {
+      assert.deepEqual(parseEcsOverride(token), { mode: 'off' }, `Expected off for ${JSON.stringify(token)}`);
+    }
+
+    // Auto tokens
+    for (const token of ['auto', 'AUTO', 'isp', 'ISP', ' auto ']) {
+      assert.deepEqual(parseEcsOverride(token), { mode: 'auto' }, `Expected auto for ${JSON.stringify(token)}`);
+    }
+
+    // Valid public IPv4 and IPv4 CIDR
+    assert.deepEqual(parseEcsOverride('221.12.1.227'), { mode: 'static', ip: '221.12.1.0' });
+    assert.deepEqual(parseEcsOverride('221.12.1.0/24'), { mode: 'static', ip: '221.12.1.0' });
+    assert.deepEqual(parseEcsOverride('221.12.1.227/28'), { mode: 'static', ip: '221.12.1.0' });
+    assert.deepEqual(parseEcsOverride('221.12.1.227/16'), { mode: 'static', ip: '221.12.0.0' });
+    assert.deepEqual(parseEcsOverride('221.12.1.0/0'), { mode: 'off' });
+
+    // Fail-closed: private, CGNAT, loopback, documentation reserved, IPv6, and malformed strings -> { mode: 'off' }
+    for (const bad of [
+      '10.0.0.1',
+      '172.16.0.1',
+      '192.168.1.1',
+      '100.64.0.1',
+      '100.127.255.254',
+      '127.0.0.1',
+      '169.254.1.1',
+      '192.0.2.1',
+      '198.51.100.1',
+      '203.0.113.1',
+      '240e:983::1',
+      '2001:db8::1',
+      '221.12.1.0/33',
+      '221.12.1.0/08',
+      '221.12.1.0/24/1',
+      '221.12.1.0/abc',
+      'not-an-ip',
+      'auo',
+    ]) {
+      assert.deepEqual(
+        parseEcsOverride(bad),
+        { mode: 'off' },
+        `Expected fail-closed { mode: 'off' } for ${JSON.stringify(bad)}`,
+      );
+    }
+
+    // resolveEffectiveClientIp behavior
+    assert.equal(resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 4837, regionCode: 'ZJ' }, undefined), '1.2.3.4');
+    assert.equal(resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 4837, regionCode: 'ZJ' }, { mode: 'off' }), null);
+    assert.equal(resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 4837, regionCode: 'ZJ' }, { mode: 'static', ip: '202.96.128.0' }), '202.96.128.0');
+
+    // auto mode: never uses rawClientIp (even IPv6), identifies by ASN & org fallback
+    assert.equal(
+      resolveEffectiveClientIp('2408:8207:1234::5678', { country: 'CN', asn: 4837, regionCode: 'ZJ' }, { mode: 'auto' }),
+      '221.12.1.0',
+    );
+    assert.equal(
+      resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 4134, regionCode: 'GD' }, { mode: 'auto' }),
+      '202.96.128.0',
+    );
+    assert.equal(
+      resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 9808, regionCode: 'SH' }, { mode: 'auto' }),
+      '211.136.112.0',
+    );
+    assert.equal(
+      resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 4538, regionCode: 'BJ' }, { mode: 'auto' }),
+      '166.111.8.0',
+    );
+    // Unknown region falls back to carrier default
+    assert.equal(
+      resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asOrganization: 'China Unicom Network' }, { mode: 'auto' }),
+      '123.125.81.0',
+    );
+    // Non-CN or unknown CN ISP returns null (omit ECS)
+    assert.equal(
+      resolveEffectiveClientIp('1.2.3.4', { country: 'US', asn: 4837, regionCode: 'ZJ' }, { mode: 'auto' }),
+      null,
+    );
+    assert.equal(
+      resolveEffectiveClientIp('1.2.3.4', { country: 'CN', asn: 13335, asOrganization: 'Cloudflare' }, { mode: 'auto' }),
+      null,
+    );
+
+    // applyEnvConfig memoization and override precedence for ECS_OVERRIDE
+    assert.equal(applyEnvConfig(DEFAULT_CONFIG, { ECS_OVERRIDE: '   ' }), DEFAULT_CONFIG);
+    const auto1 = applyEnvConfig(DEFAULT_CONFIG, { ECS_OVERRIDE: 'auto' });
+    const auto2 = applyEnvConfig(DEFAULT_CONFIG, { ECS_OVERRIDE: 'auto' });
+    assert.equal(auto1, auto2);
+    assert.deepEqual(auto1.ecsOverride, { mode: 'auto' });
+
+    const baseWithStatic = { ...DEFAULT_CONFIG, ecsOverride: { mode: 'static', ip: '221.12.1.0' } };
+    const overridden = applyEnvConfig(baseWithStatic, { ECS_OVERRIDE: 'off' });
+    assert.deepEqual(overridden.ecsOverride, { mode: 'off' });
+    assert.equal(applyEnvConfig(baseWithStatic, { ECS_OVERRIDE: '221.12.1.0/24' }), baseWithStatic);
+    }),
+  );
+
+  it('every built-in CN_CARRIER_ECS_TABLE surrogate IP satisfies ip.isPublic and is not in BLOCKED_CIDRS', async () => {
+    const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
+    const cidrUtil = await bundleAndImportTs('src/infra/cidr.ts');
+    const dnsMod = await import('@superdoh/dns');
+
+    const { CN_CARRIER_ECS_TABLE, BLOCKED_CIDRS } = configMod;
+    const entries = [];
+    for (const [carrier, table] of Object.entries(CN_CARRIER_ECS_TABLE)) {
+      entries.push([`${carrier}.default`, table.default]);
+      for (const [region, addr] of Object.entries(table.regions)) {
+        entries.push([`${carrier}.${region}`, addr]);
+      }
+    }
+    assert.ok(entries.length >= 60);
+    for (const [label, addr] of entries) {
+      assert.equal(dnsMod.ip.isPublic(addr), true, `${label} (${addr}) must be public`);
+      const bytes = dnsMod.ip.parseBytes(addr);
+      assert.ok(bytes && bytes.byteLength === 4, `${label} (${addr}) must be valid IPv4`);
+      assert.equal(
+        cidrUtil.matchCompiledBytes(bytes, BLOCKED_CIDRS),
+        false,
+        `${label} (${addr}) must not be in BLOCKED_CIDRS`,
       );
     }
   });

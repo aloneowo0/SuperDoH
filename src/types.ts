@@ -59,15 +59,29 @@ export interface PreferredDomainsConfig {
   readonly fastly?: string | undefined;
 }
 
+export type EcsOverrideConfig =
+  | { readonly mode: 'off' }
+  | { readonly mode: 'static'; readonly ip: string }
+  | { readonly mode: 'auto' };
+
+export interface ClientCfInfo {
+  readonly country?: string | undefined;
+  readonly asn?: number | undefined;
+  readonly asOrganization?: string | undefined;
+  readonly regionCode?: string | undefined;
+}
+
 export interface WorkerConfig {
   readonly upstreams: UpstreamsConfig;
   readonly ecsPrefix4: number;
   readonly ecsPrefix6: number;
+  readonly ecsOverride?: EcsOverrideConfig | undefined;
   readonly preferredTimeoutMs: number;
   readonly probeTimeoutMs: number;
   readonly allowPlaintextFallback: boolean;
   readonly blockedCidrs: CompiledCidrs;
   readonly specialDomains: readonly SpecialDomainRule[];
+  readonly passthroughDomains?: readonly string[] | undefined;
   readonly metaEcsGroups: readonly MetaEcsGroup[];
   readonly metaProbeIps?: readonly string[] | undefined;
   readonly fastlyPopBases?: readonly number[] | undefined;
@@ -81,6 +95,7 @@ export interface Env {
   readonly PRIMARY_UPSTREAM?: string | undefined;
   readonly META_UPSTREAM?: string | undefined;
   readonly DISABLE_GROUPS?: string | undefined;
+  readonly ECS_OVERRIDE?: string | undefined;
   readonly __DNS_CONNECT__?: ConnectFn | undefined;
   readonly __ECH_CONNECT__?: ConnectFn | undefined;
 }

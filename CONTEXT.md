@@ -71,7 +71,13 @@ _Avoid_: 动态网站反代、第三方 PROXY 代理、`/health` 状态页、`ap
 `prepareQuery` 严格保留客户端原始 `DO` 标志位（`dnssecOk: false` 保留已有 `DO=0`/`1`），仅对公网单播 `CF-Connecting-IP` 钳制 `/24` 与 `/56` ECS 并尊重 `/0` 隐私退出；出站经 `createFinalDohResponse` 输出 `Cache-Control: private, max-age=<min(TTL, 86400)>`（错误或零 TTL 为 `private, no-store`），有 `OPT` 走 `468B` EDNS Option 12 填充，无 `OPT` 走 HTTP `X-Padding`，严禁暴露 `X-Upstream-Time`、请求追踪头或 CORS 头，仅在内部 `console.log` 输出单行 JSON 结构化日志。
 
 **两级按需边缘缓存（Two-Level On-Demand Cache）**：
-零 KV、零 D1、零 Cron 触发器、零生产测试后门；由单实例单飞去重 `inFlight`、基于 `quick-lru` 的有界 L1 Isolate `QuickLRU`（默认 `512` 项）与同 PoP 跨实例共享 L2 `caches.default`（以 `{ ts, freshUntil, staleUntil, value }` JSON 及 `serialize`/`deserialize` DTO 保留动态 TTL 与二进制字节结构）组成，结合 `ctx.waitUntil` 实现陈旧可用（SWR）零阻塞后台刷新。
+零 KV、零 D1、零 Cron 触发器、零生产测试后门；由单实例单飞去重 `inFlight`、基于 `quick-lru` 的有界 L1 Isolate `QuickLRU`（默认 `512` 项）、有界 L1 负缓存（`negativeCache`，`256` 项，供 ECH 探测/获取失败 `20s` 冷却防雪崩并在正向写入时清除，SWR 陈旧期内保留已有正向值并节流后台重试）与同 PoP 跨实例共享 L2 `caches.default`（以 `{ ts, freshUntil, staleUntil, value }` JSON 及 `serialize`/`deserialize` DTO 保留动态 TTL 与二进制字节结构）组成，结合 `ctx.waitUntil` 实现陈旧可用（SWR）零阻塞后台刷新。
+
+**Cloudflare 非 Web 隧道与 WARP 基础设施豁免（`CF_PASSTHROUGH_DOMAINS`）**：
+`argotunnel.com`、`cftunnel.com`、`cloudflareclient.com` 及其任意子域名（大小写不敏感、忽略末尾点，经 `WeakMap` 预编译 `O(1)` 标签匹配）在 `CN` 管线进入 `SPECIAL_DOMAINS` 与分类前直接原样透传（保留上游 CF IP 与原始 TTL，不注入优选 IP 或 ECH、不写分类缓存）。`cfargotunnel.com` 被刻意排除，因为 `*.cfargotunnel.com` 是普通 Web 站点的 CNAME 目标。
+
+**ECS 隐私脱敏覆写（`ECS_OVERRIDE`）**：
+由 `src/dns/ecs-override.ts` 在入口层统一收敛 `clientIP`（不改变默认 `ECS_PREFIX4 = 24` 与 `ECS_PREFIX6 = 56`）：未设置/空白保持默认 `CF-Connecting-IP`；`off`/`none`/`false`/`0` 完全省略 ECS；`auto`/`isp` 完全不读取 `CF-Connecting-IP`（防止 IPv4/IPv6 子网泄露），仅依 `request.cf`（`CN`、`asn`/`asOrganization`、`regionCode`）映射为省市运营商官方公网 Local DNS `/24` 替身（非 `CN` 或无法识别省略 ECS）；显式公网单播 IPv4/CIDR 钳制至至多 `/24`；任何非空非法、私网、CGNAT、环回、文档保留或 IPv6 值均 **fail-closed** 视为 `{ mode: 'off' }`。
 
 **地区门控与 CN 四步管线（Region Gate & `CN` 4-Step Pipeline）**：
 非 `CN` 客户端或 `areAllGroupsDisabled(config)` 时直接走标准 EDNS + 主备竞速原样透传；`CN` 客户端执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`** 四步管线（`A` / `AAAA` / `HTTPS(65)`）：
@@ -105,7 +111,8 @@ _Avoid_: 构建期代码生成、运行期远程拉取
   - **手写规则与渠道优化层（`src/rules/`，垂直内聚全部手写域名与渠道优化策略，不会被 `scripts/sync-data.mjs` 覆盖）**：
     - `src/rules/index.ts`：渠道优化注册表（`PROVIDERS` / `RULE_RESOLVERS`）、`ALL_OPTIMIZABLE_GROUPS` 与统一分发入口（`resolveAddressSet`），受 `satisfies Record<OptimizableGroup, ProviderResolver>` 穷尽性约束。
     - `src/rules/types.ts`：共享 `ProviderContext` / `ProviderResolver` 契约、JSON-safe `AddressSet` DTO 序列化/反序列化、IP 过滤、TTL 提取与 Stage-1/惰性 `A` 回退辅助。
-    - `src/rules/preferred.ts`：优选域名通用优化策略（`cf` / `cft` / `vrc` 及规则级 `preferredDomainOverride` / 可选覆盖）。
+    - `src/rules/preferred.ts`：优选域名通用优化策略（`cf` / `cft` / `vrc` 及规则级 `preferredDomainOverride` / 可选覆盖），多 IP 池按 `fnv1a32(qname) + floor(Date.now() / 10_000)` 无状态确定性循环左移轮换（单 IP 零分配、不改写缓存原数组）。
+    - `src/rules/passthrough.ts`：Cloudflare 非 Web 隧道与 WARP 基础设施豁免表（`CF_PASSTHROUGH_DOMAINS`）及 `WeakMap` 预编译 `O(1)` 匹配器（`isPassthroughDomain`）。
     - `src/rules/forced-ech.ts`：黑名单扫描强指抢救 ECH 静态规则表（`forced` 策略组：`X_DOMAINS`、`TWITTER_MEDIA_DOMAINS`、`PIXIV_DOMAINS`、`FORCED_CF_DOMAINS` = 5 后缀 + 109 精确、`FORCED_VRC_DOMAINS` 及官方 `VERCEL_DOMAINS`）。
     - `src/rules/meta.ts`：垂直内聚的 Meta 域名集合（`META_DOMAINS`，26 域）、多区 ECS 探测组（`META_ECS_GROUPS`，`jp-iij` → `kr-kt` → `hk-hkt` → `us-sjc`）、Role 1–4 角色承载与 `*.fna.fbcdn.net` 豁免规划（`planMetaResolution`）、`parseEnvUpstreamUrl` / `resolveMetaUpstream` 与多区 ECS 批量探测优化策略（`META_MAX_CONCURRENT = 6`）。
     - `src/rules/google.ts`：Google Cealing-Host 代理优化策略与 YouTube GGC 无 ECS 纯 IPv6 + H3 流程（`resolveYoutubeGgcFlow`）。
@@ -120,7 +127,8 @@ _Avoid_: 构建期代码生成、运行期远程拉取
     - `src/pipeline/classify.ts`：Stage-1 CIDR / ECH `publicName`（`cloudflare-ech.com` / `ech-public.atmeta.com` / `vercel-ech.com`）分类、classify 缓存读写与 `A`-only `classificationInFlight` 单飞锁辅助。
   - **DNS 协议加工与改写层（`src/dns/`）**：
     - `src/dns/edns.ts`：保留原始 `DO` 位的 `prepareQuery`、显式/无 ECS 查询构建（`buildExplicitEcsQuery`、`buildNoEcsQuery`）、上游应答校验与 RFC 6890 / `TC=1` 过滤（`evaluateUpstreamResponse`）、`SERVFAIL`/`EDE` 与 IP 响应线格式构建。
-    - `src/dns/ech.ts`：CF（`cloudflare-ech.com`）、Meta（`www.meta.com` + 严格 `ech-public.atmeta.com` 过滤）与 Vercel（`vercel-ech.com` + `VRC_CIDRS` 过滤 + 严格 `vercel-ech.com` 过滤）ECH 获取、单飞 L1/L2 缓存与冷启动 `A`/`AAAA`/`HTTPS(65)` 同步（`getEchConfig`、`syncColdEch`）。
+    - `src/dns/ecs-override.ts`：`ECS_OVERRIDE` 隐私脱敏解析（`parseEcsOverride`，fail-closed 至 `off`）、`CN_CARRIER_ECS_TABLE` 省市运营商公网 Local DNS `/24` 替身表与入口收口 `resolveEffectiveClientIp`。
+    - `src/dns/ech.ts`：CF（`cloudflare-ech.com`）、Meta（`www.meta.com` + 严格 `ech-public.atmeta.com` 过滤）与 Vercel（`vercel-ech.com` + `VRC_CIDRS` 过滤 + 严格 `vercel-ech.com` 过滤）ECH 获取、单飞 L1/L2 缓存、`20s` 失败负缓存冷却（`ECH_NEGATIVE_TTL_MS`）与冷启动 `A`/`AAAA`/`HTTPS(65)` 同步（`getEchConfig`、`syncColdEch`）。
     - `src/dns/rewrite.ts`：纯 DNS 线格式单遍改写辅助（`A`/`AAAA`/`HTTPS(65)` 三记录同步替换、CNAME 展平、`alpn` 注入与 `mandatory` 修剪、无 ECH `h3,h2` `ipv6hint` 合成、透传 ID 对齐与上游失败 `SERVFAIL` 结果构造）。
   - **出站传输与竞速层（`src/upstream/`）**：
     - `src/upstream/index.ts`：全 Worker 唯一出站网络传输与竞速门面。
@@ -135,7 +143,7 @@ _Avoid_: 构建期代码生成、运行期远程拉取
   - `test/config.test.mjs`：离线配置与预编译区间不变量测试。
   - `test/helpers/{worker-harness.mjs,run-worker-tests.mjs,cidr-test-utils.mjs}`：基于真实 `Miniflare`（`workerd` + Static Assets + `caches.default`）的测试脚手架、并发运行器与 CIDR 测试工具。
   - `test/worker-{entrance,env-config,transport,ech,cdn,meta,google,fastly}.test.mjs`：按领域拆分的 **8 个**端到端 HTTP/DNS 测试文件。
-  - `docs/research-doh-rfc-compliance.md` & `docs/adr/`：DoH / EDNS / SVCB / Chromium 合规性参考手册与架构决策记录（ADR 0001–0005）。
+  - `docs/research-doh-rfc-compliance.md` & `docs/adr/`：DoH / EDNS / SVCB / Chromium 合规性参考手册与架构决策记录（ADR 0001–0006）。
 
 ## Invariants
 
@@ -147,3 +155,4 @@ _Avoid_: 构建期代码生成、运行期远程拉取
 6. **协议分层状态码、原始 `DO` 透传与抗侧信道响应**：合法查询头的 DNS 协议层错误（`BADVERS=16`/`NOTIMP=4`/`REFUSED=5`/`FORMERR=1`/`SERVFAIL=2`）一律以 HTTP `200 OK` 返回；`prepareQuery` 保留客户端原始 `DO` 位；出站响应经 `sanitizeDohResponseWire` 清洗、按 `468` 字节块对齐填充（有 `OPT` 走 EDNS Option 12，无 `OPT` 走 `X-Padding`）、输出 `Cache-Control: private`、原样透传保留上游 TTL，且严禁暴露 `X-Upstream-Time`、请求追踪头或 CORS 头。
 7. **分类安全与跨查询 ECH 同步**：`CN` 管线中仅 `TYPES.A` 注册 `classificationInFlight` 并允许缓存 `'none'`，`TYPES.AAAA` 不得向并发 `HTTPS(65)` 投毒 `'none'`；Meta ECH 必须严格过滤至 `ech-public.atmeta.com`，Vercel ECH 必须经 `VRC_CIDRS` 目标过滤并严格过滤至 `vercel-ech.com`；冷启动 `A` 与并发 `HTTPS(65)` 共享单飞 ECH Promise；`HTTPS(65)` 在 ECH 不可用时默认返回 `SERVFAIL(2)` 防止明文降级；空 `AddressSet` 永不缓存，且 L2 `caches.default` 必须通过 JSON-safe DTO 序列化/反序列化二进制地址字节。
 8. **三记录同步与规范名一致性**：`A` / `AAAA` / `HTTPS(65)` 地址替换同步展平 `CNAME` 并将主记录归属至 `qname`、修剪 `mandatory` `4`/`6` 键、在 `v6` 为空时将 `AAAA` 覆盖为空 `NOERROR`，保证浏览器跨查询 `canonical_name` 与地址视图严格一致。
+9. **ECH 失败冷却与 `ECS_OVERRIDE` 隐私 Fail-Closed**：ECH 失败在 L1 负缓存冷却 `20s`（SWR 陈旧期内不覆盖已有正向值、仅节流重试）；`ECS_OVERRIDE` 遇到任何非空非法、私网/CGNAT/环回/保留或 IPv6 值均 fail-closed 视为 `{ mode: 'off' }`，`'auto'` 模式绝不读取真实 `CF-Connecting-IP`。

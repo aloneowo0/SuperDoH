@@ -443,3 +443,162 @@ describe('worker-env-config: DISABLE_GROUPS runtime policy toggles', () => {
     );
   });
 });
+
+describe('worker-env-config: ECS_OVERRIDE privacy desensitization', () => {
+  it('omits ECS completely when ECS_OVERRIDE=off or invalid (fail-closed) without leaking CF-Connecting-IP', async () => {
+    for (const rawOverride of ['off', '100.64.0.1', 'not-valid']) {
+      await suite.withSpyMiniflare(
+        { extraBindings: { ECS_OVERRIDE: rawOverride } },
+        async (mf, ctrl) => {
+          const seenEcs = [];
+          ctrl.setOutbound(async (req) => {
+            const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+            const q = qMsg.questions[0];
+            seenEcs.push({ name: q.name, ecs: dns.edns.ecs.get(qMsg) });
+            if (q.name === 'cloudflare-ech.com') {
+              return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 600));
+            }
+            if (q.name === 'cloudflare.182682.xyz' && q.rtype === dns.TYPES.A) {
+              return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
+            }
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.1.1'], 120)));
+          });
+
+          const res = await postDohWire(mf, dns.query('plain-cf.example', 'A', { id: 0x4401 }), {
+            headers: { 'CF-Connecting-IP': '114.80.10.20' },
+            cf: { country: 'CN' },
+          });
+          assert.equal(res.status, 200);
+          assert.ok(seenEcs.length > 0);
+          assert.ok(
+            seenEcs.every((entry) => entry.ecs === null),
+            `ECS_OVERRIDE=${rawOverride} must never send any ECS option`,
+          );
+        },
+      );
+    }
+  });
+
+  it('uses static public IPv4 /24 when ECS_OVERRIDE is a public CIDR and respects client /0 opt-out', async () => {
+    await suite.withSpyMiniflare(
+      { extraBindings: { ECS_OVERRIDE: '221.12.1.0/24' } },
+      async (mf, ctrl) => {
+        const seenEcs = [];
+        ctrl.setOutbound(async (req) => {
+          const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+          const q = qMsg.questions[0];
+          seenEcs.push({ name: q.name, ecs: dns.edns.ecs.get(qMsg) });
+          if (q.name === 'cloudflare.182682.xyz' && q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
+          }
+          if (q.name === 'cloudflare.182682.xyz' && q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.1.1'], 120)));
+        });
+
+        await postDohWire(mf, dns.query('static-ecs.example', 'A', { id: 0x4410 }), {
+          headers: { 'CF-Connecting-IP': '114.80.10.20' },
+          cf: { country: 'CN' },
+        });
+        assert.ok(seenEcs.some((e) => e.name === 'static-ecs.example'));
+        assert.ok(
+          seenEcs
+            .filter((e) => e.name === 'static-ecs.example' || e.name === 'cloudflare.182682.xyz')
+            .every((e) => e.ecs?.address === '221.12.1.0' && e.ecs?.sourcePrefix === 24),
+          `Expected all ECS options to be 221.12.1.0/24, got ${JSON.stringify(seenEcs)}`,
+        );
+
+        // Client explicit /0 opt-out still wins over static ECS_OVERRIDE
+        seenEcs.length = 0;
+        const optOutMsg = dns.rr.createMessage({
+          id: 0x4411,
+          flags: dns.FLAGS.RD,
+          questions: [{ name: 'static-optout.example', rtype: dns.TYPES.A, class: 1 }],
+        });
+        dns.edns.set(optOutMsg, { udpPayloadSize: 4096 });
+        dns.edns.ecs.set(optOutMsg, { address: '0.0.0.0', sourcePrefix: 0, scopePrefix: 0 });
+        await postDohWire(mf, dns.encode(optOutMsg), {
+          headers: { 'CF-Connecting-IP': '114.80.10.20' },
+          cf: { country: 'CN' },
+        });
+        assert.ok(
+          seenEcs
+            .filter((e) => e.name === 'static-optout.example')
+            .every((e) => e.ecs === null || e.ecs?.sourcePrefix === 0),
+          `Client /0 opt-out must suppress static ECS_OVERRIDE, got ${JSON.stringify(seenEcs)}`,
+        );
+      },
+    );
+  });
+
+  it('replaces real IPv4/IPv6 client IPs with carrier/province Local DNS /24 surrogate in ECS_OVERRIDE=auto while respecting client /0 opt-out', async () => {
+    await suite.withSpyMiniflare(
+      { extraBindings: { ECS_OVERRIDE: 'auto' } },
+      async (mf, ctrl) => {
+        const seenEcs = [];
+        ctrl.setOutbound(async (req) => {
+          const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+          const q = qMsg.questions[0];
+          seenEcs.push({ name: q.name, ecs: dns.edns.ecs.get(qMsg) });
+          if (q.name === 'cloudflare.182682.xyz' && q.rtype === dns.TYPES.A) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.18.33.47'], 300)));
+          }
+          if (q.name === 'cloudflare.182682.xyz' && q.rtype === dns.TYPES.AAAA) {
+            return dnsWireResponse(makeDnsAnswerWire(qMsg, [], { rcode: 0 }));
+          }
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.16.1.1'], 120)));
+        });
+
+        // Simulate Zhejiang Unicom client connecting via real IPv6 address (must NEVER leak real IPv6/IPv4)
+        const res = await postDohWire(mf, dns.query('auto-ecs-v6.example', 'A', { id: 0x4420 }), {
+          headers: {
+            'CF-Connecting-IP': '2408:8207:1234:5678::abcd',
+            'X-Test-Country': 'CN',
+            'X-Test-Asn': '4837',
+            'X-Test-Region': 'ZJ',
+          },
+        });
+        assert.equal(res.status, 200);
+        assert.ok(seenEcs.some((e) => e.name === 'auto-ecs-v6.example'));
+        assert.ok(seenEcs.some((e) => e.name === 'cloudflare.182682.xyz'));
+        assert.ok(
+          seenEcs
+            .filter((e) => e.name === 'auto-ecs-v6.example' || e.name === 'cloudflare.182682.xyz')
+            .every((e) => e.ecs?.address === '221.12.1.0' && e.ecs?.sourcePrefix === 24),
+          `Expected ZJ Unicom surrogate 221.12.1.0/24 on Stage-1 and preferred queries, got ${JSON.stringify(seenEcs)}`,
+        );
+        assert.ok(
+          seenEcs
+            .filter((e) => e.name === 'cloudflare-ech.com')
+            .every((e) => e.ecs === null),
+          `cloudflare-ech.com must omit ECS, got ${JSON.stringify(seenEcs)}`,
+        );
+
+        // Client explicit /0 opt-out still wins over ECS_OVERRIDE=auto
+        seenEcs.length = 0;
+        const optOutMsg = dns.rr.createMessage({
+          id: 0x4421,
+          flags: dns.FLAGS.RD,
+          questions: [{ name: 'auto-optout.example', rtype: dns.TYPES.A, class: 1 }],
+        });
+        dns.edns.set(optOutMsg, { udpPayloadSize: 4096 });
+        dns.edns.ecs.set(optOutMsg, { address: '0.0.0.0', sourcePrefix: 0, scopePrefix: 0 });
+        await postDohWire(mf, dns.encode(optOutMsg), {
+          headers: {
+            'CF-Connecting-IP': '2408:8207:1234:5678::abcd',
+            'X-Test-Country': 'CN',
+            'X-Test-Asn': '4837',
+            'X-Test-Region': 'ZJ',
+          },
+        });
+        assert.ok(
+          seenEcs
+            .filter((e) => e.name === 'auto-optout.example')
+            .every((e) => e.ecs === null || e.ecs?.sourcePrefix === 0),
+          `Client /0 opt-out must suppress auto ECS_OVERRIDE, got ${JSON.stringify(seenEcs)}`,
+        );
+      },
+    );
+  });
+});

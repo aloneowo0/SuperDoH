@@ -1001,4 +1001,170 @@ describe('worker-ech: Non-CN Passthrough, CN Classification, CF/Meta/Vercel ECH,
       );
     });
   });
+
+  it('negative-caches ECH fetch/probe failures for 20s and preserves stale positive values while throttling SWR retries', async () => {
+    await suite.withSpyMiniflare({}, async (mf, ctrl) => {
+      let cfEchFetches = 0;
+      let cfDown = true;
+
+      ctrl.setOutbound(async (req) => {
+        const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+        const q = qMsg.questions[0];
+
+        if (q.name === 'cloudflare-ech.com' && q.rtype === dns.TYPES.HTTPS) {
+          cfEchFetches++;
+          if (cfDown) return new MfResponse('cf ech down', { status: 503 });
+          return dnsWireResponse(makeCfEchHttpsWire(qMsg, CF_ECH_BASE64, 300));
+        }
+        if (q.name === 'icook.tw' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['104.20.28.74'], 300)));
+        }
+        if (q.name === 'www.meta.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['157.240.1.35'], 300)));
+        }
+        if (q.name === 'vercel-ech.com' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.21'], 300)));
+        }
+        if (q.name === 'worker.vercel.182682.xyz' && q.rtype === dns.TYPES.A) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['76.76.21.99'], 300)));
+        }
+        if (
+          (q.name === 'star-mini.c10r.facebook.com' ||
+            q.name === 'z-p42-instagram.c10r.instagram.com') &&
+          q.rtype === dns.TYPES.A
+        ) {
+          return dnsWireResponse(makeDnsAnswerWire(qMsg, makeARecords(q.name, ['57.144.44.1'], 300)));
+        }
+        return new MfResponse(`unexpected ${q.name}:${q.rtype}`, { status: 500 });
+      });
+
+      // 1. Cold-start CF ECH failure -> sets 20s negative cache
+      const cfFail1 = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0xc101 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(dns.parse(new Uint8Array(await cfFail1.arrayBuffer())).rcode, 2);
+      const cfFetchesAfterFirst = cfEchFetches;
+      assert.ok(cfFetchesAfterFirst >= 1);
+
+      // Repeat within 20s cooldown -> 0 extra fetches, fast SERVFAIL
+      const cfCooldownStart = performance.now();
+      const cfFail2 = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0xc102 }), {
+        cf: { country: 'CN' },
+      });
+      const cfCooldownElapsed = performance.now() - cfCooldownStart;
+      assert.equal(dns.parse(new Uint8Array(await cfFail2.arrayBuffer())).rcode, 2);
+      assert.equal(cfEchFetches, cfFetchesAfterFirst, 'CF ECH negative cache must skip upstream fetches during 20s cooldown');
+      assert.ok(cfCooldownElapsed < 50, `Expected fast negative-cached SERVFAIL (${cfCooldownElapsed.toFixed(1)}ms)`);
+
+      // 2. Cold-start Meta & Vercel probe failures -> 0 extra probe calls during 20s cooldown
+      await mf.dispatchFetch('https://superdoh.test/__spy_meta_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'fail-all' }),
+      });
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'fail-all' }),
+      });
+      const metaFail1 = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc103 }), {
+        cf: { country: 'CN' },
+      });
+      const vrcFail1 = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0xc104 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(dns.parse(new Uint8Array(await metaFail1.arrayBuffer())).rcode, 2);
+      assert.equal(dns.parse(new Uint8Array(await vrcFail1.arrayBuffer())).rcode, 2);
+      const statsAfterColdFail = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.equal(statsAfterColdFail.echProbeCalls, 2);
+
+      // Repeat both inside cooldown -> 0 extra probe calls
+      const metaFail2 = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc105 }), {
+        cf: { country: 'CN' },
+      });
+      const vrcFail2 = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0xc106 }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(dns.parse(new Uint8Array(await metaFail2.arrayBuffer())).rcode, 2);
+      assert.equal(dns.parse(new Uint8Array(await vrcFail2.arrayBuffer())).rcode, 2);
+      const statsDuringCooldown = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.equal(statsDuringCooldown.echProbeCalls, 2, 'Meta/VRC negative cache must block repeated probes inside 20s');
+
+      // 3. Advance clock >20s with upstreams healthy -> recovers and caches positive ECH
+      cfDown = false;
+      await mf.dispatchFetch('https://superdoh.test/__spy_meta_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'normal' }),
+      });
+      await mf.dispatchFetch('https://superdoh.test/__spy_vrc_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'normal' }),
+      });
+      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
+        method: 'POST',
+        body: JSON.stringify({ offsetMs: 21_000 }),
+      });
+
+      const cfRecovered = await postDohWire(mf, dns.query('x.com', 'HTTPS', { id: 0xc107 }), {
+        cf: { country: 'CN' },
+      });
+      const metaRecovered = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc108 }), {
+        cf: { country: 'CN' },
+      });
+      const vrcRecovered = await postDohWire(mf, dns.query('app.vercel.app', 'HTTPS', { id: 0xc109 }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(ech.extractHttpsEch(new Uint8Array(await cfRecovered.arrayBuffer())), [CF_ECH_BASE64]);
+      assert.equal(ech.extractHttpsEch(new Uint8Array(await metaRecovered.arrayBuffer())).length, 1);
+      assert.deepEqual(ech.extractHttpsEch(new Uint8Array(await vrcRecovered.arrayBuffer())), [VRC_ECH_BASE64]);
+
+      // 4. Advance clock into SWR stale window (>1h, <12h) with Meta probe failing:
+      //    serves stale positive ECH immediately, records negative cooldown, and throttles subsequent retries
+      const statsBeforeSwr = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      await mf.dispatchFetch('https://superdoh.test/__spy_meta_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'fail-all' }),
+      });
+      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
+        method: 'POST',
+        body: JSON.stringify({ offsetMs: 3_700_000 }),
+      });
+      const metaSwr1 = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc10a }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(ech.extractHttpsEch(new Uint8Array(await metaSwr1.arrayBuffer())).length, 1, 'SWR must preserve stale positive ECH');
+      await mf.dispatchFetch('https://superdoh.test/__spy_flush__');
+      const statsAfterSwr1 = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.equal(statsAfterSwr1.echProbeCalls, statsBeforeSwr.echProbeCalls + 1, 'First stale hit triggers one background retry');
+
+      // Second stale hit inside 20s negative cooldown -> still serves stale positive, 0 extra background probes
+      const metaSwr2 = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc10b }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(ech.extractHttpsEch(new Uint8Array(await metaSwr2.arrayBuffer())).length, 1, 'SWR must keep serving stale positive ECH');
+      await mf.dispatchFetch('https://superdoh.test/__spy_flush__');
+      const statsAfterSwr2 = await (await mf.dispatchFetch('https://superdoh.test/__spy_stats__')).json();
+      assert.equal(statsAfterSwr2.echProbeCalls, statsAfterSwr1.echProbeCalls, 'Failed SWR retry must be throttled for 20s');
+
+      // Advance >20s more with probe healthy -> SWR retry fires again and succeeds
+      await mf.dispatchFetch('https://superdoh.test/__spy_meta_mode__', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'alt' }),
+      });
+      await mf.dispatchFetch('https://superdoh.test/__spy_clock__', {
+        method: 'POST',
+        body: JSON.stringify({ offsetMs: 3_721_000 }),
+      });
+      const metaSwr3 = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc10c }), {
+        cf: { country: 'CN' },
+      });
+      assert.equal(ech.extractHttpsEch(new Uint8Array(await metaSwr3.arrayBuffer())).length, 1);
+      await mf.dispatchFetch('https://superdoh.test/__spy_flush__');
+      const metaAfterRecover = await postDohWire(mf, dns.query('instagram.com', 'HTTPS', { id: 0xc10d }), {
+        cf: { country: 'CN' },
+      });
+      assert.deepEqual(
+        ech.extractHttpsEch(new Uint8Array(await metaAfterRecover.arrayBuffer())),
+        [ech.parseEchConfigList(ALT_META_ECH_BYTES).base64],
+      );
+    });
+  });
 });

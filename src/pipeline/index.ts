@@ -19,6 +19,7 @@ import {
 import { resolveYoutubeGgcFlow } from '../rules/google.js';
 import { ALL_OPTIMIZABLE_GROUPS, resolveAddressSet } from '../rules/index.js';
 import { isLocalReservedDomain } from '../rules/local-reserved.js';
+import { isPassthroughDomain } from '../rules/passthrough.js';
 import type {
   DnsFlowResult,
   Env,
@@ -162,6 +163,20 @@ export async function resolveDohFlow(
 
   const qtype = clientReq.qtype;
   const qname = clientReq.qname;
+  if (isPassthroughDomain(qname, config.passthroughDomains)) {
+    const res = await runStage1Query(clientReq, clientIP, config, env);
+    if (!res.ok) {
+      return buildUpstreamFailureResult(clientReq, res.filtered);
+    }
+    return {
+      wire: res.wire,
+      rcode: res.rcode,
+      answerCount: res.answerCount,
+      stage: 'passthrough',
+      group: 'none',
+      upstream: res.upstream,
+    };
+  }
   const isOptimizableQtype =
     qtype === TYPES.A || qtype === TYPES.AAAA || qtype === TYPES.HTTPS;
   const rawSpecialHit = matchSpecialDomain(qname, config.specialDomains);

@@ -62,9 +62,10 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
     - `cf`：查询 `cloudflare-ech.com` `HTTPS(65)`（5m–2h 动态 TTL，12h 陈旧），默认在合成响应或上游缺省 `alpn` 时注入 `['h3', 'h2']`，保留上游 `ServiceMode` `HTTPS(65)` 已声明的非空 `alpn`（`twimg.com`/`t.co`/`twitter.com` 等规则级 `alpn: ['h2']` 除外）；
     - `meta`：动态解析 `www.meta.com` `A`（或可选 `config.metaProbeIps`）并执行零 PKI TLS 1.3 握手，严格过滤 `publicName === 'ech-public.atmeta.com'`（1h 新鲜 / 12h 陈旧），强制锁定 `alpn: ['h2']` 并展平 CNAME；
     - `vrc`：动态解析 `vercel-ech.com` `A`（经 `blockedCidrs` 与 `VRC_CIDRS` 过滤）并执行零 PKI TLS 1.3 握手，严格过滤 `publicName === 'vercel-ech.com'`（1h 新鲜 / 12h 陈旧），强制锁定 `alpn: ['h2']` 并展平 CNAME；
-    - 三组均接入 `syncColdEch`（冷启动 `A` 与非 `v4Only` `AAAA` 共享单飞 ECH Promise）；ECH 不可用时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 阻止明文降级。
+    - 三组均接入 `syncColdEch`（冷启动 `A` 与非 `v4Only` `AAAA` 共享单飞 ECH Promise）；ECH 获取/探测失败触发 `20s` 有界 L1 负缓存冷却防雪崩（`ECH_NEGATIVE_TTL_MS = 20_000`，SWR 陈旧期内保留已有正向值并节流后台重试）；ECH 不可用时 `HTTPS(65)` 默认返回 HTTP `200 OK` + `SERVFAIL(2)` 阻止明文降级。
   - **Step 3 — 统一 `{ v4, v6 }` 优化与三记录同步替换**：
-    - **优选域名渠道（`cf` / `cft` / `vrc`）**：`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`、规则级 `icook.tw` / `cloudflare.182682.xyz` 及可选 `preferredDomains.meta`，遵循 `v4Only`，3m–30m / 4h SWR；
+    - **优选域名渠道（`cf` / `cft` / `vrc`）**：`cloudflare.182682.xyz` / `worker.cloudfront.182682.xyz` / `worker.vercel.182682.xyz`、规则级 `icook.tw` / `cloudflare.182682.xyz` 及可选 `preferredDomains.meta`，遵循 `v4Only`，3m–30m / 4h SWR；多 IP 池按 `fnv1a32(qname) + floor(Date.now() / 10_000)` 确定性循环左移轮换（不修改缓存原数组），确保同域名并发 `A`/`AAAA`/`HTTPS(65)` 顺序一致、跨域名自动打散且间隔 10s 重试可避开排第一的失效节点；
+    - **Cloudflare 非 Web 隧道与 WARP 基础设施豁免（`CF_PASSTHROUGH_DOMAINS`）**：`argotunnel.com`、`cftunnel.com`、`cloudflareclient.com` 及其任意子域名（大小写不敏感、忽略末尾点）在 `CN` 管线进入 `SPECIAL_DOMAINS` 与分类前直接原样透传（保留上游 CF IP 与原始 TTL，不注入优选 IP 或 ECH；刻意排除 `cfargotunnel.com` 以继续优化普通 Web 站点 CNAME 目标）；
     - **Meta 四角色承载 + 多区 `/24` ECS 聚合（`src/rules/meta.ts`）**：`META_ECS_GROUPS` 顺序为 **`jp-iij` (`210.130.1.0`) → `kr-kt` (`168.126.63.0`) → `hk-hkt` (`218.102.0.0`) → `us-sjc` (`208.67.222.0`)**（组对象声明 `v4: true, v6: true`，默认 `SPECIAL_DOMAINS` 与 `classify.ts` 设为 `v4Only: true`，实际发出 **4 路 IPv4 `/24` ECS** 查询；默认上游 `tls://8.8.8.8:853` 走单连接 RFC 7766 DoT 管线化批处理，socket 全失败自动回退 HTTP 主力上游，DoH 批量探测走 `p-limit(6)` 滑动窗口），按 `planMetaResolution` 分角色收敛并去重（`20m` / `4h` SWR，`ttl: 1200`）：
       - **FNA 运营商边缘缓存（`*.fna.fbcdn.net`）**：保留原域名，豁免 `META_CIDRS`（仍保留 `blockedCidrs` 与 ECH），使用全部 4 区 ECS，允许 Stage-1 回退；
       - **Role ④ WhatsApp（`whatsapp.com`、`whatsapp.net`、`wa.me`）**：仅将 `media-*.cdn.whatsapp.net` 规范化至 `mmx-ds.cdn.whatsapp.net`（其余保持原名），校验 `META_CIDRS`，使用全部 4 区 ECS，允许 Stage-1 回退；
@@ -327,6 +328,7 @@ https://your-domain.example/my-secret-doh
 | `PRIMARY_UPSTREAM` | `https://dns.google/dns-query` | 覆盖主力上游端点（支持 `https://`、`tls://`、`dot://`、`tcp://`）；显式配置时 Meta 同步尊重该上游且不绕过 |
 | `META_UPSTREAM` | `tls://8.8.8.8:853` | 覆盖 Meta 多区 ECS 探测上游端点（支持 `https://`、`tls://`、`dot://`、`tcp://`）；显式配置时禁用默认回退 HTTP 主力 |
 | `DISABLE_GROUPS` | *空（全部启用）* | 逗号/空白分隔的禁用策略组列表（大小写不敏感，未知项静默忽略），提供 7 个正交策略组 + 全量开关：6 个渠道组（`cf`/`cloudflare`、`cft`/`cloudfront`、`vrc`/`vercel`、`fastly`、`meta`、`google`）、1 个强指抢救组（`forced`/`forced-ech`，一键关闭整张第三方强指抢救表但保留原生 `CF_CIDRS`/`VRC_CIDRS` 与官方 `VERCEL_DOMAINS`）和 `all`/`*`。命中已禁用规则直接单次 Stage-1 原样透传，不做二次改写或多余回退 `A` 探测 |
+| `ECS_OVERRIDE` | *空（使用 `CF-Connecting-IP`）* | ECS 隐私脱敏开关：`off`/`none`/`false`/`0` 完全省略 ECS；`auto`/`isp` 不读取真实 `CF-Connecting-IP`（含 IPv6），仅据 `request.cf`（`CN` + `asn`/`asOrganization` + `regionCode`）合成对应省市电信/联通/移动/教育网官方公网 Local DNS `/24` 替身（非 CN 或未识别省略 ECS）；显式公网 IPv4 或 CIDR（如 `221.12.1.0/24`）钳制至不大于 `/24` 网段基址；任何非空非法、私网、CGNAT、环回、文档保留或 IPv6 值均 **fail-closed** 视为 `off` |
 
 ### 自定义主备上游、优选域名与默认参数
 

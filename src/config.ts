@@ -13,6 +13,13 @@ import {
   YOUTUBE_GGC_DOMAINS,
   YOUTUBE_HYBRID_DOMAINS,
 } from './data/google-proxy.js';
+import {
+  CN_CARRIER_ECS_TABLE,
+  parseEcsOverride,
+  resolveEffectiveClientIp,
+  type CarrierEcsTable,
+  type CnCarrier,
+} from './dns/ecs-override.js';
 import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './dns/edns.js';
 import {
   DEFAULT_FASTLY_POP_BASES,
@@ -38,8 +45,13 @@ import {
   resolveMetaUpstream,
   type ResolvedMetaUpstream,
 } from './rules/meta.js';
+import {
+  CF_PASSTHROUGH_DOMAINS,
+  isPassthroughDomain,
+} from './rules/passthrough.js';
 import type {
   DisableableGroup,
+  EcsOverrideConfig,
   Env,
   PreferredDomainsConfig,
   SpecialDomainRule,
@@ -54,6 +66,8 @@ export const PROBE_TIMEOUT_MS = DEFAULT_HARD_TIMEOUT_MS;
 export {
   ALL_OPTIMIZABLE_GROUPS,
   BLOCKED_CIDRS,
+  CF_PASSTHROUGH_DOMAINS,
+  CN_CARRIER_ECS_TABLE,
   DEFAULT_FASTLY_POP_BASES,
   DEFAULT_FASTLY_PREFERRED_DOMAIN,
   ECS_PREFIX4,
@@ -71,7 +85,12 @@ export {
   UPSTREAMS,
   VERCEL_DOMAINS,
   X_DOMAINS,
+  isPassthroughDomain,
+  parseEcsOverride,
+  resolveEffectiveClientIp,
   resolveMetaUpstream,
+  type CarrierEcsTable,
+  type CnCarrier,
   type ResolvedMetaUpstream,
 };
 
@@ -137,6 +156,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
   allowPlaintextFallback: false,
   blockedCidrs: BLOCKED_CIDRS,
   specialDomains: SPECIAL_DOMAINS,
+  passthroughDomains: CF_PASSTHROUGH_DOMAINS,
   metaEcsGroups: META_ECS_GROUPS,
   fastlyPopBases: DEFAULT_FASTLY_POP_BASES,
   preferredDomains: PREFERRED_DOMAINS,
@@ -190,19 +210,31 @@ export function parseDisabledGroups(
 const MAX_ENV_CONFIG_CACHE_ENTRIES = 16;
 const envConfigCache = new WeakMap<WorkerConfig, Map<string, WorkerConfig>>();
 
+function isSameEcsOverride(
+  a: EcsOverrideConfig | undefined,
+  b: EcsOverrideConfig | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (a.mode !== b.mode) return false;
+  if (a.mode === 'static' && b.mode === 'static') return a.ip === b.ip;
+  return true;
+}
+
 /**
- * Apply runtime `PRIMARY_UPSTREAM`, `META_UPSTREAM`, and `DISABLE_GROUPS` environment overrides
- * onto `WorkerConfig`, memoized per isolate and base config object.
+ * Apply runtime `PRIMARY_UPSTREAM`, `META_UPSTREAM`, `DISABLE_GROUPS`, and `ECS_OVERRIDE`
+ * environment overrides onto `WorkerConfig`, memoized per isolate and base config object.
  */
 export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
   const rawPrimary = env?.PRIMARY_UPSTREAM ?? '';
   const rawMeta = env?.META_UPSTREAM ?? '';
   const rawDisabled = env?.DISABLE_GROUPS ?? '';
-  if (rawPrimary === '' && rawMeta === '' && rawDisabled === '') {
+  const rawEcsOverride = env?.ECS_OVERRIDE ?? '';
+  if (rawPrimary === '' && rawMeta === '' && rawDisabled === '' && rawEcsOverride === '') {
     return config;
   }
 
-  const cacheKey = `${rawPrimary}\0${rawMeta}\0${rawDisabled}`;
+  const cacheKey = `${rawPrimary}\0${rawMeta}\0${rawDisabled}\0${rawEcsOverride}`;
   let inner = envConfigCache.get(config);
   if (inner !== undefined) {
     const cached = inner.get(cacheKey);
@@ -214,6 +246,7 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
   const primaryUrl = parseEnvUpstreamUrl(env?.PRIMARY_UPSTREAM);
   const metaUrl = parseEnvUpstreamUrl(env?.META_UPSTREAM);
   const envDisabled = parseDisabledGroups(env?.DISABLE_GROUPS);
+  const envEcsOverride = parseEcsOverride(env?.ECS_OVERRIDE);
 
   let nextDisabled = config.disabledGroups;
   let disabledChanged = false;
@@ -235,8 +268,11 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
     }
   }
 
+  const ecsOverrideChanged =
+    envEcsOverride !== undefined && !isSameEcsOverride(config.ecsOverride, envEcsOverride);
+
   const result: WorkerConfig =
-    primaryUrl === null && metaUrl === null && !disabledChanged
+    primaryUrl === null && metaUrl === null && !disabledChanged && !ecsOverrideChanged
       ? config
       : {
           ...config,
@@ -252,6 +288,7 @@ export function applyEnvConfig(config: WorkerConfig, env?: Env): WorkerConfig {
               }
             : {}),
           ...(disabledChanged ? { disabledGroups: nextDisabled } : {}),
+          ...(ecsOverrideChanged ? { ecsOverride: envEcsOverride } : {}),
         };
 
   if (inner === undefined) {

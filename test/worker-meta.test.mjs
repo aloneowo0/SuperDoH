@@ -480,15 +480,18 @@ describe('worker-meta: Meta Multi-Region ECS, Sliding-Window Limit, Role Carrier
         assert.deepEqual(summary.ipv6Hints, []);
       }
 
-      const role1Upstream = upstreamQueries.filter((q) =>
-        q.startsWith('z-p42-instagram.c10r.instagram.com:'),
+      const role1Upstream = upstreamQueries
+        .filter((q) => q.startsWith('z-p42-instagram.c10r.instagram.com:'))
+        .sort();
+      assert.deepEqual(
+        role1Upstream,
+        [
+          `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:210.130.1.0`,
+          `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:168.126.63.0`,
+          `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:218.102.0.0`,
+          `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:208.67.222.0`,
+        ].sort(),
       );
-      assert.deepEqual(role1Upstream, [
-        `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:210.130.1.0`,
-        `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:168.126.63.0`,
-        `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:218.102.0.0`,
-        `z-p42-instagram.c10r.instagram.com:${dns.TYPES.A}:208.67.222.0`,
-      ]);
 
       // 2. Role 2 (FB, IG API/auth/chat, static*.fbcdn.net, fbsbx, metacareers, workplace) -> star-mini.c10r.facebook.com across 4 ECS subnets
       const role2ExpectedV4 = ['57.144.244.1', '57.145.12.1', '57.144.188.1', '57.144.96.1'];
@@ -540,15 +543,18 @@ describe('worker-meta: Meta Multi-Region ECS, Sliding-Window Limit, Role Carrier
       );
       assert.deepEqual(role2HttpsSummary.ipv6Hints, []);
 
-      const role2Upstream = upstreamQueries.filter((q) =>
-        q.startsWith('star-mini.c10r.facebook.com:'),
+      const role2Upstream = upstreamQueries
+        .filter((q) => q.startsWith('star-mini.c10r.facebook.com:'))
+        .sort();
+      assert.deepEqual(
+        role2Upstream,
+        [
+          `star-mini.c10r.facebook.com:${dns.TYPES.A}:210.130.1.0`,
+          `star-mini.c10r.facebook.com:${dns.TYPES.A}:168.126.63.0`,
+          `star-mini.c10r.facebook.com:${dns.TYPES.A}:218.102.0.0`,
+          `star-mini.c10r.facebook.com:${dns.TYPES.A}:208.67.222.0`,
+        ].sort(),
       );
-      assert.deepEqual(role2Upstream, [
-        `star-mini.c10r.facebook.com:${dns.TYPES.A}:210.130.1.0`,
-        `star-mini.c10r.facebook.com:${dns.TYPES.A}:168.126.63.0`,
-        `star-mini.c10r.facebook.com:${dns.TYPES.A}:218.102.0.0`,
-        `star-mini.c10r.facebook.com:${dns.TYPES.A}:208.67.222.0`,
-      ]);
       for (const igApiHost of [
         'i.instagram.com',
         'graph.instagram.com',
@@ -602,11 +608,16 @@ describe('worker-meta: Meta Multi-Region ECS, Sliding-Window Limit, Role Carrier
         assert.deepEqual(summary.ipv6Hints, []);
       }
 
-      const role3Upstream = upstreamQueries.filter((q) => q.startsWith('video.xx.fbcdn.net:'));
-      assert.deepEqual(role3Upstream, [
-        `video.xx.fbcdn.net:${dns.TYPES.A}:210.130.1.0`,
-        `video.xx.fbcdn.net:${dns.TYPES.A}:168.126.63.0`,
-      ]);
+      const role3Upstream = upstreamQueries
+        .filter((q) => q.startsWith('video.xx.fbcdn.net:'))
+        .sort();
+      assert.deepEqual(
+        role3Upstream,
+        [
+          `video.xx.fbcdn.net:${dns.TYPES.A}:210.130.1.0`,
+          `video.xx.fbcdn.net:${dns.TYPES.A}:168.126.63.0`,
+        ].sort(),
+      );
 
       // 4. Role 4 WhatsApp (web.whatsapp.com verbatim, media-hkg4-1.cdn.whatsapp.net -> mmx-ds.cdn.whatsapp.net)
       const waWebA = await postDohWire(mf, dns.query('web.whatsapp.com', 'A', { id: nextQueryId++ }), {

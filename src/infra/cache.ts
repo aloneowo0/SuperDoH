@@ -50,13 +50,16 @@ export interface GetOrLoadCachedOptions<T> {
   readonly l1MaxEntries?: number | undefined;
   readonly freshTtlMs: number;
   readonly staleTtlMs: number;
+  readonly negativeTtlMs?: number | undefined;
   readonly execCtx?: ExecutionContext | undefined;
   readonly serialize?: ((value: T) => unknown) | undefined;
   readonly deserialize?: ((raw: unknown) => T | null) | undefined;
   readonly loader: () => Promise<CacheLoaderResult<T> | null>;
 }
 
+const NEGATIVE_L1_MAX_ENTRIES = 256;
 const l1Cache = new QuickLRU<string, CacheEntry<unknown>>({ maxSize: DEFAULT_L1_MAX_ENTRIES });
+const negativeCache = new QuickLRU<string, number>({ maxSize: NEGATIVE_L1_MAX_ENTRIES });
 const inFlight = new Map<string, Promise<unknown>>();
 
 function makeCompositeKey(namespace: string, key: string): string {
@@ -192,6 +195,7 @@ export function writeCached<T>(options: WriteCachedOptions<T>): void {
     value: options.value,
   };
   setL1Entry(fullKey, entry, maxEntries);
+  negativeCache.delete(fullKey);
 
   const cfCache = getDefaultCache();
   if (cfCache === null) return;
@@ -259,6 +263,29 @@ export async function getOrLoadCached<T>(
     return cached;
   }
 
+  const fullKey = makeCompositeKey(options.namespace, options.key);
+  const negativeTtlMs =
+    options.negativeTtlMs !== undefined &&
+    Number.isFinite(options.negativeTtlMs) &&
+    options.negativeTtlMs > 0
+      ? options.negativeTtlMs
+      : 0;
+  const negUntil = negativeCache.get(fullKey);
+  let inNegativeCooldown = false;
+  if (negUntil !== undefined) {
+    if (Date.now() < negUntil) {
+      inNegativeCooldown = true;
+    } else {
+      negativeCache.delete(fullKey);
+    }
+  }
+
+  const recordNegative = (): void => {
+    if (negativeTtlMs > 0) {
+      negativeCache.set(fullKey, Date.now() + negativeTtlMs);
+    }
+  };
+
   const runLoad = (): Promise<CacheReadResult<T> | null> =>
     getOrStartInFlight(options.namespace, options.key, async () => {
       const loaded = await options.loader();
@@ -280,13 +307,29 @@ export async function getOrLoadCached<T>(
     });
 
   if (cached !== null && cached.stale) {
-    const refreshPromise = runLoad().catch(() => null);
-    if (options.execCtx !== undefined) {
-      options.execCtx.waitUntil(refreshPromise);
-    } else {
-      void refreshPromise;
+    if (!inNegativeCooldown) {
+      const refreshPromise = runLoad()
+        .then((res) => {
+          if (res === null) {
+            recordNegative();
+          }
+          return res;
+        })
+        .catch(() => {
+          recordNegative();
+          return null;
+        });
+      if (options.execCtx !== undefined) {
+        options.execCtx.waitUntil(refreshPromise);
+      } else {
+        void refreshPromise;
+      }
     }
     return cached;
+  }
+
+  if (inNegativeCooldown) {
+    return null;
   }
 
   try {
@@ -305,5 +348,9 @@ export async function getOrLoadCached<T>(
     staleTtlMs: options.staleTtlMs,
     deserialize: options.deserialize,
   });
-  return fallback !== null ? { value: fallback.value, stale: true } : null;
+  if (fallback !== null) {
+    return { value: fallback.value, stale: true };
+  }
+  recordNegative();
+  return null;
 }

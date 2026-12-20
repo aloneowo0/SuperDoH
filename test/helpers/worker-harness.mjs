@@ -833,13 +833,26 @@ export default {
     };
 
     const countryHeader = request.headers.get('X-Test-Country');
-    const effectiveReq = countryHeader
-      ? (() => {
-          const clone = new Request(request);
-          Object.defineProperty(clone, 'cf', { value: { country: countryHeader } });
-          return clone;
-        })()
-      : request;
+    const asnHeader = request.headers.get('X-Test-Asn');
+    const regionHeader = request.headers.get('X-Test-Region');
+    const orgHeader = request.headers.get('X-Test-Org');
+    const effectiveReq =
+      countryHeader || asnHeader || regionHeader || orgHeader
+        ? (() => {
+            const clone = new Request(request);
+            const existingCf = (request as Request & { cf?: Record<string, unknown> }).cf ?? {};
+            const cfOverride: Record<string, unknown> = { ...existingCf };
+            if (countryHeader) cfOverride.country = countryHeader;
+            if (asnHeader) {
+              const parsedAsn = Number(asnHeader);
+              if (Number.isFinite(parsedAsn)) cfOverride.asn = parsedAsn;
+            }
+            if (regionHeader) cfOverride.regionCode = regionHeader;
+            if (orgHeader) cfOverride.asOrganization = orgHeader;
+            Object.defineProperty(clone, 'cf', { value: cfOverride });
+            return clone;
+          })()
+        : request;
 
     const effectiveEnv = {
       ...env,

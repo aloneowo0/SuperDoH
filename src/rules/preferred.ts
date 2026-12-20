@@ -26,6 +26,38 @@ import {
 const PREFERRED_MIN_TTL_S = 180; // 3m
 const PREFERRED_MAX_TTL_S = 1800; // 30m
 const PREFERRED_STALE_TTL_MS = 14_400_000; // 4h
+const ROTATION_BUCKET_MS = 10_000;
+
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function rotateSlice<T>(items: readonly T[], offset: number): readonly T[] {
+  const len = items.length;
+  if (len <= 1) return items;
+  const k = offset % len;
+  if (k === 0) return items;
+  return [...items.slice(k), ...items.slice(0, k)];
+}
+
+function rotateAddressSet(addressSet: AddressSet, qname: string): AddressSet {
+  if (addressSet.v4.length <= 1 && addressSet.v6.length <= 1) {
+    return addressSet;
+  }
+  const offset =
+    (fnv1a32(normalizeDomainName(qname)) + Math.floor(Date.now() / ROTATION_BUCKET_MS)) >>> 0;
+  const v4 = rotateSlice(addressSet.v4, offset);
+  const v6 = rotateSlice(addressSet.v6, offset);
+  if (v4 === addressSet.v4 && v6 === addressSet.v6) {
+    return addressSet;
+  }
+  return { v4, v6, ttl: addressSet.ttl };
+}
 
 export async function resolvePreferredDomain(
   group: Exclude<OptimizableGroup, 'google'>,
@@ -140,7 +172,7 @@ export async function resolvePreferredDomain(
   });
 
   if (cached !== null) {
-    return cached.value;
+    return rotateAddressSet(cached.value, ctx.qname);
   }
 
   return resolveStage1FallbackWithLazyA(group, ctx);

@@ -27,6 +27,8 @@ const ECH_CACHE_NAMESPACE = 'ech';
 const META_PROBE_HOST = 'www.meta.com';
 const VRC_PROBE_HOST = 'vercel-ech.com';
 
+export const ECH_NEGATIVE_TTL_MS = 20_000; // 20s
+
 const CF_ECH_MIN_TTL_S = 300; // 5m
 const CF_ECH_MAX_TTL_S = 7200; // 2h
 const PROBE_ECH_FRESH_TTL_MS = 3_600_000; // 1h
@@ -239,6 +241,7 @@ export async function getEchConfig(
     key: echCacheKey(group),
     freshTtlMs: PROBE_ECH_FRESH_TTL_MS,
     staleTtlMs: ECH_STALE_TTL_MS,
+    negativeTtlMs: ECH_NEGATIVE_TTL_MS,
     execCtx,
     deserialize: deserializeCachedEchConfig,
     loader: () =>
