@@ -8,8 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
 
 import {
-  CN_DIRECT_TLDS,
-  DEFAULT_CN_DOMAINS_URL,
+  DEFAULT_DNS302_DOMAINS_URL,
+  DNS302_DIRECT_TLDS,
   FASTLY_SOURCE_CIDRS,
   GOOGLE_RELAY_SUPPLEMENT_IPS,
   VERCEL_CIDRS,
@@ -17,10 +17,10 @@ import {
   YOUTUBE_HYBRID_DOMAINS,
   compileCidrIntervals,
   extractCealingGoogleRules,
-  extractCnDomains,
+  extractDns302Domains,
   fetchRemoteText,
   generateCidrsTs,
-  generateCnDomainsTs,
+  generateDns302DomainsTs,
   generateGoogleProxyTs,
   syncData,
 } from '../scripts/sync-data.mjs';
@@ -354,8 +354,8 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
         const res = await syncData({
           outDir: tmpDir,
           fetchText: async (url) => {
-            if (url === DEFAULT_CN_DOMAINS_URL || url.includes('domain-list-custom')) {
-              return '# cn domains\nbaidu.com\ntaobao.com\nfull:api.alibabacloud.com\n';
+            if (url === DEFAULT_DNS302_DOMAINS_URL || url.includes('domain-list-custom')) {
+              return '# dns302 domains\nbaidu.com\ntaobao.com\nfull:api.alibabacloud.com\n';
             }
             if (url.endsWith('/cloudflare.txt')) return '# cf\n1.1.1.0/24\n2606:4700::/32\n';
             if (url.endsWith('/cloudfront.txt')) return '13.32.0.0/15\n';
@@ -376,33 +376,33 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
         assert.equal(res.counts.FASTLY, FASTLY_SOURCE_CIDRS.length);
         assert.equal(res.counts.CN, 2);
         assert.equal(res.counts.googleRules, 1);
-        assert.equal(res.counts.cnDomains, 3);
+        assert.equal(res.counts.dns302Domains, 3);
         assert.ok(fs.existsSync(path.join(tmpDir, 'cidrs.ts')));
         assert.match(fs.readFileSync(path.join(tmpDir, 'cidrs.ts'), 'utf8'), /export const FASTLY_CIDRS: CompiledCidrs =/);
         assert.ok(fs.existsSync(path.join(tmpDir, 'google-proxy.ts')));
-        assert.ok(fs.existsSync(path.join(tmpDir, 'cn-domains.ts')));
+        assert.ok(fs.existsSync(path.join(tmpDir, 'dns302-domains.ts')));
 
         const skipDir = path.join(tmpDir, 'skip-cealing');
         const skipRes = await syncData({
           outDir: skipDir,
           skipCealing: true,
-          skipCnDomains: true,
+          skipDns302Domains: true,
           fetchText: async () => '1.1.1.0/24\n',
         });
         assert.equal(skipRes.googleProxyPath, null);
-        assert.equal(skipRes.cnDomainsPath, null);
+        assert.equal(skipRes.dns302DomainsPath, null);
         assert.equal(skipRes.counts.googleRules, 0);
-        assert.equal(skipRes.counts.cnDomains, 0);
+        assert.equal(skipRes.counts.dns302Domains, 0);
         assert.ok(fs.existsSync(path.join(skipDir, 'cidrs.ts')));
         assert.equal(fs.existsSync(path.join(skipDir, 'google-proxy.ts')), false);
-        assert.equal(fs.existsSync(path.join(skipDir, 'cn-domains.ts')), false);
+        assert.equal(fs.existsSync(path.join(skipDir, 'dns302-domains.ts')), false);
 
         await assert.rejects(
           () =>
             syncData({
               outDir: tmpDir,
               skipCealing: true,
-              skipCnDomains: true,
+              skipDns302Domains: true,
               fetchText: async () => '# only comments\n\n',
             }),
           /returned 0 CIDRs/,
@@ -412,7 +412,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
           () =>
             syncData({
               outDir: tmpDir,
-              skipCnDomains: true,
+              skipDns302Domains: true,
               fetchText: async (url) => (url.endsWith('Cealing-Host.json') ? '[]' : '1.1.1.0/24\n'),
             }),
           /returned 0 Google proxy rules/,
@@ -426,7 +426,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
               fetchText: async (url) =>
                 url.includes('domain-list-custom') ? '# only comments\nregexp:^foo\n' : '1.1.1.0/24\n',
             }),
-          /returned 0 CN domains/,
+          /returned 0 domains/,
         );
       } finally {
         globalThis.fetch = originalFetch;
@@ -434,7 +434,7 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
     }),
   );
 
-  it('extractCnDomains and generateCnDomainsTs filter unsafe rules, fold parent suffixes, and emit blob-based TS', () => {
+  it('extractDns302Domains and generateDns302DomainsTs filter unsafe rules, fold parent suffixes, and emit blob-based TS', () => {
     const sample = [
       '# comment',
       '',
@@ -470,17 +470,17 @@ describe('scripts/sync-data.mjs (offline pure transforms & sync)', () => {
       'taobao.com',
     ].join('\n');
 
-    const extracted = extractCnDomains(sample);
-    assert.deepEqual(extracted.tlds, [...CN_DIRECT_TLDS]);
+    const extracted = extractDns302Domains(sample);
+    assert.deepEqual(extracted.tlds, [...DNS302_DIRECT_TLDS]);
     assert.deepEqual(extracted.suffixes, ['baidu.com', 'dup.only.org', 'qq.com', 'taobao.com']);
     assert.deepEqual(extracted.exact, ['api.alibabacloud.com']);
 
-    const ts = generateCnDomainsTs(extracted);
-    assert.match(ts, /export const CN_DIRECT_TLDS: readonly string\[\] =/);
-    assert.match(ts, /export const CN_EXACT_DOMAINS: readonly string\[\] =/);
-    assert.match(ts, /export const CN_SUFFIX_BLOB: string = `baidu\.com\ndup\.only\.org\nqq\.com\ntaobao\.com`;/);
+    const ts = generateDns302DomainsTs(extracted);
+    assert.match(ts, /export const DNS302_DIRECT_TLDS: readonly string\[\] =/);
+    assert.match(ts, /export const DNS302_EXACT_DOMAINS: readonly string\[\] =/);
+    assert.match(ts, /export const DNS302_SUFFIX_BLOB: string = `baidu\.com\ndup\.only\.org\nqq\.com\ntaobao\.com`;/);
     const transformed = esbuild.transformSync(ts, { loader: 'ts', format: 'esm' });
-    assert.match(transformed.code, /CN_SUFFIX_BLOB/);
+    assert.match(transformed.code, /DNS302_SUFFIX_BLOB/);
   });
 
   it('fetchRemoteText enforces redirect hop limit (<=5), rejects non-200 & missing Location, and leaks zero timers on malformed proxy URLs', async () => {
@@ -864,7 +864,7 @@ describe('committed src/data/*, src/infra/cidr.ts, and src/config.ts invariants'
       ['forced'],
     );
     assert.deepEqual(
-      [...configMod.parseDisabledGroups('dns302, 302, cn302')].sort(),
+      [...configMod.parseDisabledGroups('dns302, 302')].sort(),
       ['dns302'],
     );
     assert.deepEqual(
@@ -1641,17 +1641,17 @@ describe('CF_PASSTHROUGH_DOMAINS, parseEcsOverride, CN_CARRIER_ECS_TABLE & ECS_O
   });
 });
 
-describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns302', () => {
-  it('committed src/data/cn-domains.ts is populated, clean, and has zero conflict with SPECIAL_DOMAINS or CF_PASSTHROUGH_DOMAINS', async () => {
-    const cnData = await bundleAndImportTs('src/data/cn-domains.ts');
+describe('dns302 domain list, isDns302Domain, resolveDns302Target & DISABLE_GROUPS=dns302', () => {
+  it('committed src/data/dns302-domains.ts is populated, clean, and has zero conflict with SPECIAL_DOMAINS or CF_PASSTHROUGH_DOMAINS', async () => {
+    const dns302Data = await bundleAndImportTs('src/data/dns302-domains.ts');
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
 
-    const suffixes = cnData.CN_SUFFIX_BLOB.length > 0 ? cnData.CN_SUFFIX_BLOB.split('\n') : [];
-    assert.ok(suffixes.length >= 5000, `Expected >= 5000 CN suffixes, got ${suffixes.length}`);
+    const suffixes = dns302Data.DNS302_SUFFIX_BLOB.length > 0 ? dns302Data.DNS302_SUFFIX_BLOB.split('\n') : [];
+    assert.ok(suffixes.length >= 5000, `Expected >= 5000 dns302 suffixes, got ${suffixes.length}`);
     assert.equal(suffixes.filter((s) => !s.includes('.')).length, 0, 'No single-label suffixes allowed');
-    assert.equal(new Set(suffixes).size, suffixes.length, 'CN_SUFFIX_BLOB must be deduplicated');
+    assert.equal(new Set(suffixes).size, suffixes.length, 'DNS302_SUFFIX_BLOB must be deduplicated');
 
-    const { isCnRedirectDomain, DEFAULT_CONFIG } = configMod;
+    const { isDns302Domain, DEFAULT_CONFIG } = configMod;
     for (const dom of [
       'www.baidu.com',
       'm.taobao.com',
@@ -1664,7 +1664,7 @@ describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns30
       'test.xn--fiqs8s',
       'WWW.BAIDU.COM.',
     ]) {
-      assert.equal(isCnRedirectDomain(dom), true, `Expected DNS302 match for ${dom}`);
+      assert.equal(isDns302Domain(dom), true, `Expected dns302 match for ${dom}`);
     }
 
     for (const dom of [
@@ -1683,7 +1683,7 @@ describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns30
       'argotunnel.com',
       'lenovo.com.cdn.cloudflare.net',
     ]) {
-      assert.equal(isCnRedirectDomain(dom), false, `Expected NO DNS302 match for ${dom}`);
+      assert.equal(isDns302Domain(dom), false, `Expected NO dns302 match for ${dom}`);
     }
 
     const specialList = DEFAULT_CONFIG.specialDomains.flatMap((r) => r.domains);
@@ -1691,25 +1691,97 @@ describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns30
     for (const pat of [...specialList, ...passthroughList]) {
       const clean = pat.startsWith('=') ? pat.slice(1) : pat;
       assert.equal(
-        isCnRedirectDomain(clean),
+        isDns302Domain(clean),
         false,
-        `SPECIAL_DOMAINS/CF_PASSTHROUGH_DOMAINS entry must not conflict with cn-domains: ${pat}`,
+        `SPECIAL_DOMAINS/CF_PASSTHROUGH_DOMAINS entry must not conflict with dns302-domains: ${pat}`,
       );
     }
   });
 
+  it('resolveDns302Target supports multi-country custom rules, dns302Url override on default rules, and exact/suffix boundaries', async () => {
+    const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
+    const { DEFAULT_CONFIG, DEFAULT_DNS302_URL, DNS302_RULES, resolveDns302Target } = configMod;
+
+    // Default rule set matches CN and ignores other countries
+    assert.equal(resolveDns302Target('www.baidu.com', 'CN', DEFAULT_CONFIG), DEFAULT_DNS302_URL);
+    assert.equal(resolveDns302Target('www.baidu.com', 'cn', DEFAULT_CONFIG), DEFAULT_DNS302_URL);
+    assert.equal(resolveDns302Target('www.baidu.com', 'US', DEFAULT_CONFIG), null);
+    assert.equal(resolveDns302Target('www.baidu.com', '', DEFAULT_CONFIG), null);
+
+    // Explicit dns302Url override applies when using default DNS302_RULES
+    const overriddenDefault = {
+      ...DEFAULT_CONFIG,
+      dns302Url: 'https://custom-default.example/dns-query',
+    };
+    assert.equal(
+      resolveDns302Target('www.baidu.com', 'CN', overriddenDefault),
+      'https://custom-default.example/dns-query',
+    );
+    assert.equal(resolveDns302Target('www.baidu.com', 'JP', overriddenDefault), null);
+
+    // Custom multi-country rules with suffix + exact patterns + wildcard country
+    const jpTarget = 'https://jp-doh.example/dns-query';
+    const globalTarget = 'https://global-doh.example/dns-query';
+    const customConfig = {
+      ...DEFAULT_CONFIG,
+      dns302Rules: [
+        ...DNS302_RULES,
+        {
+          countries: ['jp'],
+          targetUrl: jpTarget,
+          domains: ['jp', '=exact.example.org'],
+        },
+        {
+          countries: ['*'],
+          targetUrl: globalTarget,
+          domains: ['anycountry.test'],
+        },
+      ],
+    };
+
+    assert.equal(resolveDns302Target('www.baidu.com', 'CN', customConfig), DEFAULT_DNS302_URL);
+    assert.equal(resolveDns302Target('example.co.jp', 'JP', customConfig), jpTarget);
+    assert.equal(resolveDns302Target('JP.', 'jp', customConfig), jpTarget);
+    assert.equal(resolveDns302Target('exact.example.org', 'JP', customConfig), jpTarget);
+    assert.equal(resolveDns302Target('sub.exact.example.org', 'JP', customConfig), null);
+    assert.equal(resolveDns302Target('notjp', 'JP', customConfig), null);
+    assert.equal(resolveDns302Target('example.jp.com', 'JP', customConfig), null);
+    assert.equal(resolveDns302Target('example.co.jp', 'US', customConfig), null);
+    assert.equal(resolveDns302Target('api.anycountry.test', 'SG', customConfig), globalTarget);
+    assert.equal(resolveDns302Target('api.anycountry.test', '', customConfig), globalTarget);
+    assert.equal(resolveDns302Target('.', 'JP', customConfig), null);
+
+    // Custom match predicate receives normalized domain
+    let seen = null;
+    const matchConfig = {
+      ...DEFAULT_CONFIG,
+      dns302Rules: [
+        {
+          countries: ['SG'],
+          targetUrl: 'https://sg-doh.example/dns-query',
+          match: (q) => {
+            seen = q;
+            return q.endsWith('.sg');
+          },
+        },
+      ],
+    };
+    assert.equal(resolveDns302Target('Foo.Example.SG.', 'sg', matchConfig), 'https://sg-doh.example/dns-query');
+    assert.equal(seen, 'foo.example.sg');
+  });
+
   it('applyEnvConfig handles DISABLE_GROUPS=dns302 aliases, all/*, defaults, and memoization', async () => {
     const configMod = await bundleAndImportTs('src/config.ts', STUB_RUNTIME_OPTS);
-    const { DEFAULT_CONFIG, DEFAULT_CN_REDIRECT_URL, applyEnvConfig, parseDisabledGroups } = configMod;
+    const { DEFAULT_CONFIG, DEFAULT_DNS302_URL, DNS302_RULES, applyEnvConfig, parseDisabledGroups } = configMod;
 
     assert.equal('dns302' in DEFAULT_CONFIG, false);
-    assert.equal(DEFAULT_CONFIG.cnRedirectUrl, DEFAULT_CN_REDIRECT_URL);
-    assert.equal(DEFAULT_CN_REDIRECT_URL, 'https://223.5.5.5/dns-query');
+    assert.equal(DEFAULT_CONFIG.dns302Url, DEFAULT_DNS302_URL);
+    assert.equal(DEFAULT_CONFIG.dns302Rules, DNS302_RULES);
+    assert.equal(DEFAULT_DNS302_URL, 'https://223.5.5.5/dns-query');
 
     assert.deepEqual([...parseDisabledGroups('dns302')].sort(), ['dns302']);
     assert.deepEqual([...parseDisabledGroups('302')].sort(), ['dns302']);
-    assert.deepEqual([...parseDisabledGroups('cn302')].sort(), ['dns302']);
-    assert.deepEqual([...parseDisabledGroups('DNS302, 302, cn302')].sort(), ['dns302']);
+    assert.deepEqual([...parseDisabledGroups('DNS302, 302')].sort(), ['dns302']);
     assert.equal(parseDisabledGroups('all').has('dns302'), true);
     assert.equal(parseDisabledGroups('*').has('dns302'), true);
 
@@ -1730,7 +1802,7 @@ describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns30
 
     const merged = applyEnvConfig(off1, { DISABLE_GROUPS: 'meta' });
     assert.deepEqual([...merged.disabledGroups].sort(), ['dns302', 'meta']);
-    assert.equal(applyEnvConfig(off1, { DISABLE_GROUPS: 'cn302' }), off1);
+    assert.equal(applyEnvConfig(off1, { DISABLE_GROUPS: '302' }), off1);
   });
 });
 

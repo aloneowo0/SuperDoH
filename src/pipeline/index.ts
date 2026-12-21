@@ -17,10 +17,7 @@ import {
   safeHttpsAnswerCount,
   type HttpsEchOverride,
 } from '../dns/rewrite.js';
-import {
-  DEFAULT_CN_REDIRECT_URL,
-  isCnRedirectDomain,
-} from '../rules/cn-redirect.js';
+import { resolveDns302Target } from '../rules/dns302.js';
 import { resolveYoutubeGgcFlow } from '../rules/google.js';
 import { ALL_OPTIMIZABLE_GROUPS, resolveAddressSet } from '../rules/index.js';
 import { isLocalReservedDomain } from '../rules/local-reserved.js';
@@ -150,6 +147,31 @@ export async function resolveDohFlow(
     };
   }
 
+  const qname = clientReq.qname;
+  if (
+    !(config.disabledGroups?.has('dns302') ?? false) &&
+    clientReq.wire.byteLength <= 512
+  ) {
+    const targetBase = resolveDns302Target(qname, clientCountry, config);
+    if (
+      targetBase !== null &&
+      !isPassthroughDomain(qname, config.passthroughDomains) &&
+      matchSpecialDomain(qname, config.specialDomains) === null
+    ) {
+      const encoded = encodeDnsBase64Url(clientReq.wire);
+      const redirectUrl = `${targetBase}${targetBase.includes('?') ? '&' : '?'}dns=${encoded}`;
+      return {
+        wire: clientReq.wire,
+        rcode: 0,
+        answerCount: 0,
+        stage: 'redirect',
+        group: 'none',
+        upstream: 'none',
+        redirectUrl,
+      };
+    }
+  }
+
   const isCn = clientCountry.trim().toUpperCase() === 'CN';
   if (!isCn) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
@@ -167,7 +189,6 @@ export async function resolveDohFlow(
   }
 
   const qtype = clientReq.qtype;
-  const qname = clientReq.qname;
   if (isPassthroughDomain(qname, config.passthroughDomains)) {
     const res = await runStage1Query(clientReq, clientIP, config, env);
     if (!res.ok) {
@@ -184,25 +205,6 @@ export async function resolveDohFlow(
   }
 
   const rawSpecialHit = matchSpecialDomain(qname, config.specialDomains);
-  if (
-    rawSpecialHit === null &&
-    !(config.disabledGroups?.has('dns302') ?? false) &&
-    clientReq.wire.byteLength <= 512 &&
-    isCnRedirectDomain(qname)
-  ) {
-    const targetBase = config.cnRedirectUrl ?? DEFAULT_CN_REDIRECT_URL;
-    const encoded = encodeDnsBase64Url(clientReq.wire);
-    const redirectUrl = `${targetBase}${targetBase.includes('?') ? '&' : '?'}dns=${encoded}`;
-    return {
-      wire: clientReq.wire,
-      rcode: 0,
-      answerCount: 0,
-      stage: 'redirect',
-      group: 'none',
-      upstream: 'none',
-      redirectUrl,
-    };
-  }
 
   if (areAllGroupsDisabled(config)) {
     const res = await runStage1Query(clientReq, clientIP, config, env);

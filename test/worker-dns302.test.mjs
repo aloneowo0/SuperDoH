@@ -32,7 +32,12 @@ const HUFFMAN_PAD_RE = /^[3456789Abdfghlmn]+$/;
 
 const suite = setupWorkerSuite();
 
-function assertRedirect302(res, expectedWire, label) {
+function assertRedirect302(
+  res,
+  expectedWire,
+  label,
+  expectedPrefix = 'https://223.5.5.5/dns-query?dns=',
+) {
   assert.equal(res.status, 302, `${label}: expected HTTP 302`);
   assert.equal(res.headers.get('Cache-Control'), 'private, no-store', `${label}: Cache-Control`);
   assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer', `${label}: Referrer-Policy`);
@@ -42,7 +47,7 @@ function assertRedirect302(res, expectedWire, label) {
   assert.equal(res.headers.get('X-Upstream-Time'), null, `${label}: no timing header`);
 
   const location = res.headers.get('Location');
-  assert.ok(location && location.startsWith('https://223.5.5.5/dns-query?dns='), `${label}: bad Location ${location}`);
+  assert.ok(location && location.startsWith(expectedPrefix), `${label}: bad Location ${location}`);
   const xPadding = res.headers.get('X-Padding');
   assert.ok(
     xPadding && xPadding.length >= 16 && HUFFMAN_PAD_RE.test(xPadding),
@@ -60,7 +65,7 @@ function assertRedirect302(res, expectedWire, label) {
   assert.deepEqual(decoded, expectedWire, `${label}: decoded wire must match original query byte-for-byte`);
 }
 
-describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection', () => {
+describe('worker-dns302: Region-Neutral Extensible Zero-Subrequest HTTP 302 Redirection', () => {
   it('returns 302 to 223.5.5.5 for POST/GET/HEAD CN queries with 0 upstream calls and privacy-clean logs', async () => {
     await suite.withSpyMiniflare({}, async (mf, ctrl) => {
       let outboundCalls = 0;
@@ -148,8 +153,8 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
     });
   });
 
-  it('disables redirection and forwards upstream when DISABLE_GROUPS includes dns302, 302, cn302, or all', async () => {
-    for (const rawToggle of ['dns302', '302', 'cn302', 'all']) {
+  it('disables redirection and forwards upstream when DISABLE_GROUPS includes dns302, 302, or all', async () => {
+    for (const rawToggle of ['dns302', '302', 'all']) {
       await suite.withSpyMiniflare({ extraBindings: { DISABLE_GROUPS: rawToggle } }, async (mf, ctrl) => {
         let outboundCalls = 0;
         ctrl.setOutbound(async (req) => {
@@ -252,5 +257,128 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
       assert.equal(bigRes.headers.get('Content-Type'), doh.DNS_MEDIA_TYPE);
       assert.ok(outboundCalls > callsBeforeLocal);
     });
+  });
+
+  it('redirects non-CN visitors via custom Dns302Rule passed to createWorkerHandler while keeping safety exemptions', async () => {
+    const customBundle = (await esbuild.build({
+      stdin: {
+        contents: `
+          export { createWorkerHandler } from './src/index.ts';
+          export { DEFAULT_CONFIG, DNS302_RULES } from './src/config.ts';
+        `,
+        resolveDir: path.resolve(__dirname, '..'),
+        loader: 'ts',
+      },
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      plugins: [
+        {
+          name: 'resolve-runtime-deps',
+          setup(build) {
+            build.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({
+              path: 'cloudflare:sockets',
+              namespace: 'stub-sockets',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'stub-sockets' }, () => ({
+              contents: 'export function connect() { throw new Error("stubbed"); }',
+              loader: 'js',
+            }));
+            build.onResolve({ filter: /^@superdoh\// }, (args) => ({
+              path: import.meta.resolve(args.path),
+              external: true,
+            }));
+          },
+        },
+      ],
+    })).outputFiles[0].text;
+    const { createWorkerHandler, DEFAULT_CONFIG, DNS302_RULES } = await import(
+      `data:text/javascript;base64,${Buffer.from(customBundle).toString('base64')}`,
+    );
+
+    const jpTarget = 'https://jp-doh.example/dns-query';
+    const handler = createWorkerHandler({
+      ...DEFAULT_CONFIG,
+      dns302Rules: [
+        ...DNS302_RULES,
+        {
+          countries: ['JP'],
+          targetUrl: jpTarget,
+          domains: ['jp', '=exact.example.org', '=x.com', '=argotunnel.com'],
+        },
+      ],
+    });
+
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async (input) => {
+      upstreamCalls++;
+      const req = input instanceof Request ? input : new Request(input);
+      const qMsg = dns.parse(new Uint8Array(await req.arrayBuffer()));
+      return dnsWireResponse(
+        makeDnsAnswerWire(qMsg, makeARecords(qMsg.questions[0].name, ['203.0.113.10'], 120)),
+      );
+    };
+
+    const makeReq = (wire, country) => {
+      const req = new Request('https://superdoh.test/dns-query', {
+        method: 'POST',
+        headers: {
+          'Content-Type': doh.DNS_MEDIA_TYPE,
+          Accept: doh.DNS_MEDIA_TYPE,
+        },
+        body: wire,
+      });
+      Object.defineProperty(req, 'cf', { value: { country }, configurable: true });
+      return req;
+    };
+
+    try {
+      const jpWire = dns.query('example.co.jp', 'A', { id: 0x6401 });
+      const jpRes = await handler.fetch(makeReq(jpWire, 'JP'), {}, { waitUntil() {} });
+      assertRedirect302(jpRes, jpWire, 'JP suffix match', `${jpTarget}?dns=`);
+      assert.equal((await jpRes.arrayBuffer()).byteLength, 0);
+
+      const exactWire = dns.query('exact.example.org', 'A', { id: 0x6402 });
+      const exactRes = await handler.fetch(makeReq(exactWire, 'jp'), {}, { waitUntil() {} });
+      assertRedirect302(exactRes, exactWire, 'JP exact match', `${jpTarget}?dns=`);
+      assert.equal((await exactRes.arrayBuffer()).byteLength, 0);
+      assert.equal(upstreamCalls, 0, 'Custom JP 302 redirects must trigger 0 upstream subrequests');
+
+      // Different country (US) does not match JP rule
+      const usRes = await handler.fetch(makeReq(jpWire, 'US'), {}, { waitUntil() {} });
+      assert.equal(usRes.status, 200);
+      assert.ok(upstreamCalls >= 1);
+
+      // Default CN rule remains active alongside custom rules
+      const cnWire = dns.query('www.baidu.com', 'A', { id: 0x6403 });
+      const cnRes = await handler.fetch(makeReq(cnWire, 'CN'), {}, { waitUntil() {} });
+      assertRedirect302(cnRes, cnWire, 'Default CN rule alongside custom JP rule');
+
+      // Safety exemptions still hold even if a custom rule explicitly lists them
+      const specialRes = await handler.fetch(
+        makeReq(dns.query('x.com', 'A', { id: 0x6404 }), 'JP'),
+        {},
+        { waitUntil() {} },
+      );
+      assert.equal(specialRes.status, 200, 'SPECIAL_DOMAINS must not redirect even on custom JP rule');
+      const ptRes = await handler.fetch(
+        makeReq(dns.query('argotunnel.com', 'A', { id: 0x6405 }), 'JP'),
+        {},
+        { waitUntil() {} },
+      );
+      assert.equal(ptRes.status, 200, 'CF_PASSTHROUGH_DOMAINS must not redirect even on custom JP rule');
+
+      // DISABLE_GROUPS=dns302 disables custom JP rules as well
+      const disabledRes = await handler.fetch(
+        makeReq(jpWire, 'JP'),
+        { DISABLE_GROUPS: 'dns302' },
+        { waitUntil() {} },
+      );
+      assert.equal(disabledRes.status, 200);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

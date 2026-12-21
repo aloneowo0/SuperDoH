@@ -71,6 +71,17 @@ export interface ClientCfInfo {
   readonly regionCode?: string | undefined;
 }
 
+export interface Dns302Rule {
+  /** ISO 3166-1 alpha-2 visitor country codes (case-insensitive, e.g. `['CN']`, or `['*']` for any). */
+  readonly countries: readonly string[];
+  /** Target RFC 8484 GET-capable DoH endpoint URL. */
+  readonly targetUrl: string;
+  /** Optional domain patterns (`example.org` suffix or `=exact.example.org`). */
+  readonly domains?: readonly string[] | undefined;
+  /** Optional custom domain matcher predicate. */
+  readonly match?: ((qname: string) => boolean) | undefined;
+}
+
 export interface WorkerConfig {
   readonly upstreams: UpstreamsConfig;
   readonly ecsPrefix4: number;
@@ -87,7 +98,8 @@ export interface WorkerConfig {
   readonly fastlyPopBases?: readonly number[] | undefined;
   readonly preferredDomains: PreferredDomainsConfig;
   readonly disabledGroups?: ReadonlySet<DisableableGroup> | undefined;
-  readonly cnRedirectUrl?: string | undefined;
+  readonly dns302Url?: string | undefined;
+  readonly dns302Rules?: readonly Dns302Rule[] | undefined;
 }
 
 export interface Env {

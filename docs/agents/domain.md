@@ -10,7 +10,7 @@
 - 如果存在 CONTEXT-MAP.md，按照映射阅读相关上下文。
 - 阅读与当前工作相关的 ADR。
 - 文档不存在时继续工作，不提前创建占位文档；由 domain-modeling 在术语或决策确定时按需创建。
-- 当前活跃决策记录范围：ADR 0001–0007（最新为 [0007-dns302-domestic-doh-redirect.md](../adr/0007-dns302-domestic-doh-redirect.md)）。
+- 当前活跃决策记录范围：ADR 0001–0007（最新为 [0007-dns302-doh-redirect.md](../adr/0007-dns302-doh-redirect.md)）。
 
 ## Vocabulary
 

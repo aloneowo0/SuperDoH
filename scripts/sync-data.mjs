@@ -3,11 +3,11 @@
  * On-demand offline data sync for SuperDoH.
  *
  * Fetches Loyalsoldier GeoIP text lists, Cealing-Host Google rules, and
- * Loyalsoldier domain-list-custom CN domains, precompiles sorted disjoint CIDR
- * intervals, and writes:
+ * Loyalsoldier domain-list-custom default dns302 domains, precompiles sorted
+ * disjoint CIDR intervals, and writes:
  *   - src/data/cidrs.ts
  *   - src/data/google-proxy.ts
- *   - src/data/cn-domains.ts
+ *   - src/data/dns302-domains.ts
  *
  * Supports `--proxy <url>` or HTTPS_PROXY / HTTP_PROXY / ALL_PROXY via
  * built-in `node:http` CONNECT tunneling + `node:https` (zero dependencies).
@@ -27,14 +27,14 @@ export const DEFAULT_GEOIP_URL =
   'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/';
 export const DEFAULT_CEALING_URL =
   'https://gitlab.com/SpaceTimee/Cealing-Host/raw/main/Cealing-Host.json';
-export const DEFAULT_CN_DOMAINS_URL =
+export const DEFAULT_DNS302_DOMAINS_URL =
   'https://raw.githubusercontent.com/Loyalsoldier/domain-list-custom/release/cn.txt';
 
 /**
- * Chinese ccTLD / IDN TLDs whose entire zone is treated as domestic CN for `DNS302` redirection.
- * Corresponds to: `.cn`, `.中国`, `.中國`, `.政务`, `.网络`, `.公司`.
+ * Default ccTLD / IDN TLDs whose entire zone is included in the default `dns302`
+ * offline domain set (for `.cn`, `.中国`, `.中國`, `.政务`, `.网络`, `.公司`).
  */
-export const CN_DIRECT_TLDS = Object.freeze([
+export const DNS302_DIRECT_TLDS = Object.freeze([
   'cn',
   'xn--fiqs8s',
   'xn--fiqz9s',
@@ -43,9 +43,9 @@ export const CN_DIRECT_TLDS = Object.freeze([
   'xn--55qx5d',
 ]);
 
-const CN_DIRECT_TLDS_SET = new Set(CN_DIRECT_TLDS);
+const DNS302_DIRECT_TLDS_SET = new Set(DNS302_DIRECT_TLDS);
 
-const CN_DOMAIN_DISALLOWED_ATTRS = new Set(['ads', 'telemetry', '!cn']);
+const DNS302_DOMAIN_DISALLOWED_ATTRS = new Set(['ads', 'telemetry', '!cn']);
 
 const OVERSEAS_SHARED_CDN_SUFFIXES = Object.freeze([
   'cloudflare.net',
@@ -790,10 +790,10 @@ function isValidAsciiDomain(domain) {
   return true;
 }
 
-function hasDirectCnTld(domain) {
+function hasDirectDns302Tld(domain) {
   const lastDot = domain.lastIndexOf('.');
   const tld = lastDot === -1 ? domain : domain.slice(lastDot + 1);
-  return CN_DIRECT_TLDS_SET.has(tld);
+  return DNS302_DIRECT_TLDS_SET.has(tld);
 }
 
 function matchesSuffixSet(domain, suffixSet, includeSelf) {
@@ -810,13 +810,14 @@ function matchesSuffixSet(domain, suffixSet, includeSelf) {
 
 /**
  * Parse and fold `Loyalsoldier/domain-list-custom` `release/cn.txt` rules into
- * deduplicated, parent-folded suffix and exact domain arrays.
+ * deduplicated, parent-folded suffix and exact domain arrays for the default
+ * `dns302` offline dataset.
  * @param {string} rawText
  * @returns {{ tlds: string[], suffixes: string[], exact: string[] }}
  */
-export function extractCnDomains(rawText) {
+export function extractDns302Domains(rawText) {
   if (typeof rawText !== 'string' || rawText.length === 0) {
-    return { tlds: [...CN_DIRECT_TLDS], suffixes: [], exact: [] };
+    return { tlds: [...DNS302_DIRECT_TLDS], suffixes: [], exact: [] };
   }
 
   const candidateSuffixes = new Set();
@@ -839,7 +840,7 @@ export function extractCnDomains(rawText) {
     let skipByAttr = false;
     for (let i = 1; i < parts.length; i++) {
       const attr = parts[i].trim().toLowerCase().replace(/^@+/, '');
-      if (CN_DOMAIN_DISALLOWED_ATTRS.has(attr)) {
+      if (DNS302_DOMAIN_DISALLOWED_ATTRS.has(attr)) {
         skipByAttr = true;
         break;
       }
@@ -853,7 +854,7 @@ export function extractCnDomains(rawText) {
       const tok = headTokens[i].trim().toLowerCase();
       if (tok.startsWith('@')) {
         const attr = tok.slice(1);
-        if (CN_DOMAIN_DISALLOWED_ATTRS.has(attr)) {
+        if (DNS302_DOMAIN_DISALLOWED_ATTRS.has(attr)) {
           skipByAttr = true;
           break;
         }
@@ -881,13 +882,13 @@ export function extractCnDomains(rawText) {
     const domain = domainPart.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
     if (!isValidAsciiDomain(domain)) continue;
 
-    // Single-label TLDs: only keep those already covered by CN_DIRECT_TLDS (and skip adding them twice).
+    // Single-label TLDs: only keep those already covered by DNS302_DIRECT_TLDS (and skip adding them twice).
     if (!domain.includes('.')) {
       continue;
     }
 
-    // Already covered by CN_DIRECT_TLDS or hosted under overseas multi-tenant shared CDN roots.
-    if (hasDirectCnTld(domain)) continue;
+    // Already covered by DNS302_DIRECT_TLDS or hosted under overseas multi-tenant shared CDN roots.
+    if (hasDirectDns302Tld(domain)) continue;
     if (matchesSuffixSet(domain, OVERSEAS_SHARED_CDN_SET, true)) continue;
 
     if (isFull) {
@@ -916,20 +917,20 @@ export function extractCnDomains(rawText) {
   exact.sort();
 
   return {
-    tlds: [...CN_DIRECT_TLDS],
+    tlds: [...DNS302_DIRECT_TLDS],
     suffixes,
     exact,
   };
 }
 
 /**
- * Generate `src/data/cn-domains.ts` using a single newline-delimited blob for suffixes
+ * Generate `src/data/dns302-domains.ts` using a single newline-delimited blob for suffixes
  * to minimize V8 AST parsing cost during Worker cold starts.
  * @param {{ tlds: readonly string[], suffixes: readonly string[], exact: readonly string[] }} extracted
  * @returns {string}
  */
-export function generateCnDomainsTs(extracted) {
-  const tlds = extracted.tlds ?? CN_DIRECT_TLDS;
+export function generateDns302DomainsTs(extracted) {
+  const tlds = extracted.tlds ?? DNS302_DIRECT_TLDS;
   const suffixes = extracted.suffixes ?? [];
   const exact = extracted.exact ?? [];
 
@@ -945,16 +946,17 @@ export function generateCnDomainsTs(extracted) {
     .replace(/\$\{/g, '\\${');
 
   return `/**
- * Precompiled domestic CN domain lists for zero-subrequest HTTP 302 redirection.
+ * Default offline-synced domain lists for the dns302 zero-subrequest HTTP 302 redirection module.
  * Generated on demand by scripts/sync-data.mjs — committed for zero-network builds.
  * Source: Loyalsoldier/domain-list-custom release/cn.txt (MIT).
+ * To add rules for other countries/regions, extend DNS302_RULES in src/rules/dns302.ts.
  */
 
-export const CN_DIRECT_TLDS: readonly string[] = ${tldsBlock};
+export const DNS302_DIRECT_TLDS: readonly string[] = ${tldsBlock};
 
-export const CN_EXACT_DOMAINS: readonly string[] = ${exactBlock};
+export const DNS302_EXACT_DOMAINS: readonly string[] = ${exactBlock};
 
-export const CN_SUFFIX_BLOB: string = \`${escapedBlob}\`;
+export const DNS302_SUFFIX_BLOB: string = \`${escapedBlob}\`;
 `;
 }
 
@@ -1210,15 +1212,15 @@ function resolveProxyOption(explicitProxy) {
 }
 
 /**
- * Fetch GeoIP, Cealing-Host, and CN domain lists, compile intervals, and write
- * `src/data/cidrs.ts`, `src/data/google-proxy.ts`, and `src/data/cn-domains.ts`.
+ * Fetch GeoIP, Cealing-Host, and default dns302 domain lists, compile intervals, and write
+ * `src/data/cidrs.ts`, `src/data/google-proxy.ts`, and `src/data/dns302-domains.ts`.
  * @param {{
  *   proxy?: string | undefined,
  *   geoipUrl?: string | undefined,
  *   cealingUrl?: string | undefined,
- *   cnDomainsUrl?: string | undefined,
+ *   dns302DomainsUrl?: string | undefined,
  *   skipCealing?: boolean | undefined,
- *   skipCnDomains?: boolean | undefined,
+ *   skipDns302Domains?: boolean | undefined,
  *   outDir?: string | undefined,
  *   timeoutMs?: number | undefined,
  *   fetchText?: ((url: string) => Promise<string>) | undefined,
@@ -1229,9 +1231,9 @@ export async function syncData(options = {}) {
   const geoipBaseRaw = options.geoipUrl || DEFAULT_GEOIP_URL;
   const geoipBase = geoipBaseRaw.endsWith('/') ? geoipBaseRaw : `${geoipBaseRaw}/`;
   const cealingUrl = options.cealingUrl || DEFAULT_CEALING_URL;
-  const cnDomainsUrl = options.cnDomainsUrl || DEFAULT_CN_DOMAINS_URL;
+  const dns302DomainsUrl = options.dns302DomainsUrl || DEFAULT_DNS302_DOMAINS_URL;
   const skipCealing = options.skipCealing === true;
-  const skipCnDomains = options.skipCnDomains === true;
+  const skipDns302Domains = options.skipDns302Domains === true;
   const outDir = options.outDir || path.join(REPO_ROOT, 'src', 'data');
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -1272,15 +1274,15 @@ export async function syncData(options = {}) {
     googleProxyTs = generateGoogleProxyTs(googleRules);
   }
 
-  let extractedCnDomains = null;
-  let cnDomainsTs = null;
-  if (!skipCnDomains) {
-    const rawCnDomains = await fetchText(cnDomainsUrl);
-    extractedCnDomains = extractCnDomains(rawCnDomains);
-    if (extractedCnDomains.suffixes.length === 0) {
-      throw new Error('CN domains list returned 0 CN domains');
+  let extractedDns302Domains = null;
+  let dns302DomainsTs = null;
+  if (!skipDns302Domains) {
+    const rawDns302Domains = await fetchText(dns302DomainsUrl);
+    extractedDns302Domains = extractDns302Domains(rawDns302Domains);
+    if (extractedDns302Domains.suffixes.length === 0) {
+      throw new Error('dns302 domains list returned 0 domains');
     }
-    cnDomainsTs = generateCnDomainsTs(extractedCnDomains);
+    dns302DomainsTs = generateDns302DomainsTs(extractedDns302Domains);
   }
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -1293,16 +1295,16 @@ export async function syncData(options = {}) {
     fs.writeFileSync(googleProxyPath, googleProxyTs, 'utf8');
   }
 
-  let cnDomainsPath = null;
-  if (cnDomainsTs !== null) {
-    cnDomainsPath = path.join(outDir, 'cn-domains.ts');
-    fs.writeFileSync(cnDomainsPath, cnDomainsTs, 'utf8');
+  let dns302DomainsPath = null;
+  if (dns302DomainsTs !== null) {
+    dns302DomainsPath = path.join(outDir, 'dns302-domains.ts');
+    fs.writeFileSync(dns302DomainsPath, dns302DomainsTs, 'utf8');
   }
 
   return {
     cidrsPath,
     googleProxyPath,
-    cnDomainsPath,
+    dns302DomainsPath,
     counts: {
       CF: cidrsByKey.CF.length,
       CFT: cidrsByKey.CFT.length,
@@ -1311,8 +1313,8 @@ export async function syncData(options = {}) {
       FASTLY: cidrsByKey.FASTLY.length,
       CN: cidrsByKey.CN.length,
       googleRules: googleRules ? googleRules.length : 0,
-      cnDomains: extractedCnDomains
-        ? extractedCnDomains.suffixes.length + extractedCnDomains.exact.length
+      dns302Domains: extractedDns302Domains
+        ? extractedDns302Domains.suffixes.length + extractedDns302Domains.exact.length
         : 0,
     },
   };
@@ -1334,14 +1336,14 @@ function parseCliArgs(argv) {
       opts.cealingUrl = argv[++i];
     } else if (arg.startsWith('--cealing-url=')) {
       opts.cealingUrl = arg.slice('--cealing-url='.length);
-    } else if (arg === '--cn-domains-url' && argv[i + 1]) {
-      opts.cnDomainsUrl = argv[++i];
-    } else if (arg.startsWith('--cn-domains-url=')) {
-      opts.cnDomainsUrl = arg.slice('--cn-domains-url='.length);
+    } else if (arg === '--dns302-domains-url' && argv[i + 1]) {
+      opts.dns302DomainsUrl = argv[++i];
+    } else if (arg.startsWith('--dns302-domains-url=')) {
+      opts.dns302DomainsUrl = arg.slice('--dns302-domains-url='.length);
     } else if (arg === '--skip-cealing') {
       opts.skipCealing = true;
-    } else if (arg === '--skip-cn-domains') {
-      opts.skipCnDomains = true;
+    } else if (arg === '--skip-dns302-domains') {
+      opts.skipDns302Domains = true;
     } else if (arg === '--out-dir' && argv[i + 1]) {
       opts.outDir = argv[++i];
     } else if (arg.startsWith('--out-dir=')) {
@@ -1357,7 +1359,7 @@ if (isMain) {
   syncData(cliOpts)
     .then((res) => {
       console.log(
-        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, FASTLY=${res.counts.FASTLY}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}, cnDomains=${res.counts.cnDomains}`,
+        `Synced data: CF=${res.counts.CF}, CFT=${res.counts.CFT}, META=${res.counts.META}, VRC=${res.counts.VRC}, FASTLY=${res.counts.FASTLY}, CN=${res.counts.CN}, googleRules=${res.counts.googleRules}, dns302Domains=${res.counts.dns302Domains}`,
       );
     })
     .catch((err) => {

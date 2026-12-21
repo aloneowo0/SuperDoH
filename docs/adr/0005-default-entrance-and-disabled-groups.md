@@ -6,7 +6,7 @@ Status: accepted
 > 1. **修订 ADR 0004 §1 中的 `ENTRANCE` 空值策略**：未配置或空白 `ENTRANCE` 时默认回退至标准路径 `/dns-query`（`DEFAULT_ENTRANCE`），同时从 `wrangler.jsonc` 中移除默认 `vars` 并启用 `"keep_vars": true`，消除公开配置中的个人路径硬编码并确保升级部署不覆盖 Dashboard 环境变量。
 > 2. **新增运行时策略组开关 `DISABLE_GROUPS`**：支持通过环境变量按组或 `all` 动态禁用特定 `CN` 优化策略组并无损退回 Stage-1 原样透传。
 >
-> 注：本文最初定义的 7 个 `DISABLE_GROUPS` 策略组已由 [ADR 0007](./0007-dns302-domestic-doh-redirect.md) 扩展为 8 个正交策略组（新增第 8 组 `dns302`，别名 `302` / `cn302`，并随 `all` / `*` 一并禁用）。
+> 注：本文最初定义的 7 个 `DISABLE_GROUPS` 策略组已由 [ADR 0007](./0007-dns302-doh-redirect.md) 扩展为 8 个正交策略组（新增第 8 组 `dns302`，别名 `302`，并随 `all` / `*` 一并禁用）。
 
 ## 背景
 

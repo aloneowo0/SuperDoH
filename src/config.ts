@@ -22,9 +22,11 @@ import {
 } from './dns/ecs-override.js';
 import { BLOCKED_CIDRS, ECS_PREFIX4, ECS_PREFIX6 } from './dns/edns.js';
 import {
-  DEFAULT_CN_REDIRECT_URL,
-  isCnRedirectDomain,
-} from './rules/cn-redirect.js';
+  DEFAULT_DNS302_URL,
+  DNS302_RULES,
+  isDns302Domain,
+  resolveDns302Target,
+} from './rules/dns302.js';
 import {
   DEFAULT_FASTLY_POP_BASES,
   DEFAULT_FASTLY_PREFERRED_DOMAIN,
@@ -55,6 +57,7 @@ import {
 } from './rules/passthrough.js';
 import type {
   DisableableGroup,
+  Dns302Rule,
   EcsOverrideConfig,
   Env,
   PreferredDomainsConfig,
@@ -72,9 +75,10 @@ export {
   BLOCKED_CIDRS,
   CF_PASSTHROUGH_DOMAINS,
   CN_CARRIER_ECS_TABLE,
-  DEFAULT_CN_REDIRECT_URL,
+  DEFAULT_DNS302_URL,
   DEFAULT_FASTLY_POP_BASES,
   DEFAULT_FASTLY_PREFERRED_DOMAIN,
+  DNS302_RULES,
   ECS_PREFIX4,
   ECS_PREFIX6,
   FASTLY_POP_CIDRS,
@@ -90,13 +94,15 @@ export {
   UPSTREAMS,
   VERCEL_DOMAINS,
   X_DOMAINS,
-  isCnRedirectDomain,
+  isDns302Domain,
   isPassthroughDomain,
   parseEcsOverride,
+  resolveDns302Target,
   resolveEffectiveClientIp,
   resolveMetaUpstream,
   type CarrierEcsTable,
   type CnCarrier,
+  type Dns302Rule,
   type ResolvedMetaUpstream,
 };
 
@@ -166,7 +172,8 @@ export const DEFAULT_CONFIG: WorkerConfig = {
   metaEcsGroups: META_ECS_GROUPS,
   fastlyPopBases: DEFAULT_FASTLY_POP_BASES,
   preferredDomains: PREFERRED_DOMAINS,
-  cnRedirectUrl: DEFAULT_CN_REDIRECT_URL,
+  dns302Url: DEFAULT_DNS302_URL,
+  dns302Rules: DNS302_RULES,
 };
 
 const DISABLED_GROUP_ALIASES: Record<string, DisableableGroup> = {
@@ -183,14 +190,13 @@ const DISABLED_GROUP_ALIASES: Record<string, DisableableGroup> = {
   'forced-ech': 'forced',
   dns302: 'dns302',
   '302': 'dns302',
-  cn302: 'dns302',
 };
 
 /**
  * Parse comma/whitespace-separated `DISABLE_GROUPS` tokens into a set of disabled policy groups:
  * 6 provider groups (`cf`/`cloudflare`, `cft`/`cloudfront`, `vrc`/`vercel`, `fastly`, `meta`, `google`),
- * 1 forced-ECH rescue table group (`forced`/`forced-ech`), 1 domestic 302 redirect group
- * (`dns302`/`302`/`cn302`), or `all`/`*` (all 8 groups).
+ * 1 forced-ECH rescue table group (`forced`/`forced-ech`), 1 `dns302` 302 redirect group
+ * (`dns302`/`302`), or `all`/`*` (all 8 groups).
  * Unknown tokens are silently ignored; returns `undefined` when empty.
  */
 export function parseDisabledGroups(

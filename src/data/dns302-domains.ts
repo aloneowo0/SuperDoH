@@ -1,10 +1,11 @@
 /**
- * Precompiled domestic CN domain lists for zero-subrequest HTTP 302 redirection.
+ * Default offline-synced domain lists for the dns302 zero-subrequest HTTP 302 redirection module.
  * Generated on demand by scripts/sync-data.mjs — committed for zero-network builds.
  * Source: Loyalsoldier/domain-list-custom release/cn.txt (MIT).
+ * To add rules for other countries/regions, extend DNS302_RULES in src/rules/dns302.ts.
  */
 
-export const CN_DIRECT_TLDS: readonly string[] = [
+export const DNS302_DIRECT_TLDS: readonly string[] = [
   'cn',
   'xn--fiqs8s',
   'xn--fiqz9s',
@@ -13,13 +14,13 @@ export const CN_DIRECT_TLDS: readonly string[] = [
   'xn--55qx5d',
 ];
 
-export const CN_EXACT_DOMAINS: readonly string[] = [
+export const DNS302_EXACT_DOMAINS: readonly string[] = [
   'account-cn.alibabacloud.com', 'api.alibabacloud.com', 'api.blipsandchitz.me', 'cn.alibabacloud.com',
   'ctdsb.clouddiffuse.xyz', 'end-api.shallow.ink', 'end.shallow.ink', 'izattime.qcomgeo2.com',
   'status.alibabacloud.com', 'time.izatcloud.net', 'time.xtracloud.net', 'xtratime.qcomgeo2.com',
 ];
 
-export const CN_SUFFIX_BLOB: string = `00cdn.com
+export const DNS302_SUFFIX_BLOB: string = `00cdn.com
 0123456789.com
 0379home.com
 055110.com
