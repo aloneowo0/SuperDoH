@@ -55,7 +55,7 @@ function hasPkiLeak(code) {
 
 describe('npm pack tarball integrity (@superdoh/ech-probe)', () => {
   it('includes all package.json export targets and licenses with zero src/test/scripts leakage', () => {
-    assert.equal(pkgJson.license, 'MIT');
+    assert.equal(pkgJson.license, 'SEE LICENSE IN LICENSE');
     const pack = runNpmPackDryRun();
     const files = new Set(pack.files.map((f) => f.path));
 

@@ -98,7 +98,7 @@ export async function runSmoke() {
 
 describe('npm pack tarball integrity', () => {
   it('includes every package.json export target and license files, and leaks no rust/src/test/scripts files', () => {
-    assert.equal(pkgJson.license, 'MIT');
+    assert.equal(pkgJson.license, 'SEE LICENSE IN LICENSE');
     const pack = runNpmPackDryRun();
     const files = new Set(pack.files.map((f) => f.path));
 

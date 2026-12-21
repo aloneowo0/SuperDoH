@@ -2,7 +2,7 @@
   "name": "@superdoh/ech-probe",
   "version": "0.1.0",
   "description": "Zero-PKI TLS 1.3 Encrypted Client Hello (ECH) retry-config probe with optional X.509 chain verification for Cloudflare Workers, Node.js, and browsers",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "sideEffects": false,
   "exports": {

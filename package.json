@@ -2,7 +2,7 @@
   "name": "superdoh",
   "version": "0.2.1",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "workspaces": [
     "packages/*"

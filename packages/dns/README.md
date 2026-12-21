@@ -9,7 +9,7 @@
   [![Runtimes](https://img.shields.io/badge/runtimes-Workers_%7C_Node_%7C_Deno_%7C_Bun_%7C_Browser-F38020?style=flat-square&logo=cloudflare&logoColor=white)](#子路径导出)
   [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?style=flat-square&logo=typescript&logoColor=white)](./tsconfig.json)
   [![WASM Core](https://img.shields.io/badge/Rust_WASM-domain_0.13.1-000000?style=flat-square&logo=rust&logoColor=white)](./rust/Cargo.toml)
-  [![License](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](./LICENSE)
+  [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square)](./LICENSE)
 
   [特性](#特性) • [子路径导出](#子路径导出) • [快速上手](#快速上手) • [核心接口](#核心接口) • [源码构建](#源码构建)
 </div>
