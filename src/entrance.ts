@@ -278,11 +278,16 @@ export function createFinalDohResponse(
   clientReq: ParsedBinaryDohRequest,
 ): Response {
   if (flow.stage === 'redirect' && flow.redirectUrl !== undefined) {
+    const rem = flow.redirectUrl.length % RESPONSE_PAD_BLOCK_BYTES;
+    const padLen =
+      rem === 0 ? RESPONSE_PAD_BLOCK_BYTES : RESPONSE_PAD_BLOCK_BYTES - rem;
     return new Response(null, {
       status: 302,
       headers: {
         Location: flow.redirectUrl,
         'Cache-Control': 'private, no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Padding': 'X'.repeat(padLen),
       },
     });
   }

@@ -19,14 +19,21 @@ const suite = setupWorkerSuite();
 function assertRedirect302(res, expectedWire, label) {
   assert.equal(res.status, 302, `${label}: expected HTTP 302`);
   assert.equal(res.headers.get('Cache-Control'), 'private, no-store', `${label}: Cache-Control`);
+  assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer', `${label}: Referrer-Policy`);
   assert.equal(res.headers.get('Content-Type'), null, `${label}: no Content-Type on 302`);
-  assert.equal(res.headers.get('X-Padding'), null, `${label}: no X-Padding on 302`);
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, `${label}: no CORS header`);
   assert.equal(res.headers.get('X-DoH-Request-ID'), null, `${label}: no debug request ID header`);
   assert.equal(res.headers.get('X-Upstream-Time'), null, `${label}: no timing header`);
 
   const location = res.headers.get('Location');
   assert.ok(location && location.startsWith('https://223.5.5.5/dns-query?dns='), `${label}: bad Location ${location}`);
+  const xPadding = res.headers.get('X-Padding');
+  assert.ok(xPadding && /^X+$/.test(xPadding), `${label}: bad X-Padding ${xPadding}`);
+  assert.equal(
+    (location.length + xPadding.length) % 468,
+    0,
+    `${label}: Location.length (${location.length}) + X-Padding.length (${xPadding.length}) must be multiple of 468`,
+  );
   const dnsParam = new URL(location).searchParams.get('dns');
   assert.ok(dnsParam, `${label}: missing dns query parameter`);
   const decoded = doh.decodeDnsBase64Url(dnsParam);
@@ -67,6 +74,27 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
       const headRes = await getDohWire(mf, getWire, { ...cnOpts, method: 'HEAD' });
       assertRedirect302(headRes, getWire, 'HEAD www.baidu.com A');
       assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+      // Short vs long domain length-hiding padding alignment check (both total 468)
+      const shortWire = dns.query('g.cn', 'A', { id: 0x6106 });
+      const shortRes = await postDohWire(mf, shortWire, cnOpts);
+      assertRedirect302(shortRes, shortWire, 'POST g.cn A');
+      assert.equal((await shortRes.arrayBuffer()).byteLength, 0);
+      const shortTotal =
+        shortRes.headers.get('Location').length + shortRes.headers.get('X-Padding').length;
+
+      const longWire = dns.query('very-long-subdomain-padding-check-1234567890.baidu.com', 'A', {
+        id: 0x6107,
+      });
+      const longRes = await postDohWire(mf, longWire, cnOpts);
+      assertRedirect302(longRes, longWire, 'POST long subdomain A');
+      assert.equal((await longRes.arrayBuffer()).byteLength, 0);
+      const longTotal =
+        longRes.headers.get('Location').length + longRes.headers.get('X-Padding').length;
+
+      assert.equal(shortTotal, 468, 'short domain Location + X-Padding must equal 468');
+      assert.equal(longTotal, 468, 'long domain Location + X-Padding must equal 468');
+      assert.equal(shortTotal, longTotal, 'short and long domains must have identical padded length');
 
       assert.equal(outboundCalls, 0, 'DNS302 redirect must trigger 0 upstream subrequests');
 
