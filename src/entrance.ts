@@ -11,6 +11,7 @@ import {
   readDohResponse,
   sanitizeDohResponseWire,
 } from '@superdoh/dns/doh';
+import { generateHuffmanPadding, huffmanByteLength } from './dns/huffman-pad.js';
 import type { DnsFlowResult, Env, ParsedBinaryDohRequest } from './types.js';
 
 const MIN_DNS_WIRE_BYTES = 12;
@@ -270,24 +271,25 @@ export async function parseBinaryDohRequest(
 }
 
 /**
- * Apply egress DNS wire sanitization, 468B EDNS Option 12 or HTTP `X-Padding`,
- * `Cache-Control: private`, and `HEAD` empty-body semantics without internal/CORS headers.
+ * Apply egress DNS wire sanitization, 468B EDNS Option 12 or anti-HPACK/QPACK
+ * Huffman-aligned random HTTP `X-Padding`, `Cache-Control: private`, and `HEAD`
+ * empty-body semantics without internal/CORS headers.
  */
 export function createFinalDohResponse(
   flow: DnsFlowResult,
   clientReq: ParsedBinaryDohRequest,
 ): Response {
   if (flow.stage === 'redirect' && flow.redirectUrl !== undefined) {
-    const rem = flow.redirectUrl.length % RESPONSE_PAD_BLOCK_BYTES;
-    const padLen =
-      rem === 0 ? RESPONSE_PAD_BLOCK_BYTES : RESPONSE_PAD_BLOCK_BYTES - rem;
     return new Response(null, {
       status: 302,
       headers: {
         Location: flow.redirectUrl,
         'Cache-Control': 'private, no-store',
         'Referrer-Policy': 'no-referrer',
-        'X-Padding': 'X'.repeat(padLen),
+        'X-Padding': generateHuffmanPadding(
+          huffmanByteLength(flow.redirectUrl),
+          RESPONSE_PAD_BLOCK_BYTES,
+        ),
       },
     });
   }
@@ -314,12 +316,12 @@ export function createFinalDohResponse(
   }
 
   const headers: Record<string, string> | undefined = !ednsPadded
-    ? (() => {
-        const rem = sanitized.wire.byteLength % RESPONSE_PAD_BLOCK_BYTES;
-        const padLen =
-          rem === 0 ? RESPONSE_PAD_BLOCK_BYTES : RESPONSE_PAD_BLOCK_BYTES - rem;
-        return { 'X-Padding': 'X'.repeat(padLen) };
-      })()
+    ? {
+        'X-Padding': generateHuffmanPadding(
+          sanitized.wire.byteLength,
+          RESPONSE_PAD_BLOCK_BYTES,
+        ),
+      }
     : undefined;
 
   const rawTtl = flow.syntheticTtl ?? sanitized.cacheTtl;

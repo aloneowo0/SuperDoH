@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
 
 import * as dns from '@superdoh/dns';
 import * as tcp from '@superdoh/dns/tcp';
@@ -18,6 +21,19 @@ import {
   sleep,
   trackTcpServer,
 } from './helpers/worker-harness.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const huffmanPadCode = esbuild.buildSync({
+  entryPoints: [path.resolve(__dirname, '../src/dns/huffman-pad.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'neutral',
+  write: false,
+}).outputFiles[0].text;
+const { huffmanByteLength } = await import(
+  `data:text/javascript;base64,${Buffer.from(huffmanPadCode).toString('base64')}`,
+);
+const HUFFMAN_PAD_RE = /^[3456789Abdfghlmn]+$/;
 
 const suite = setupWorkerSuite();
 
@@ -383,15 +399,19 @@ describe('worker-transport: Primary/Fallback Race, TCP/DoT Transports, EDNS/ECS,
         scopePrefix: 0,
       });
 
-      // 4. Client without OPT -> no OPT added on wire, HTTP X-Padding aligns to 468B
+      // 4. Client without OPT -> no OPT added on wire, anti-HPACK/QPACK Huffman X-Padding aligns to 468B
       const noOptWire = dns.query('no-opt.example', 'A', { id: 0x3404 });
       const resNoOpt = await postDohWire(mf, noOptWire);
       const wireNoOpt = new Uint8Array(await resNoOpt.arrayBuffer());
       assert.equal(dns.edns.get(dns.parse(wireNoOpt)), null);
       const xPad = resNoOpt.headers.get('X-Padding');
-      assert.ok(xPad !== null && /^X+$/.test(xPad));
-      assert.ok(xPad.length >= 1 && xPad.length <= 468);
-      assert.equal((wireNoOpt.byteLength + xPad.length) % 468, 0);
+      assert.ok(xPad !== null && xPad.length >= 16 && HUFFMAN_PAD_RE.test(xPad));
+      assert.equal((wireNoOpt.byteLength + huffmanByteLength(xPad)) % 468, 0);
+
+      const resNoOpt2 = await postDohWire(mf, noOptWire);
+      const xPad2 = resNoOpt2.headers.get('X-Padding');
+      assert.ok(xPad2 !== null && xPad2.length >= 16 && HUFFMAN_PAD_RE.test(xPad2));
+      assert.notEqual(xPad, xPad2, 'Consecutive no-OPT responses must emit distinct random X-Padding');
 
       // 5. Cache-Control: negative SOA & ttl=0
       const negRes = await postDohWire(mf, dns.query('neg-soa.example', 'A', { id: 0x3405 }));

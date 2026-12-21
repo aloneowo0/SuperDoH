@@ -24,7 +24,7 @@ Status: accepted
    - 严格按序执行：协议错 -> 本地保留域 `NXDOMAIN` -> 非 `CN` 透传 -> `CF_PASSTHROUGH_DOMAINS` 透传 -> `rawSpecialHit === null` 且 `!(config.disabledGroups?.has('dns302') ?? false)` 且 `wire.byteLength <= 512` 且命中 `isCnRedirectDomain` 时返回 `stage: 'redirect'` -> `areAllGroupsDisabled` 透传 -> 后续四步管线。
    - 即使 `DISABLE_GROUPS="cf,cft,vrc,fastly,meta,google,forced"`（关闭除 `dns302` 以外的全部 7 个优化组），只要命中 `SPECIAL_DOMAINS`，绝不触发 `DNS302`，杜绝敏感海外域名被泄露至国内 DNS；而 `DISABLE_GROUPS="all"`（或 `"*"`）则会同时关闭 `dns302`，所有域名均走纯粹单次 Stage-1 透传。
    - 报文长度限制 `<= 512` 字节，防止超长 EDNS Padding 查询拼接超大 GET URL 触发上游 `414 URI Too Long`。
-   - `createFinalDohResponse` 对 `stage === 'redirect'` 返回标准空体 HTTP `302`（`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`、`Referrer-Policy: no-referrer`、`X-Padding` 将 `Location.length + X-Padding.length` 对齐至 `468` 字节整数倍以抹平域名长度侧信道），不附带 `Content-Type`、CORS 或任何内部/调试头；单行结构化日志仅输出 `stage: 'redirect', group: 'none', upstream: 'none', rcode: 0`，不含 `qname` 或客户端 IP。
+   - `createFinalDohResponse` 对 `stage === 'redirect'` 返回标准空体 HTTP `302`（`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`、`Referrer-Policy: no-referrer`、由 `src/dns/huffman-pad.ts` 基于 RFC 7541 Appendix B 静态霍夫曼表与 16 个 6-bit 安全字符生成的随机 `X-Padding`，保底 `>= 16` 字符 / `64 bit` 熵以防 HPACK/QPACK 动态表复用并必触发 `H=1` 霍夫曼编码，将 `huffmanByteLength(Location) + huffmanByteLength(X-Padding)` 零误差对齐至 `468` 字节整数倍以抹平域名长度与压缩斜率侧信道），不附带 `Content-Type`、CORS 或任何内部/调试头；单行结构化日志仅输出 `stage: 'redirect', group: 'none', upstream: 'none', rcode: 0`，不含 `qname` 或客户端 IP。
 
 ## 影响与权衡
 

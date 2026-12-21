@@ -47,7 +47,7 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 - **静态资产伪装与可隐藏二进制入口**：默认通过 Workers Static Assets（`public/`）在边缘直接响应正常静态网页，零 Worker 调用、零 DoH/代理特征；仅当请求精确命中 `ENTRANCE`（未设置或空白时默认为 `/dns-query`）且符合严格的 RFC 8484 二进制格式（`POST` `application/dns-message` 或 `GET`/`HEAD` 唯一参数 `?dns=<base64url>`）时才进入 DoH 流程。**无 `/health`、无 `dns-json`、无 CORS 头**；设置自定义 `ENTRANCE` 后 `/dns-query` 立即隐藏并返回静态 `404.html`，若 `ENTRANCE` 配为非空非法值则全站 fail-closed 锁定为 `404`，任何非入口路径及入口上的非法探针均返回与随机缺失路径字节级一致的静态 `404.html`。
 - **本地保留域 0 ms 拦截与合规协议错误响应**：系统保留域（`use-application-dns.net`、`_dns.resolver.arpa`、`*.resolver.arpa`）、内网域（`localhost`、`.local`、`.lan`、`.home.arpa`、`wpad`）与私网/环回/链路本地/ULA 反向 `PTR` 零上游直接返回 `NXDOMAIN(3)`；携带合法查询头的 DNS 协议错（`BADVERS=16`、`NOTIMP=4`、`REFUSED=5`、`FORMERR=1`、`SERVFAIL=2`）一律通过 HTTP `200 OK` 返回标准 DNS 报文。
 - **主备上游 10 ms 宽限竞速与全量过滤**：`src/upstream/` 统一支持 **DoH（`https://`）**、**DoT（`tls://` / `dot://`）** 与 **DNS-over-TCP（`tcp://`）**。默认并发竞速主力 Google（`https://dns.google/dns-query`）与备用 Quad9（`https://dns12.quad9.net/dns-query`）：主力合法即刻采纳并同步中止备用；备用先到则缓冲等待至多 `10ms` 宽限窗，主力超时、报错、返回 `TC=1` 或命中 RFC 6890 非公网 `blockedCidrs` 时 **0 ms** 切换至备用并立即中止主力。普通客户端第一阶段请求跨请求不合并。
-- **两级按需边缘缓存、`DNS302` 零子请求直连与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate `QuickLRU`（`quick-lru`，512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；请求来自 `CN` 且命中国内域名规则时（豁免 `CF_PASSTHROUGH_DOMAINS` 与保护全部 `SPECIAL_DOMAINS` 后），`dns302` 策略组默认启用（可通过 `DISABLE_GROUPS="dns302"` / `"302"` / `"cn302"` 或 `"all"`/`"*"` 关闭），由 `src/rules/cn-redirect.ts` + `src/data/cn-domains.ts` 对国内域名列表（`6,285` 条：`6,273` 条折叠后缀 + `12` 条精确域名）与 `.cn`/`.中国`/`.中國`/`.政务`/`.网络`/`.公司` 顶级域零子请求 `302` 重定向至阿里公共 DoH（`223.5.5.5`）：`Location: https://223.5.5.5/dns-query?dns=<base64url>`（`wire.byteLength <= 512`，`POST`/`GET`/`HEAD` 均空 body，`Cache-Control: private, no-store`，`Referrer-Policy: no-referrer`，并通过 `X-Padding` 将 `Location.length + X-Padding.length` 对齐至 `468` 字节整数倍以抹平域名长度侧信道）；其余请求再按 `DISABLE_GROUPS` 门控并执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
+- **两级按需边缘缓存、`DNS302` 零子请求直连与 `CN` 四步智能管线**：零 KV、D1 或 Cron；仅靠 **单飞 `inFlight` + L1 Isolate `QuickLRU`（`quick-lru`，512 项）+ L2 `caches.default`（JSON DTO 持久化动态 TTL + `ctx.waitUntil` SWR）** 运行。非 `CN` 请求直接走标准 EDNS + 主备透传；请求来自 `CN` 且命中国内域名规则时（豁免 `CF_PASSTHROUGH_DOMAINS` 与保护全部 `SPECIAL_DOMAINS` 后），`dns302` 策略组默认启用（可通过 `DISABLE_GROUPS="dns302"` / `"302"` / `"cn302"` 或 `"all"`/`"*"` 关闭），由 `src/rules/cn-redirect.ts` + `src/data/cn-domains.ts` 对国内域名列表（`6,285` 条：`6,273` 条折叠后缀 + `12` 条精确域名）与 `.cn`/`.中国`/`.中國`/`.政务`/`.网络`/`.公司` 顶级域零子请求 `302` 重定向至阿里公共 DoH（`223.5.5.5`）：`Location: https://223.5.5.5/dns-query?dns=<base64url>`（`wire.byteLength <= 512`，`POST`/`GET`/`HEAD` 均空 body，`Cache-Control: private, no-store`，`Referrer-Policy: no-referrer`，并通过抗 HPACK/QPACK 霍夫曼压缩与动态表复用的 6-bit 随机等长 `X-Padding` 将 `huffman(Location) + huffman(X-Padding)` 精确对齐至 `468` 字节整数倍以抹平域名长度与压缩斜率侧信道）；其余请求再按 `DISABLE_GROUPS` 门控并执行 **`特殊域名 -> ECH 增强 -> IP 优化 -> 原样透传`**：
   - **Step 1 — 特殊域名短路、`forced` 强指抢救与 Stage-1 / `publicName` 分类**：
     - 全部 `SPECIAL_DOMAINS` 由 [`src/pipeline/matcher.ts`](./src/pipeline/matcher.ts) 通过 `WeakMap` 预编译为 `O(1)` 标签遍历匹配器，严格保留 `(ruleIdx, domainIdx)` 首次匹配优先级。
     - **强指抢救规则集（`FORCED_ECH_RULES`，`forced` 策略组）与官方 Vercel 域名**（[`src/rules/forced-ech.ts`](./src/rules/forced-ech.ts)）：
@@ -75,7 +75,7 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
     - **Fastly 动态三网 `/22` POP 提取与 10-bit 证书槽位合成（`src/rules/fastly.ts`）**：默认通过 `worker.fastly.182682.xyz` 携带国内客户端 `/24` ECS 提取三网动态优选 `/22` POP 前缀，经官方 `/22` 容量白名单 `FASTLY_POP_CIDRS` 防劫持校验后，叠加目标域名 `(s = c & 3, y = d)` 10-bit 证书槽位（`3m–30m` / `4h` SWR 缓存）；异常、污染或置空时无缝回退静态 `167.82.{0,48,80}` 基址。
     - **Google 代理规则**：匹配 `GOOGLE_PROXY_RULES`（`8.137.102.117` 主中继 + `47.102.115.14` 备中继 / `google.spacetime.cc.cd`），`10m` / `2h` SWR；
     - 统一同步重写 `A`、`AAAA`（`v4Only` 快速空 `NOERROR`）与 `HTTPS(65)`（更新 `ipv4hint`/`ipv6hint`、移除空提示、联动修剪 `mandatory` `4`/`6` 键并展平 CNAME）。
-- **`DO` 位透传、双层 468B 填充与零侧信道出站**：保留客户端原始 `DO` 标志位；注入公网 `/24` 与 `/56` ECS（尊重 `/0` 隐私退出）；通过 `sanitizeDohResponseWire` 剥离逐跳选项、未请求回显 `ECS` 与 `DO=0` 冗余 DNSSEC 记录；按 `468B` 对齐（有 `OPT` 走 EDNS Option 12，无 `OPT` 走 `X-Padding`）；输出 `Cache-Control: private` 并仅通过内部 `console.log` 输出单行 JSON 结构化日志，HTTP 响应严禁暴露任何计时、追踪或 CORS 头。
+- **`DO` 位透传、双层 468B 填充与零侧信道出站**：保留客户端原始 `DO` 标志位；注入公网 `/24` 与 `/56` ECS（尊重 `/0` 隐私退出）；通过 `sanitizeDohResponseWire` 剥离逐跳选项、未请求回显 `ECS` 与 `DO=0` 冗余 DNSSEC 记录；按 `468B` 对齐（有 `OPT` 走 EDNS Option 12，无 `OPT` 走抗 HPACK/QPACK 霍夫曼压缩与动态表复用的 6-bit 随机等长 `X-Padding`）；输出 `Cache-Control: private` 并仅通过内部 `console.log` 输出单行 JSON 结构化日志，HTTP 响应严禁暴露任何计时、追踪或 CORS 头。
 
 ## 工作原理与技术架构
 
@@ -114,7 +114,7 @@ flowchart TD
   subgraph Gate3["关卡 3：地区、DNS302 与策略组门控（src/pipeline/）"]
     CnGate{"request.cf.country === CN?"}
     Dns302Check{"非 passthrough、非 SPECIAL_DOMAINS<br/>dns302 未禁用、wire<=512B<br/>且命中 cn-domains / 中国顶级域?"}
-    Reply302(["0 上游子请求返回 HTTP 302<br/>Location: https://223.5.5.5/dns-query?dns=...<br/>Cache-Control: private, no-store · Referrer-Policy: no-referrer · X-Padding 468B 对齐"])
+    Reply302(["0 上游子请求返回 HTTP 302<br/>Location: https://223.5.5.5/dns-query?dns=...<br/>Cache-Control: private, no-store · Referrer-Policy: no-referrer · 随机霍夫曼 X-Padding 468B 对齐"])
     AllDisabled{"6 个优化组均被<br/>DISABLE_GROUPS 禁用<br/>（含 all/*）?"}
     SpecialDisabled{"命中特殊规则且<br/>该组或 forced 已禁用?"}
     QtypeCheck{"qtype 为 A / AAAA / HTTPS?"}
@@ -285,7 +285,7 @@ npm run deploy
 | `ENTRANCE` 配置为非空非法值 | 所有到达 Worker 的请求（含 `/dns-query`）fail-closed 返回静态 `404.html`（`404`） |
 | `ENTRANCE` 配置为自定义合法路径后访问非 `ENTRANCE` 的任意路径（含 `/dns-query`、`/health`、`/<ENTRANCE>/health`） | 返回静态 `404.html`（`404`，与随机缺失路径字节级一致） |
 | `ENTRANCE` 上发送非二进制探针（如 `?name=`、`OPTIONS`、缺少 `?dns=`、多参数、错误 `Content-Type`/`Accept`、坏 Base64url、`QR=1`、`QDCOUNT=0`） | 返回静态 `404.html`（`404`，与随机缺失路径字节级一致） |
-| `ENTRANCE` 上发送合法 RFC 8484 二进制请求且满足 `CN` + 非 `CF_PASSTHROUGH_DOMAINS` + 非 `SPECIAL_DOMAINS` + `dns302` 未禁用 + `wire.byteLength <= 512` + 命中国内域名/中国顶级域 | 零上游子请求返回 HTTP `302`（空 body、`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`、`Referrer-Policy: no-referrer`、`X-Padding` 对齐 `Location.length + X-Padding.length` 至 `468B` 整数倍，不含 `Content-Type`/CORS/调试头） |
+| `ENTRANCE` 上发送合法 RFC 8484 二进制请求且满足 `CN` + 非 `CF_PASSTHROUGH_DOMAINS` + 非 `SPECIAL_DOMAINS` + `dns302` 未禁用 + `wire.byteLength <= 512` + 命中国内域名/中国顶级域 | 零上游子请求返回 HTTP `302`（空 body、`Location: https://223.5.5.5/dns-query?dns=<base64url>`、`Cache-Control: private, no-store`、`Referrer-Policy: no-referrer`、抗 HPACK/QPACK 霍夫曼压缩与动态表复用的 6-bit 随机等长 `X-Padding` 将 `huffman(Location) + huffman(X-Padding)` 精确对齐至 `468B` 整数倍，不含 `Content-Type`/CORS/调试头） |
 | `ENTRANCE` 上发送其余合法 RFC 8484 二进制请求（`POST` `application/dns-message` 或 `GET`/`HEAD ?dns=<base64url>`） | 返回 HTTP `200 OK` + `application/dns-message`（含 DNS 协议错误码 `BADVERS`/`NOTIMP`/`FORMERR`/`REFUSED`/`SERVFAIL`） |
 
 ### 调用示例
@@ -390,7 +390,7 @@ export const DEFAULT_CONFIG: WorkerConfig = {
 | 增删手写域名、强指抢救或单改/新增服务商优化渠道（不会被 `npm run sync-data` 覆盖） | [`src/rules/`](./src/rules) | 垂直内聚 `index.ts`、`types.ts`、`preferred.ts`、`passthrough.ts`、`cn-redirect.ts`、`forced-ech.ts`、`meta.ts`、`google.ts`、`fastly.ts`、`local-reserved.ts` |
 | 自动同步的网段、Google 代理与国内域名数据（勿直接手改） | [`src/data/`](./src/data) | 仅放 `scripts/sync-data.mjs` 离线生成文件：`cidrs.ts`、`google-proxy.ts`、`cn-domains.ts` |
 | 调整分类、特殊域名匹配或 CN 四步管线编排 | [`src/pipeline/`](./src/pipeline) | `index.ts`、`matcher.ts`、`classify.ts` |
-| 调整 EDNS、ECS 覆写、ECH 获取或 DNS 线格式改写 | [`src/dns/`](./src/dns) | `edns.ts`、`ecs-override.ts`、`ech.ts`、`rewrite.ts` |
+| 调整 EDNS、ECS 覆写、ECH 获取、霍夫曼 `X-Padding` 或 DNS 线格式改写 | [`src/dns/`](./src/dns) | `edns.ts`、`ecs-override.ts`、`ech.ts`、`huffman-pad.ts`、`rewrite.ts` |
 | 调整出站传输、并发限流与主备宽限竞速 | [`src/upstream/`](./src/upstream) | `index.ts`、`race.ts`、`doh-transport.ts`、`socket-transport.ts` |
 | 调整 L1/L2 缓存与 CIDR 二分匹配 | [`src/infra/`](./src/infra) | `cache.ts`、`cidr.ts` |
 

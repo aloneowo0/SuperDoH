@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
 
 import * as dns from '@superdoh/dns';
 import * as doh from '@superdoh/dns/doh';
@@ -13,6 +16,19 @@ import {
   postDohWire,
   setupWorkerSuite,
 } from './helpers/worker-harness.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const huffmanPadCode = esbuild.buildSync({
+  entryPoints: [path.resolve(__dirname, '../src/dns/huffman-pad.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'neutral',
+  write: false,
+}).outputFiles[0].text;
+const { huffmanByteLength } = await import(
+  `data:text/javascript;base64,${Buffer.from(huffmanPadCode).toString('base64')}`,
+);
+const HUFFMAN_PAD_RE = /^[3456789Abdfghlmn]+$/;
 
 const suite = setupWorkerSuite();
 
@@ -28,11 +44,15 @@ function assertRedirect302(res, expectedWire, label) {
   const location = res.headers.get('Location');
   assert.ok(location && location.startsWith('https://223.5.5.5/dns-query?dns='), `${label}: bad Location ${location}`);
   const xPadding = res.headers.get('X-Padding');
-  assert.ok(xPadding && /^X+$/.test(xPadding), `${label}: bad X-Padding ${xPadding}`);
+  assert.ok(
+    xPadding && xPadding.length >= 16 && HUFFMAN_PAD_RE.test(xPadding),
+    `${label}: bad X-Padding ${xPadding}`,
+  );
+  const huffTotal = huffmanByteLength(location) + huffmanByteLength(xPadding);
   assert.equal(
-    (location.length + xPadding.length) % 468,
+    huffTotal % 468,
     0,
-    `${label}: Location.length (${location.length}) + X-Padding.length (${xPadding.length}) must be multiple of 468`,
+    `${label}: huffman(Location) (${huffmanByteLength(location)}) + huffman(X-Padding) (${huffmanByteLength(xPadding)}) must be multiple of 468`,
   );
   const dnsParam = new URL(location).searchParams.get('dns');
   assert.ok(dnsParam, `${label}: missing dns query parameter`);
@@ -75,13 +95,14 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
       assertRedirect302(headRes, getWire, 'HEAD www.baidu.com A');
       assert.equal((await headRes.arrayBuffer()).byteLength, 0);
 
-      // Short vs long domain length-hiding padding alignment check (both total 468)
+      // Short vs long domain Huffman length-hiding padding alignment check (both total 468)
       const shortWire = dns.query('g.cn', 'A', { id: 0x6106 });
       const shortRes = await postDohWire(mf, shortWire, cnOpts);
       assertRedirect302(shortRes, shortWire, 'POST g.cn A');
       assert.equal((await shortRes.arrayBuffer()).byteLength, 0);
       const shortTotal =
-        shortRes.headers.get('Location').length + shortRes.headers.get('X-Padding').length;
+        huffmanByteLength(shortRes.headers.get('Location')) +
+        huffmanByteLength(shortRes.headers.get('X-Padding'));
 
       const longWire = dns.query('very-long-subdomain-padding-check-1234567890.baidu.com', 'A', {
         id: 0x6107,
@@ -90,11 +111,24 @@ describe('worker-dns302: Domestic CN Domain Zero-Subrequest HTTP 302 Redirection
       assertRedirect302(longRes, longWire, 'POST long subdomain A');
       assert.equal((await longRes.arrayBuffer()).byteLength, 0);
       const longTotal =
-        longRes.headers.get('Location').length + longRes.headers.get('X-Padding').length;
+        huffmanByteLength(longRes.headers.get('Location')) +
+        huffmanByteLength(longRes.headers.get('X-Padding'));
 
-      assert.equal(shortTotal, 468, 'short domain Location + X-Padding must equal 468');
-      assert.equal(longTotal, 468, 'long domain Location + X-Padding must equal 468');
-      assert.equal(shortTotal, longTotal, 'short and long domains must have identical padded length');
+      assert.equal(shortTotal, 468, 'short domain huffman(Location) + huffman(X-Padding) must equal 468');
+      assert.equal(longTotal, 468, 'long domain huffman(Location) + huffman(X-Padding) must equal 468');
+      assert.equal(shortTotal, longTotal, 'short and long domains must have identical Huffman-padded length');
+
+      // Consecutive queries for the exact same domain must emit distinct random X-Padding values
+      const dupWire = dns.query('www.baidu.com', 'A', { id: 0x6108 });
+      const dupRes1 = await postDohWire(mf, dupWire, cnOpts);
+      const dupRes2 = await postDohWire(mf, dupWire, cnOpts);
+      assertRedirect302(dupRes1, dupWire, 'POST www.baidu.com repeat 1');
+      assertRedirect302(dupRes2, dupWire, 'POST www.baidu.com repeat 2');
+      assert.notEqual(
+        dupRes1.headers.get('X-Padding'),
+        dupRes2.headers.get('X-Padding'),
+        'Consecutive 302 responses must emit different random X-Padding values',
+      );
 
       assert.equal(outboundCalls, 0, 'DNS302 redirect must trigger 0 upstream subrequests');
 

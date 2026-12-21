@@ -1733,3 +1733,73 @@ describe('DNS302 domestic domain list, isCnRedirectDomain & DISABLE_GROUPS=dns30
     assert.equal(applyEnvConfig(off1, { DISABLE_GROUPS: 'cn302' }), off1);
   });
 });
+
+describe('src/dns/huffman-pad.ts RFC 7541 Huffman X-Padding invariants', () => {
+  it('HPACK_HUFFMAN_BITS satisfies RFC 7541 Kraft completeness and HUFFMAN_6BIT_ALPHABET entries are strictly 6 bits', async () => {
+    const mod = await bundleAndImportTs('src/dns/huffman-pad.ts');
+    const { HPACK_HUFFMAN_BITS, HUFFMAN_6BIT_ALPHABET, huffmanByteLength } = mod;
+
+    assert.ok(HPACK_HUFFMAN_BITS instanceof Uint8Array);
+    assert.equal(HPACK_HUFFMAN_BITS.length, 256);
+
+    let kraftSum = 1n; // 30-bit EOS symbol (256)
+    for (let i = 0; i < 256; i++) {
+      const len = HPACK_HUFFMAN_BITS[i];
+      assert.ok(len >= 5 && len <= 30, `Invalid bit length ${len} at byte ${i}`);
+      kraftSum += 1n << BigInt(30 - len);
+    }
+    assert.equal(kraftSum, 1n << 30n, 'RFC 7541 Kraft completeness identity must hold strictly');
+
+    // Key spot-checks from RFC 7541 Appendix B
+    assert.equal(HPACK_HUFFMAN_BITS['0'.charCodeAt(0)], 5);
+    assert.equal(HPACK_HUFFMAN_BITS['a'.charCodeAt(0)], 5);
+    assert.equal(HPACK_HUFFMAN_BITS['3'.charCodeAt(0)], 6);
+    assert.equal(HPACK_HUFFMAN_BITS['A'.charCodeAt(0)], 6);
+    assert.equal(HPACK_HUFFMAN_BITS[':'.charCodeAt(0)], 7);
+    assert.equal(HPACK_HUFFMAN_BITS['X'.charCodeAt(0)], 8);
+
+    // 16 unique 6-bit alphanumeric characters
+    assert.equal(HUFFMAN_6BIT_ALPHABET.length, 16);
+    assert.equal(new Set(HUFFMAN_6BIT_ALPHABET).size, 16);
+    for (const ch of HUFFMAN_6BIT_ALPHABET) {
+      assert.equal(
+        HPACK_HUFFMAN_BITS[ch.charCodeAt(0)],
+        6,
+        `Alphabet char '${ch}' must have strictly 6-bit Huffman code length`,
+      );
+    }
+
+    // ASCII & UTF-8 huffmanByteLength sanity checks
+    assert.equal(huffmanByteLength(''), 0);
+    assert.equal(huffmanByteLength('a'), 1); // 5 bits -> 1 byte
+    assert.equal(huffmanByteLength('0a'), 2); // 10 bits -> 2 bytes
+    assert.equal(huffmanByteLength('3456'), 3); // 24 bits -> 3 bytes
+    const utf8Bytes = new TextEncoder().encode('中');
+    const expectedBits = Array.from(utf8Bytes).reduce((acc, b) => acc + HPACK_HUFFMAN_BITS[b], 0);
+    assert.equal(huffmanByteLength('中'), Math.ceil(expectedBits / 8));
+  });
+
+  it('generateHuffmanPadding aligns currentWireBytes + huffmanByteLength(pad) to 468 with 0-byte error across 0..1000', async () => {
+    const mod = await bundleAndImportTs('src/dns/huffman-pad.ts');
+    const { generateHuffmanPadding, huffmanByteLength } = mod;
+    const alphabetRe = /^[3456789Abdfghlmn]+$/;
+
+    for (let b = 0; b <= 1000; b++) {
+      const pad1 = generateHuffmanPadding(b, 468);
+      const pad2 = generateHuffmanPadding(b, 468);
+
+      assert.ok(pad1.length >= 16, `b=${b}: expected pad.length >= 16, got ${pad1.length}`);
+      assert.match(pad1, alphabetRe, `b=${b}: pad must use only HUFFMAN_6BIT_ALPHABET`);
+      assert.match(pad2, alphabetRe, `b=${b}: pad2 must use only HUFFMAN_6BIT_ALPHABET`);
+
+      const huffLen = huffmanByteLength(pad1);
+      assert.ok(huffLen < pad1.length, `b=${b}: Huffman length ${huffLen} must be < raw length ${pad1.length}`);
+      assert.equal(
+        (b + huffLen) % 468,
+        0,
+        `b=${b}: (${b} + ${huffLen}) must be an exact multiple of 468`,
+      );
+      assert.notEqual(pad1, pad2, `b=${b}: consecutive random paddings must differ`);
+    }
+  });
+});
