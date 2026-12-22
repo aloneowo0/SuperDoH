@@ -5,14 +5,14 @@
 
   *运行于 Cloudflare Workers 的隐蔽静态伪装、主备竞速与 ECH 优先 DoH 代理服务*
 
-  [![Version](https://img.shields.io/badge/Version-0.2.1-10B981?style=flat-square)](#021-更新要点)
+  [![Version](https://img.shields.io/badge/Version-0.2.2-10B981?style=flat-square)](#022-更新要点)
   [![Runtime](https://img.shields.io/badge/Cloudflare_Workers-workerd-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
   [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
   [![WASM Core](https://img.shields.io/badge/Rust_WASM-domain_0.13-000000?style=flat-square&logo=rust&logoColor=white)](./packages/dns)
   [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-3C873A?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
   [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square)](./LICENSE)
 
-  [概览](#概览) • [0.2.1 更新要点](#021-更新要点) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
+  [概览](#概览) • [0.2.2 更新要点](#022-更新要点) • [核心特性](#核心特性) • [工作原理与技术架构](#工作原理与技术架构) • [快速开始](#快速开始) • [路由与调用](#路由与调用) • [配置与扩展](#配置与扩展) • [工作区子包](#工作区子包)
 </div>
 
 **SuperDoH** 是一个专为 Cloudflare Workers（原生 `workerd` 运行时，零 `nodejs_compat` 依赖）设计的抗审查、ECH 优先纯二进制 DNS-over-HTTPS（RFC 8484）服务与跨运行时协议工作区。它通过静态站点边缘伪装、可隐藏且 Fail-Closed 的二进制入口、主备上游 10 ms 宽限竞速、`CN` 四步智能分流与严格 CF/Meta/Vercel ECH 注入、统一 `{ v4, v6 }` 三记录同步替换及全栈抗指纹封装，在无需 KV、D1 或 Cron 触发器的前提下提供高隐蔽性、低延迟的边缘解析体验。
@@ -33,14 +33,14 @@ SuperDoH 采用单一领域上下文的 Monorepo 结构，由顶层无状态 Wor
 | [`scripts/sync-data.mjs`](./scripts/sync-data.mjs) | 按需离线同步 Loyalsoldier GeoIP 网段、Fastly/Vercel 官方网段、Cealing-Host Google 规则与 `Loyalsoldier/domain-list-custom` 国内域名库并预编译为紧凑常量的 CLI 工具 |
 | [`CONTEXT.md`](./CONTEXT.md) / [`docs/`](./docs) | 统一领域词汇表、架构决策记录（[`docs/adr/`](./docs/adr)）与 [DoH RFC 合规参考手册](./docs/research-doh-rfc-compliance.md) |
 
-## 0.2.1 更新要点
+## 0.2.2 更新要点
 
-相比 `v0.2.0`，**`0.2.1` 聚焦代码模块化与个性化配置、Fastly/Vercel 动态优选与 ECH 扩展、Meta DoT 管线化路由及 WASM 零 JSON 协议栈升级**：
+相比 `v0.2.1`，**`0.2.2` 新增区域中立多国可扩展的零子请求 HTTP `302` 分流（`dns302`）、抗 HPACK/QPACK 霍夫曼压缩侧信道的随机 `X-Padding`、`ECS_OVERRIDE` 隐私脱敏、ECH 负缓存、Cloudflare 隧道/WARP 直通、优选 IP 池轮转，并将全仓许可证切换至 `MITNC-1.0`**：
 
-- **模块化重构与运行时个性化配置**：`src/` 按职责拆分为 `rules/`（手写规则与策略统一目录）、`data/`（`sync-data` 生成数据）、`pipeline/`、`dns/`、`upstream/`、`infra/`，引入 `p-limit` 与 `quick-lru`，并将单文件 E2E 测试拆分为 8 个独立场景套件；`ENTRANCE` 未配置或留空时默认挂载 `/dns-query`（自定义合法路径后隐藏 `/dns-query`，非空非法值全站 fail-closed 返回 `404.html`）；新增 `DISABLE_GROUPS` 支持按 7 个正交策略组（`cf`、`cft`、`vrc`、`fastly`、`meta`、`google`、`forced`）或 `all`/`*` 动态关闭优化；`wrangler.jsonc` 移除默认 `vars` 并启用 `"keep_vars": true`，防止自动部署覆盖控制台变量。
-- **Fastly 三网动态 `/22` POP 提取与 10-bit 证书槽位合成**：新增 `FASTLY_CIDRS` 归类与 `src/rules/fastly.ts`，携带国内客户端 `/24` ECS 动态查询 `worker.fastly.182682.xyz` 提取三网优选 `/22` POP 前缀，经官方 `/22` 容量白名单 `FASTLY_POP_CIDRS` 校验后叠加目标域名 `(s = c & 3, y = d)` 10-bit 证书槽位合成响应（`3m–30m` 新鲜 / `4h` SWR 缓存，异常无缝回退静态 `167.82.{0,48,80}` 基址）。
-- **Vercel 动态 ECH 解锁、`forced` 强指抢救组独立与冷启动 `HTTPS(65)` 直判**：新增 `vrc` 组 `vercel-ech.com` 动态 TLS 1.3 ECH 探测（锁定 `['h2']`）与官方 `VERCEL_DOMAINS` 解锁；将 `X`、`Pixiv` 及 116 条强指抢救域名独立为 `src/rules/forced-ech.ts`（`forced` 策略组，`WeakMap` `O(1)` 标签匹配器），移除失效的 Reddit 旧 CF 规则；冷启动 `HTTPS(65)` 无 IP hints 时直接从上游应答自带的 ECH `publicName` 零额外 `A` 查询完成分类。
-- **Meta DoT 单连接管线化与角色承载路由、Google 双中继及 `@superdoh/dns` 零 JSON 升级**：Meta 默认经 `tls://8.8.8.8:853` 单连接 RFC 7766 DoT 管线化批处理按 `jp-iij -> kr-kt -> hk-hkt -> us-sjc` 查询并按 Role 1–4 健康角色承载收敛；Google 中继与 YouTube Hybrid 新增 `8.137.102.117` 主力 IPv4 中继（`47.102.115.14` 兜底）；`@superdoh/dns` 升级为零 JSON 序列化的 `WasmPacket` 句柄架构。
+- **区域中立零子请求 HTTP `302` 分流（`dns302`）**：新增 `src/rules/dns302.ts` 与 `src/data/dns302-domains.ts`（基于 MIT 协议 `Loyalsoldier/domain-list-custom` 折叠 `6,285` 条域名根：`6,273` 条后缀 + `12` 条精确域名，及 6 个 ccTLD/IDN 顶级域，支持通用 WHATWG Punycode 归一化与多国家 `Dns302Rule` 规则扩展）；在豁免 `CF_PASSTHROUGH_DOMAINS` 与保护全部 `SPECIAL_DOMAINS` 后，对命中规则且 `wire.byteLength <= 512` 的查询零上游子请求返回 RFC 8484 Base64URL `302 Found`（默认跳转 `https://223.5.5.5/dns-query`），并作为第 8 个正交策略组（`dns302` / 别名 `302`）合入 `DISABLE_GROUPS`。
+- **抗流量分析随机霍夫曼填充与重定向隐私加固**：`302` 响应强制携带 `Referrer-Policy: no-referrer` 与 `Cache-Control: private, no-store`；新增 `src/dns/huffman-pad.ts`，对 `302` 重定向及无 EDNS `OPT` 的 `200` 响应采用 RFC 7541 附录 B 16 符号等长 6-bit 静态霍夫曼字母表 + CSPRNG 随机生成的 `X-Padding`（`>= 16` 字符 / `>= 64-bit` 熵），消除 HPACK/QPACK 压缩斜率差与动态表复用，实现压缩后线长 `468B` 零字节误差对齐。
+- **`ECS_OVERRIDE` 隐私脱敏、ECH 负缓存、隧道直通与优选轮转**：新增 `ECS_OVERRIDE` 环境变量（支持 `off`、`auto` 仅基于 `request.cf` 合成电信/联通/移动/教育网省级公共 Local DNS `/24` 替身且不读取真实客户端 IP、以及静态公网 IPv4 `/24`，非法/私网/IPv6 严格 fail-closed 至 `off`）；新增 `20s` ECH 有界 L1 负缓存防上游探测风暴；新增 `CF_PASSTHROUGH_DOMAINS`（豁免 `argotunnel.com`、`cftunnel.com`、`cloudflareclient.com` 控制面，保留 `*.cfargotunnel.com` 优化）；优选多 IP 池支持 `10s` 时间桶 + `fnv1a32(qname)` 无状态确定性循环左移轮转。
+- **开源许可证切换至 `MITNC-1.0`（MIT + NO CLAUDE）**：全仓主项目与工作区子包（`@superdoh/dns`、`@superdoh/ech-probe`）统一迁移至 `MITNC-1.0` 许可证。
 
 ## 核心特性
 
